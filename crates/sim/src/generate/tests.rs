@@ -421,3 +421,90 @@ fn doubting_uploads_draw_more_lost_answers() {
     let (plain, doubting) = (count(false), count(true));
     assert!(doubting > plain * 2, "{plain} {doubting}");
 }
+
+/// In a capped run no cause makes two faults within its rest, a lost volume among them; one
+/// failed call is not held to it. Over the seeds, causes do strike again after their rest.
+#[test]
+fn a_capped_cause_rests_between_two_faults() {
+    let mut again = 0;
+    for n in 1..=400 {
+        let seed = Seed::new(n);
+        let weights = Weights::capped(seed).with_nightly_laws(seed);
+        let rest = weights.cap.expect("a capped mix").rest;
+        assert!((30..=150).contains(&rest), "seed {n}: {rest}");
+        let mut last: Vec<(Cause, u32)> = Vec::new();
+        for (step, op) in (0_u32..).zip(history(seed, 300, &weights)) {
+            let one_call = matches!(
+                op,
+                Op::StoreFault { .. }
+                    | Op::HttpFault(_)
+                    | Op::LandLate(_)
+                    | Op::EnvFault(EnvFault::Source(..))
+            );
+            let Some(cause) = Cause::of(&op).filter(|_| !one_call) else {
+                continue;
+            };
+            if let Some((_, before)) = last.iter().rev().find(|(made, _)| *made == cause) {
+                assert!(
+                    step.saturating_sub(*before) > rest,
+                    "seed {n}: {cause:?} at {before} and {step}"
+                );
+                again += 1;
+            }
+            last.push((cause, step));
+        }
+    }
+    assert!(again > 100, "{again}");
+}
+
+/// A capped run draws faults of at most two causes, at most one of them an operator's mistake,
+/// and none lands late beside a mistake; over the seeds every cause is drawn, alone and paired.
+#[test]
+fn a_capped_history_has_at_most_two_causes() {
+    let mut alone = Vec::new();
+    let mut paired = Vec::new();
+    for n in 1..=400 {
+        let seed = Seed::new(n);
+        let weights = Weights::capped(seed).with_nightly_laws(seed);
+        let ops = history(seed, 300, &weights);
+        let mut causes: Vec<Cause> = Vec::new();
+        // A volume lost with an outage belongs to that outage and its restart.
+        let lost_volume =
+            |op: &&Op| weights.volume_loss > 0 && **op == Op::EnvFault(EnvFault::WipeStaging);
+        for cause in ops
+            .iter()
+            .filter(|op| !lost_volume(op))
+            .filter_map(Cause::of)
+        {
+            if !causes.contains(&cause) {
+                causes.push(cause);
+            }
+        }
+        let mistakes = causes.iter().filter(|cause| cause.is_misuse()).count();
+        assert!(causes.len() <= 2 && mistakes <= 1, "seed {n}: {causes:?}");
+        if mistakes == 1 {
+            let late = ops
+                .iter()
+                .any(|op| matches!(op, Op::LandLate(_) | Op::HttpFault(HttpFault::LandsLate(_))));
+            assert!(!late, "seed {n}: {causes:?}");
+        }
+        if causes.len() == 1 {
+            &mut alone
+        } else {
+            &mut paired
+        }
+        .extend(causes);
+    }
+    for cause in [
+        Cause::Replica,
+        Cause::Crash,
+        Cause::Clock,
+        Cause::Local,
+        Cause::SecondWriter,
+        Cause::StagingDamage,
+        Cause::WalDamage,
+    ] {
+        assert!(alone.contains(&cause), "{cause:?} never alone");
+        assert!(paired.contains(&cause), "{cause:?} never paired");
+    }
+}

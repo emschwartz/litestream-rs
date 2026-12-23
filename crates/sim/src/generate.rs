@@ -722,6 +722,198 @@ pub struct Weights {
     /// The conditions the permanent-fault tail holds (`run/permanent.rs`), none in the default
     /// mix; drawn in the swarm from a stream of their own.
     pub permanent: Vec<crate::run::Condition>,
+    /// The causes of failure this run may draw, when it is capped ([`Weights::capped`]).
+    pub cap: Option<Cap>,
+}
+
+/// What a drawn fault comes from. One cause makes several kinds of error: a store outage gives
+/// timeouts, refusals, lost answers and late landings together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// The replica or the network to it.
+    Replica,
+    /// The process dies or the power fails, and a disk that lied about a sync.
+    Crash,
+    /// The clock steps back. A step forward is how time passes here, and no fault.
+    Clock,
+    /// The local disk or SQLite's calls fail, or a file goes missing under the engine.
+    Local,
+    /// Another writer on the replica.
+    SecondWriter,
+    /// Somebody edits the staging directory, the bucket or the database file.
+    StagingDamage,
+    /// Somebody edits the WAL.
+    WalDamage,
+}
+
+impl Cause {
+    /// An operator's mistake rather than a failure of the world.
+    const fn is_misuse(self) -> bool {
+        matches!(
+            self,
+            Self::SecondWriter | Self::StagingDamage | Self::WalDamage
+        )
+    }
+
+    /// One of five groups with even odds; the three mistakes share one.
+    fn drawn(entropy: &SeededEntropy) -> Self {
+        match below(entropy, 5) {
+            0 => Self::Replica,
+            1 => Self::Crash,
+            2 => Self::Clock,
+            3 => Self::Local,
+            _ => match below(entropy, 3) {
+                0 => Self::SecondWriter,
+                1 => Self::StagingDamage,
+                _ => Self::WalDamage,
+            },
+        }
+    }
+
+    /// What `op` is a fault of, or `None` for ordinary work.
+    fn of(op: &Op) -> Option<Self> {
+        match op {
+            Op::Crash(_)
+            | Op::Hold {
+                hold: Hold::LyingDisk,
+                ..
+            } => Some(Self::Crash),
+            Op::ClockJump(millis) if *millis < 0 => Some(Self::Clock),
+            Op::StoreFault {
+                target: Target::Staging,
+                ..
+            }
+            | Op::EnvFault(_)
+            | Op::Hold {
+                hold: Hold::DiskFull | Hold::SlowStaging(_),
+                ..
+            } => Some(Self::Local),
+            Op::StoreFault {
+                target: Target::Remote,
+                ..
+            }
+            | Op::HttpFault(_)
+            | Op::LandLate(_)
+            | Op::Hold {
+                hold:
+                    Hold::StoreDown(_)
+                    | Hold::StoreDownAll
+                    | Hold::CredentialsRevoked
+                    | Hold::LyingReads
+                    | Hold::Hang(_),
+                ..
+            } => Some(Self::Replica),
+            Op::SecondWriter { .. }
+            | Op::Hold {
+                hold: Hold::SecondWriter,
+                ..
+            } => Some(Self::SecondWriter),
+            Op::Meta(_) | Op::StagingDamage(_) => Some(Self::StagingDamage),
+            Op::WalDamage { .. }
+            | Op::Hold {
+                hold: Hold::Wal(_), ..
+            } => Some(Self::WalDamage),
+            // Power fails and the disk lies only in scenarios; both are a crash's.
+            Op::PowerLoss | Op::LyingWalSync => Some(Self::Crash),
+            Op::Wal(_) => Some(Self::WalDamage),
+            Op::Remote(_) | Op::SaveDatabase | Op::PutBackDatabase { .. } => {
+                Some(Self::StagingDamage)
+            }
+            Op::Commit { .. }
+            | Op::CommitInTick { .. }
+            | Op::Spill
+            | Op::OtherConnectionCommit { .. }
+            | Op::Rollback
+            | Op::Vacuum { .. }
+            | Op::OtherProcessReader { .. }
+            | Op::OtherProcessCheckpoint(_)
+            | Op::AppInTick { .. }
+            | Op::ClockJump(_)
+            | Op::Pause { .. }
+            | Op::Tick
+            | Op::Settle
+            | Op::UntilPublished
+            | Op::Shutdown
+            | Op::ShutdownWithSnapshot
+            | Op::ShutdownWithRetention
+            | Op::Stop { .. }
+            | Op::RequestSnapshot
+            | Op::Restore
+            | Op::Restart
+            | Op::TrustLocal
+            | Op::Structured { .. }
+            | Op::OurReader { .. }
+            | Op::AppAutocheckpoint(_)
+            | Op::Parts(_)
+            | Op::Shrink { .. }
+            | Op::Heal
+            | Op::Hold {
+                hold: Hold::ReadersHeld,
+                ..
+            }
+            | Op::Verify => None,
+        }
+    }
+}
+
+/// The one or two causes a capped run may draw, and how long each rests between two faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cap {
+    first: Cause,
+    second: Option<Cause>,
+    /// The steps after a fault in which its cause makes no other: 30 to 150, so 300 steps hold
+    /// ten faults of a cause at the most and two at the least. Two causes may still coincide.
+    rest: u32,
+}
+
+impl Cap {
+    /// Two draws, one cause when they agree, and never two mistakes.
+    fn drawn(entropy: &SeededEntropy) -> Self {
+        let (first, second) = (Cause::drawn(entropy), Cause::drawn(entropy));
+        let same = first == second || (first.is_misuse() && second.is_misuse());
+        Self {
+            first,
+            second: (!same).then_some(second),
+            rest: u32::try_from(below(entropy, 121))
+                .unwrap_or(0)
+                .saturating_add(30),
+        }
+    }
+
+    fn allows(self, cause: Cause) -> bool {
+        self.first == cause || self.second == Some(cause)
+    }
+
+    fn has_misuse(self) -> bool {
+        self.first.is_misuse() || self.second.is_some_and(Cause::is_misuse)
+    }
+}
+
+/// When each cause of a capped run last made a fault.
+#[derive(Default)]
+struct Rested(Vec<(Cause, u32)>);
+
+impl Rested {
+    /// Whether `op` may happen at `step` under `cap`; one that may starts its cause's rest. One
+    /// failed call is held by its rate instead ([`Weights::capped`]).
+    fn allows(&mut self, cap: Cap, step: u32, op: &Op) -> bool {
+        let one_call = matches!(
+            op,
+            Op::StoreFault { .. }
+                | Op::HttpFault(_)
+                | Op::LandLate(_)
+                | Op::EnvFault(EnvFault::Source(..))
+        );
+        let Some(cause) = Cause::of(op).filter(|_| !one_call) else {
+            return true;
+        };
+        match self.0.iter_mut().find(|(made, _)| *made == cause) {
+            Some((_, last)) if step.saturating_sub(*last) <= cap.rest => return false,
+            Some((_, last)) => *last = step,
+            None => self.0.push((cause, step)),
+        }
+        true
+    }
 }
 
 /// The least and the most requests in a thousand the drawn rate of failures fails.
@@ -802,6 +994,8 @@ pub enum Base {
     Swarm,
     /// [`Weights::mixed`]: the default or a swarm, chosen by the seed.
     Mixed,
+    /// [`Weights::capped`].
+    Capped,
 }
 
 /// What built a [`Weights`]: its base and the settings put on top of it. Every constructor
@@ -829,6 +1023,7 @@ impl Origin {
             Base::Default => "LSR_SIM_DEFAULT=1 ",
             Base::Swarm => "LSR_SIM_SWARM=1 ",
             Base::Mixed => "",
+            Base::Capped => "LSR_SIM_CAPPED=1 ",
         };
         let large = if self.large { "LSR_SIM_LARGE=1 " } else { "" };
         let laws = if self.nightly_laws {
@@ -914,6 +1109,7 @@ impl Default for Weights {
             origin: Origin::of(Base::Default),
             ladder: None,
             permanent: Vec::new(),
+            cap: None,
             restore_polls: 0,
             restore_budget: None,
             bulk: 0,
@@ -1068,6 +1264,7 @@ impl Weights {
             origin: Origin::of(Base::Swarm),
             ladder: None,
             permanent: Vec::new(),
+            cap: None,
             restore_polls: 0,
             restore_budget: None,
             bulk: 0,
@@ -1173,6 +1370,61 @@ impl Weights {
             u32::try_from(below(&entropy, 81).saturating_add(10).saturating_mul(10)).unwrap_or(100)
         };
         mix.upload_doubt = below(&entropy, 2) == 0;
+        mix
+    }
+
+    /// The swarm mix of `seed` held to at most two causes of failure ([`Cause`]), each resting
+    /// between two faults ([`Cap`]), with requests and store calls failing in at most a tenth of
+    /// the steps each, and no request landing late in a run with an operator's mistake. Ordinary
+    /// work keeps the swarm's weights.
+    #[must_use]
+    pub fn capped(seed: Seed) -> Self {
+        let cap = Cap::drawn(&SeededEntropy::new(seed.stream(53)));
+        let mut mix = Self::swarm(seed);
+        // A cause that was drawn acts, though the swarm left its kind out.
+        let held = |weight: u32, on: bool| if on { weight.max(10) } else { 0 };
+        let (replica, local) = (cap.allows(Cause::Replica), cap.allows(Cause::Local));
+        let crash = cap.allows(Cause::Crash);
+        mix.crash = held(mix.crash, crash);
+        mix.lying_wal_sync &= crash;
+        mix.kill_after_fault &= crash;
+        mix.env_fault = held(mix.env_fault, local);
+        mix.second_writer = held(mix.second_writer, cap.allows(Cause::SecondWriter));
+        mix.staging_damage = held(mix.staging_damage, cap.allows(Cause::StagingDamage));
+        mix.wal_damage = held(mix.wal_damage, cap.allows(Cause::WalDamage));
+        if cap.allows(Cause::Clock) {
+            mix.clock_jump = mix.clock_jump.max(10);
+        }
+        mix.store_fault = 0;
+        mix.http_fault = 0;
+        let tenth = u32::try_from(mix.total() / 8).unwrap_or(1).max(1);
+        if replica || local {
+            mix.store_fault = tenth;
+        }
+        if replica && mix.remote_s3 {
+            mix.http_fault = tenth;
+        }
+        if !replica {
+            mix.latency_tail = false;
+            mix.upload_doubt = false;
+        }
+        if !replica || cap.has_misuse() {
+            mix.late = 0;
+        }
+        if !(replica && crash) {
+            mix.volume_loss = 0;
+        }
+        mix.permanent.retain(|condition| match condition {
+            crate::run::Condition::ReadersHeld => true,
+            crate::run::Condition::DiskFull => local,
+            crate::run::Condition::DeletesDenied
+            | crate::run::Condition::RequestsFail(_)
+            | crate::run::Condition::StoreDown
+            | crate::run::Condition::UploadsHang
+            | crate::run::Condition::CredentialsRevoked => replica,
+        });
+        mix.cap = Some(cap);
+        mix.origin = Origin::of(Base::Capped);
         mix
     }
 
@@ -1662,8 +1914,9 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
     let bulks = SeededEntropy::new(seed.stream(51));
     let losses = SeededEntropy::new(seed.stream(52));
     let mut previous = Previous::Other;
+    let mut rested = Rested::default();
     (0..steps)
-        .map(|_| {
+        .map(|n| {
             let mut drawn = draw(weights, &entropy);
             // Drawn at every step, as the others are.
             let bulk = bulk_pages(&bulks, weights.bulk);
@@ -1680,9 +1933,14 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
             let late = (weights.late > 0 && below(&lateness, 1000) < u64::from(weights.late))
                 .then(|| late(&lateness, weights.remote_parts.is_some()));
             let step = held.or(gray).or(late).unwrap_or(drawn);
+            // Holds, weather and store faults each draw from several causes.
+            let step = match (weights.cap, Cause::of(&step)) {
+                (Some(cap), Some(cause)) if !cap.allows(cause) => Op::Tick,
+                (Some(_) | None, _) => step,
+            };
             let how = below(&losses, 5);
-            let previous = std::mem::replace(&mut previous, Previous::of(&step));
-            match previous {
+            let before = std::mem::replace(&mut previous, Previous::of(&step));
+            let step = match before {
                 // The operator restarts the service once the outage is over, or the pod comes
                 // back on a fresh disk.
                 Previous::Outage if lost => match how {
@@ -1692,6 +1950,13 @@ pub fn history(seed: Seed, steps: u32, weights: &Weights) -> Vec<Op> {
                 },
                 Previous::Restart if lost => Op::EnvFault(EnvFault::WipeStaging),
                 Previous::Outage | Previous::Restart | Previous::Other => step,
+            };
+            match weights.cap {
+                Some(cap) if !rested.allows(cap, n, &step) => {
+                    previous = Previous::Other;
+                    Op::Tick
+                }
+                Some(_) | None => step,
             }
         })
         .collect()

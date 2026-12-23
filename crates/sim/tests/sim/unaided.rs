@@ -84,7 +84,8 @@ pub fn weights(seed: Seed) -> Weights {
 
 /// Every variable [`weights_with`] reads: a replay's failure line prints those set, so the line
 /// rebuilds the mix that ran.
-pub const MIX_VARS: [&str; 13] = [
+pub const MIX_VARS: [&str; 14] = [
+    "LSR_SIM_CAPPED",
     "LSR_SIM_SWARM",
     "LSR_SIM_DEFAULT",
     "LSR_SIM_HOLD",
@@ -107,6 +108,8 @@ pub fn weights_with(
 ) -> Weights {
     let mut weights = if var("LSR_SIM_SWARM").is_ok() {
         Weights::swarm(seed)
+    } else if var("LSR_SIM_CAPPED").is_ok() {
+        Weights::capped(seed)
     } else if var("LSR_SIM_DEFAULT").is_ok() {
         Weights::default()
     } else {
@@ -215,17 +218,21 @@ fn env_of(line: &str) -> std::collections::HashMap<String, String> {
 #[test]
 fn a_replay_line_rebuilds_the_mix_it_was_printed_for() {
     type Build = (&'static str, fn(Seed) -> Weights);
-    let builds: [Build; 10] = [
+    let builds: [Build; 12] = [
         ("mixed", Weights::mixed),
         ("mixed + laws (the go judge)", |s| {
             Weights::mixed(s).with_nightly_laws(s)
         }),
         ("swarm", Weights::swarm),
-        ("swarm + laws (the soak)", |s| {
-            Weights::swarm(s).with_nightly_laws(s)
-        }),
-        ("swarm + laws + large (the long set)", |s| {
+        ("swarm + laws", |s| Weights::swarm(s).with_nightly_laws(s)),
+        ("swarm + laws + large", |s| {
             Weights::swarm(s).with_nightly_laws(s).with_large_sizes()
+        }),
+        ("capped + laws (the soak)", |s| {
+            Weights::capped(s).with_nightly_laws(s)
+        }),
+        ("capped + laws + large (the long set)", |s| {
+            Weights::capped(s).with_nightly_laws(s).with_large_sizes()
         }),
         ("default", |_| Weights::default()),
         ("default + laws", |s| {

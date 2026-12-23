@@ -48,9 +48,10 @@ fn pinned() -> Option<GoJudge> {
     Some(GoJudge::new(move |replica| ask_go(&binary, replica)))
 }
 
-/// The mix a seed runs under: the mixed set with the nightly's laws.
+/// The mix a seed runs under: the soak's, at most two causes of failure a run
+/// (`docs/decisions/D754.md`).
 fn weights(seed: Seed) -> Weights {
-    Weights::mixed(seed).with_nightly_laws(seed)
+    Weights::capped(seed).with_nightly_laws(seed)
 }
 
 #[expect(

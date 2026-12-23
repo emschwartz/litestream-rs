@@ -41,9 +41,10 @@ const STEPS: u32 = 300;
 /// The large profile's step count (`docs/decisions/D277.md`).
 const LONG_STEPS: u32 = 5_000;
 
-/// The mix the rotating soak runs a seed under.
+/// The mix the rotating soak runs a seed under: at most two causes of failure a run
+/// (`docs/decisions/D754.md`).
 fn mix(seed: Seed) -> Weights {
-    Weights::swarm(seed).with_nightly_laws(seed)
+    Weights::capped(seed).with_nightly_laws(seed)
 }
 
 /// The mix the long set runs a seed under.
@@ -147,10 +148,10 @@ fn deadline(until: Instant, seconds: u64) -> Instant {
 }
 
 /// The mix of the rotating set, as the record line and the reach file name it.
-const MIX: &str = "swarm + nightly laws";
+const MIX: &str = "capped + nightly laws";
 
 /// The mix of the large profile.
-const LONG_MIX: &str = "swarm + nightly laws + large sizes";
+const LONG_MIX: &str = "capped + nightly laws + large sizes";
 
 /// The base seed: `LSR_SIM_DAY` (a UTC date, `YYYYMMDD`) names a night's
 /// range, else `LSR_SIM_BASE_SEED` is the seed itself.
