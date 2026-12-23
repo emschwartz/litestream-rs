@@ -78,7 +78,8 @@ fn with_child(setup: &Setup, mode: &str, code: i32) -> Command {
 /// The child's side; does nothing unless the daemon started it. Modes: `read-lock` tries a
 /// TRUNCATE checkpoint (BUSY while the daemon's read transaction is held), writes ten
 /// rows and exits; `signal` waits for a signal and exits; `abort` waits for a signal
-/// and then dies by SIGABRT, a signal the daemon did not send; `ignore` ignores
+/// and then dies by SIGABRT, a signal the daemon did not send; `slow` waits for a signal
+/// and exits a second later; `ignore` ignores
 /// signals; `die` keeps the default actions; `exit` exits at once. Each prints
 /// `child:` lines on stdout.
 #[test]
@@ -107,7 +108,7 @@ fn exec_child() {
             say("wrote".to_owned());
             std::process::exit(code);
         }
-        "signal" | "abort" | "ignore" => {
+        "signal" | "abort" | "ignore" | "slow" => {
             use signal_hook::consts::{SIGINT, SIGTERM};
             let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]).unwrap();
             say(format!("ready pid={}", std::process::id()));
@@ -115,6 +116,14 @@ fn exec_child() {
                 match mode.as_str() {
                     "signal" => {
                         say(format!("got {signal}"));
+                        std::process::exit(code);
+                    }
+                    "slow" => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the child is a real process that is slow to stop"
+                        )]
+                        std::thread::sleep(Duration::from_secs(1));
                         std::process::exit(code);
                     }
                     "abort" => {
@@ -257,11 +266,29 @@ fn a_clean_child_with_a_database_that_did_not_start_exits_1() {
     );
 }
 
+/// Go bounds the whole shutdown, the child included, by `shutdown-timeout`: a child slower to
+/// stop than `shutdown-sync-timeout` is waited for.
+#[test]
+fn a_slow_child_is_waited_for_within_shutdown_timeout() {
+    let setup = setup("shutdown-sync-timeout: 200ms\nshutdown-timeout: 1m\n", "");
+    drop(database(&setup.db));
+    let mut daemon = Daemon::spawn(with_child(&setup, "slow", 0));
+    daemon.wait_for(&["child: ready"]);
+    daemon.signal("TERM");
+    let (_, out) = daemon.finish();
+    assert!(!out.iter().any(|l| l.contains("killing it")), "{out:#?}");
+    let ended = &out[index(&out, "msg=\"subprocess ended\"")];
+    assert!(ended.contains("code=0"), "{ended}");
+}
+
 /// A child that ignores the forwarded signal is killed at the shutdown deadline, as Go
 /// kills it when its shutdown times out; the run is not clean.
 #[test]
 fn a_child_that_ignores_the_signal_is_killed_at_the_deadline() {
-    let setup = setup("shutdown-sync-timeout: 200ms\n", "");
+    let setup = setup(
+        "shutdown-sync-timeout: 200ms\nshutdown-timeout: 200ms\n",
+        "",
+    );
     drop(database(&setup.db));
     let mut daemon = Daemon::spawn(with_child(&setup, "ignore", 0));
     daemon.wait_for(&["child: ready"]);

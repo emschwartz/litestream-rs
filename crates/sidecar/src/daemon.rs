@@ -20,9 +20,10 @@
 //!
 //! **Stop.** The first SIGINT or SIGTERM, the `-exec` child's exit (see
 //! [`crate::supervise`]), or with `-once` the start finishing, ends the waiter and
-//! asks every replicator to stop within what is left of one deadline,
-//! `shutdown-sync-timeout` from that moment: all drain at once, so N databases take
-//! the budget once, not N times (Go closes them in turn). A second signal cuts every
+//! asks every replicator to stop within `shutdown-sync-timeout`, and within what is left of
+//! `shutdown-timeout` from that moment (of the sync timeout when that is longer), which also
+//! bounds the `-exec` child's stop: all drain at once, so N databases take the time once,
+//! not N times (Go closes them in turn). A second signal cuts every
 //! drain to nothing, and the cut is a state, not a one-off action: a database the waiter
 //! starts after it, and every drain the stop asks for after it, gets no time either.
 //! Each database's outcome is one log line.
@@ -198,7 +199,11 @@ pub(crate) struct Daemon {
     clock: Arc<dyn Clock>,
     started: Started,
     board: Board,
+    /// `shutdown-sync-timeout`: what each database's drain may take.
     grace: Duration,
+    /// What the whole shutdown may take, the `-exec` child's stop included: Go's
+    /// `shutdown-timeout`, or the sync timeout when that is longer.
+    limit: Duration,
     slots: Arc<Mutex<Vec<Slot>>>,
 }
 
@@ -231,6 +236,7 @@ impl Daemon {
             started,
             board,
             grace: plan.shutdown_sync_timeout(),
+            limit: plan.shutdown_timeout().max(plan.shutdown_sync_timeout()),
             slots: Arc::new(Mutex::new(Vec::new())),
         };
         if plan.dbs().is_empty() {
@@ -512,8 +518,8 @@ impl Daemon {
         left
     }
 
-    /// Drains every running database within what is left of the one deadline begun at
-    /// `begun` (the signal, the child's exit, or now), and reports each. Each running one
+    /// Drains every running database within `shutdown-sync-timeout` and within what is left of
+    /// the shutdown begun at `begun` (the signal, the child's exit, or now), and reports each. Each running one
     /// ends, as asked, with a level-9 snapshot (`-once -force-snapshot`) and then a
     /// retention pass (`-once -enforce-retention`).
     #[must_use]
@@ -538,7 +544,7 @@ impl Daemon {
                     if retention {
                         replicator.request_final_retention();
                     }
-                    Some(replicator.stop(self.left(begun)))
+                    Some(replicator.stop(self.window(begun)))
                 }
                 Entry::Waiting | Entry::Failed => None,
             })
@@ -612,7 +618,12 @@ impl Daemon {
             .unix_millis()
             .saturating_sub(begun.unix_millis());
         let spent = Duration::from_millis(u64::try_from(spent).unwrap_or(0));
-        self.started.budget(self.grace.saturating_sub(spent))
+        self.started.budget(self.limit.saturating_sub(spent))
+    }
+
+    /// What each database's drain gets of the shutdown begun at `begun`.
+    fn window(&self, begun: lsr_ltx::Timestamp) -> Duration {
+        self.left(begun).min(self.grace)
     }
 
     /// Logs how the database at `path` ended. `replicated` is the newest transaction its replica

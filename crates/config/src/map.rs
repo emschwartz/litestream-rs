@@ -83,6 +83,7 @@ mod go {
 pub struct Plan {
     dbs: Vec<DbPlan>,
     shutdown_sync_timeout: Duration,
+    shutdown_timeout: Duration,
     notes: Vec<Note>,
 }
 
@@ -97,6 +98,12 @@ impl Plan {
     #[must_use]
     pub fn shutdown_sync_timeout(&self) -> Duration {
         self.shutdown_sync_timeout
+    }
+
+    /// The bound on the daemon's whole shutdown, its `-exec` child included.
+    #[must_use]
+    pub fn shutdown_timeout(&self) -> Duration {
+        self.shutdown_timeout
     }
 
     /// Settings accepted with no effect, to log once at start.
@@ -374,6 +381,7 @@ pub fn plan(config: &GoConfig, env: &dyn Env) -> Result<Plan, MapError> {
         Ok(Plan {
             dbs,
             shutdown_sync_timeout: config.shutdown_sync_timeout().to_std().unwrap_or_default(),
+            shutdown_timeout: config.shutdown_timeout().to_std().unwrap_or_default(),
             notes: found.notes,
         })
     } else {

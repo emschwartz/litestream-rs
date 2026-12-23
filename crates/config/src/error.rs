@@ -405,6 +405,13 @@ pub enum WarningKind {
         /// Why.
         why: &'static str,
     },
+    /// A `shutdown-timeout` that is not a positive duration string: Go warns and keeps its
+    /// default.
+    #[error("is not a positive duration; using {used}, as Go does")]
+    UnusableShutdownTimeout {
+        /// The default used instead.
+        used: GoDuration,
+    },
     /// A duration written as a bare number, which Go reads as nanoseconds.
     #[error(
         "a bare number is a duration in nanoseconds ({value}), as Go reads it; add a unit if that is not what you mean"
