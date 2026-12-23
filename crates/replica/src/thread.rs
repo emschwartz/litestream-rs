@@ -834,6 +834,8 @@ impl Worker {
         let (wal_bytes, db_bytes) = self.sizes();
         let fail_stop = self.fail_stop();
         self.keep_gate(now);
+        // Before health is published, so whoever reads the stop there finds the WAL free.
+        self.end_stopped_read();
         let phase = self.phase();
         let degraded = self.degraded();
         let resnapshot = self.actor.pending_snapshot();
@@ -921,6 +923,22 @@ impl Worker {
         self.gate_retry = kept
             .is_err()
             .then(|| later(now, self.config.poll_interval.get()));
+    }
+
+    /// Ends the read transaction of a stopped engine that holds no writes. It replicates nothing
+    /// more, and the transaction would keep SQLite from restarting the WAL, which would grow with
+    /// the application's writes until the disk is full (`docs/decisions/D762.md`). Each health
+    /// reading ([`Self::left`]) takes it again, so each one is followed by this.
+    fn end_stopped_read(&self) {
+        let stopped = matches!(self.phase(), Phase::Stopped(_));
+        if stopped
+            && self.writes() == Writes::Allowed
+            && let Some(sqlite) = &self.sqlite
+        {
+            // A ROLLBACK of a read has no work to lose. One that fails leaves the lock held,
+            // which health shows as a growing WAL, and the next reading's release tries again.
+            let _still_held = sqlite.end_read();
+        }
     }
 
     /// Whether writes are held now: the lock's own state, with the reason judged.
