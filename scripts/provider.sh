@@ -5,7 +5,8 @@
 # variables already set (a cloud session's environment carries them that way). One fresh run
 # prefix goes in LSR_PROVIDER_PREFIX, and everything the command writes sits under it. When the
 # command ends, this script deletes the prefix's objects and aborts its multipart uploads with
-# the aws CLI, lists both again, and fails if either is not empty.
+# the aws CLI, lists both again, and fails if either is not empty. With
+# LSR_PROVIDER_KEEP_ON_FAILURE set (the soak recipe), a command that fails keeps its prefix.
 set -euo pipefail
 provider="${1:?usage: provider.sh <tigris|aws|r2> <command...>}"
 shift
@@ -85,5 +86,10 @@ cleanup() {
 }
 status=0
 "$@" || status=$?
+# A failed soak's replica is its evidence; the harness prints the command that deletes it.
+if [ "$status" -ne 0 ] && [ -n "${LSR_PROVIDER_KEEP_ON_FAILURE:-}" ]; then
+    echo "provider: the command failed, so prefix $prefix is kept" >&2
+    exit $status
+fi
 cleanup || [ "$status" -ne 0 ] || status=1
 exit $status
