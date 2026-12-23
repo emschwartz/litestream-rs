@@ -40,3 +40,22 @@ fn a_missing_staged_file_is_lost_however_staging_is_read() {
         assert!(files(&remote).is_empty());
     }
 }
+
+/// A staged file that cannot be opened is not a lost one: the step fails with what the store
+/// said, and the next step sends the file.
+#[test]
+fn a_staged_file_that_cannot_be_opened_is_not_lost() {
+    let (staging, remote) = (Probe::default(), MemStore::default());
+    staging.log().hold_open = true;
+    stage(&staging.inner, 1);
+    let denied = StoreError::Denied {
+        op: StoreOp::Read,
+        denial: crate::Denial::said("denied"),
+    };
+    staging.log().fail_open = Some(denied);
+    let begun = UploadState::At(None);
+    let failed = block_on(upload_next(begun, &staging, &remote, Some(txid(1)))).unwrap_err();
+    assert_eq!(failed.fault, Fault::LocalIo);
+    let sent = block_on(upload_next(begun, &staging, &remote, Some(txid(1)))).unwrap();
+    assert_eq!(sent.state, UploadState::At(Some(txid(1))));
+}

@@ -202,6 +202,8 @@ struct Log {
     hidden: Option<FileKey>,
     /// Whether the store holds a file open when asked to ([`ObjectStore::open`]).
     hold_open: bool,
+    /// What the next open of a file fails with.
+    fail_open: Option<StoreError>,
     /// Files it was asked to hold open, and did.
     opens: u32,
     /// Reads through what it held open.
@@ -363,9 +365,15 @@ impl ObjectStore for Probe {
         &self,
         key: &FileKey,
     ) -> impl Future<Output = Result<Option<Box<dyn Opened>>, StoreError>> + Send {
-        let hold = self.log().hold_open;
+        let (hold, failed) = {
+            let mut log = self.log();
+            (log.hold_open, log.fail_open.take())
+        };
         let (inner, log, key) = (self.inner.clone(), Arc::clone(&self.log), *key);
         async move {
+            if let Some(err) = failed {
+                return Err(err);
+            }
             if !hold {
                 return Ok(None);
             }
