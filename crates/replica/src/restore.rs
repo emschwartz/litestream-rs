@@ -5,6 +5,7 @@
 //! and blocks until done; a runtime that cannot start fails it as a transient store error. The restore writes a scratch file
 //! beside the target and publishes it by hard link only after every file verified
 //! ([`crate::local::FileSink`]); an existing target or a stale sidecar is refused, never replaced.
+//! The target's missing directories are made first, and removed again when nothing is published.
 //!
 //! A restore then records a takeover record through the transaction it restored, in the target's
 //! meta directory as the replicator's [`Config`] names it (`Restore::config`; the default
@@ -14,7 +15,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::local::{CreateError, FileSink, IntegrityCheck};
+use crate::local::{CreateError, FileSink, IntegrityCheck, create_parents, remove_created};
 use lsr_core::{
     Depth, Report, RestoreOptions, RestoreTarget, Restored, StoreError, StoreOp, TakeoverRecord,
     VerifyError,
@@ -45,11 +46,13 @@ pub struct Restore {
 }
 
 /// Restores into a new database at `to` what `how` asks for from `store`, then records the
-/// takeover record that lets a replicator build on the replica it came from.
+/// takeover record that lets a replicator build on the replica it came from. Missing
+/// directories above `to` are created, as Go's restore does, and removed again when the
+/// restore publishes nothing, an empty replica's included.
 ///
 /// # Errors
-/// [`RestoreError::Destination`] when `to` (or a sidecar beside it) exists or the scratch file
-/// cannot be made; [`RestoreError::Restore`] when the replica has no exact answer or a read,
+/// [`RestoreError::Destination`] when `to` (or a sidecar beside it) exists, or its directory or
+/// the scratch file cannot be made; [`RestoreError::Restore`] when the replica has no exact answer or a read,
 /// a file or the publish fails; [`RestoreError::NoMetaDir`]
 /// when `to` names no file and no meta directory was configured. Nothing is published on these
 /// errors, except a publish failure that says it left the database visible, and
@@ -63,11 +66,11 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
         .ok_or_else(|| RestoreError::NoMetaDir {
             path: to.to_owned(),
         })?;
-    let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
-    let restored = block_on_with(|| async {
-        lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
-    })
-    .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
+    let created = create_parents(to).map_err(|source| CreateError::Parent {
+        path: to.to_owned(),
+        source,
+    })?;
+    let restored = publish(store, to, how).inspect_err(|_| remove_created(&created))?;
     write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
         RestoreError::TrustRecord {
             restored,
@@ -75,6 +78,15 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
         }
     })?;
     Ok(restored)
+}
+
+/// The database alone, into a directory that exists. A failure leaves no scratch file.
+fn publish(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
+    let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
+    Ok(block_on_with(|| async {
+        lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
+    })
+    .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??)
 }
 
 /// Records a takeover record through `through` in the meta directory `meta` (created if
