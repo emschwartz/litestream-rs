@@ -638,14 +638,16 @@ impl Actor {
     /// Whether the send in flight stopped for parts its upload has in flight. A tick has
     /// nothing to do on it until one ends, and says nothing of it in its [`Next`]: the store
     /// wakes the waker of the tick that asked (`docs/decisions/D233.md`). A driver that does
-    /// not wait on that waker asks here, and steps again instead of waiting for the WAL.
+    /// not wait on that waker asks here, and steps again instead of waiting for the WAL. A
+    /// snapshot that waits for its transaction's level-0 file waits for no part.
     #[must_use]
     pub fn awaits_parts(&self) -> bool {
         self.engine.in_flight.waits()
-            || self
-                .engine
-                .slicing()
-                .is_some_and(|sliced| sliced.handoff().waits)
+            || (!self.engine.snapshot_held()
+                && self
+                    .engine
+                    .slicing()
+                    .is_some_and(|sliced| sliced.handoff().waits))
     }
 
     /// What the actor is doing.

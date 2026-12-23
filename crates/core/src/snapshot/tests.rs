@@ -168,6 +168,7 @@ impl Rig {
             db,
             &Replica(&self.remote),
             ts(now),
+            Some(proof.position().txid()),
         ))
     }
 

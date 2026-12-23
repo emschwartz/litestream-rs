@@ -2,9 +2,10 @@
 //!
 //! Go writes it through `SnapshotReader` while holding `chkMu` (`db.go:2877-2960`,
 //! `3102-3117`): pages from the database file, overlaid with the WAL frames up to
-//! the last synced offset, so no checkpoint runs under it. Here the proof is
-//! the lock: a [`SyncedThrough`] is borrowed for the whole write, and the actor
-//! that holds it is the only thing that can start a checkpoint.
+//! the last synced offset, so no checkpoint runs under it. Here a snapshot begins
+//! from a [`SyncedThrough`], each slice that reads checks that the read it was
+//! proven under still holds, and the actor, the only thing that can start a
+//! checkpoint, starts none until the last page is read ([`Snapshotting`]).
 //!
 //! The page sources are the sync step's snapshot step ([`scan_whole`],
 //! [`plan_pages`], the shared `stage`): frames of the current generation up to
@@ -53,8 +54,9 @@ pub struct SnapshotFailed {
 
 /// Writes the level-9 file for `proof`'s transaction: `1..=txid`.
 ///
-/// `proof` is borrowed: the checkpoint that follows needs it. `now` is clamped
-/// to the proof's timestamp so a snapshot never predates the file it covers.
+/// `now` is clamped to the proof's timestamp so a snapshot never predates the file it covers.
+/// `confirmed` is what the replica holds: only a drain that has uploaded everything writes a
+/// snapshot whole, so one the replica does not reach yet is a bug, and is not published.
 ///
 /// # Errors
 /// [`SnapshotFailed`]. Retrying the same call is safe: the key is the same and
@@ -65,12 +67,10 @@ pub(crate) async fn write_snapshot<W: WalSource, P: PageSource, S: Role>(
     db: &mut P,
     remote: &S,
     now: Timestamp,
+    confirmed: Option<Txid>,
 ) -> Result<FileInfo, SnapshotFailed> {
     let mut snapshot = Snapshotting::begin(proof, wal, remote, now).await?;
     let key = snapshot.key();
-    // Only a drain that has uploaded everything writes one whole, so the replica holds the
-    // proof's transaction.
-    let confirmed = Some(proof.position().txid());
     let sources = (wal, db);
     match snapshot
         .slice::<_, _, S>(sources, u64::MAX, true, confirmed)
