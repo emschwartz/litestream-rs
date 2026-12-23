@@ -173,8 +173,9 @@ classes! {
     StoreErrorAfterPublish = "StoreFault.ErrorAfterPublish", Once;
     StoreSizeMismatch = "StoreFault.SizeMismatch", Once;
     StoreChecksumMismatch = "StoreFault.ChecksumMismatch", Once;
-    StoreCorruptPublish = "StoreFault.CorruptPublish", Once;
-    StoreFlipByteOnRead = "StoreFault.FlipByteOnRead", Once;
+    // Undrawn: retired from the random mix (docs/decisions/D748.md); scenarios still write them.
+    StoreCorruptPublish = "StoreFault.CorruptPublish", Undrawn;
+    StoreFlipByteOnRead = "StoreFault.FlipByteOnRead", Undrawn;
     StoreRate = "StoreFault.Rate", Lasting;
     EnvDeleteWal = "EnvFault.DeleteWal", Once;
     EnvWipeStaging = "EnvFault.WipeStaging", Once;
@@ -240,7 +241,8 @@ classes! {
     HoldStoreDown = "Hold.StoreDown", Lasting;
     HoldCredentialsRevoked = "Hold.CredentialsRevoked", Lasting;
     HoldDiskFull = "Hold.DiskFull", Lasting;
-    HoldLyingReads = "Hold.LyingReads", Lasting;
+    // Undrawn: retired from the random mix with FlipByteOnRead (docs/decisions/D748.md).
+    HoldLyingReads = "Hold.LyingReads", Undrawn;
     HoldReadersHeld = "Hold.ReadersHeld", Lasting;
     HoldWal = "Hold.Wal", Lasting;
     HoldLyingDisk = "Hold.LyingDisk", Lasting;
