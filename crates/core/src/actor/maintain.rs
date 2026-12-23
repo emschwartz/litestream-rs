@@ -432,9 +432,12 @@ impl Actor {
                 let event = MaintainedEvent::Waiting { held: None };
                 return self.ran_maintained(event, now);
             }
-            // The byte cap cut the step short, or the read transaction was retaken under it:
-            // the next listing plans the snapshot again.
-            Ok((files, None)) => return self.ran(Event::Synced { files }, now),
+            // The byte cap cut the step short, or the read transaction was retaken under it.
+            // The other jobs go on, and the snapshot is planned again after its level's wait.
+            Ok((files, None)) => {
+                self.engine.maintain.state.snapshot_unproven(now);
+                return self.ran(Event::Synced { files }, now);
+            }
             // A failed step waits on the sync task, and the listing with it:
             // the next is due when the step may run again, not at once.
             Err(Tick::Ran { event, .. }) => {

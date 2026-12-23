@@ -411,12 +411,20 @@ impl Remembered {
         !matches!((frontier, dest), (Some(source), Some(dest)) if source <= dest)
     }
 
-    /// When the snapshot's window opens, if the current one is closed.
-    fn snapshot_closed_until(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
+    /// When the snapshot can next be due, if it is not now: when its next window opens, if the
+    /// current one is closed, or after its wait, if a try failed. No listing is needed to learn
+    /// either.
+    fn snapshot_closed_until(
+        &self,
+        config: &Maintenance,
+        state: &MaintainState,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
         let (start, next) = next_window(now, config.snapshot_interval());
         self.snapshot
             .is_some_and(|info| created_after(&info, start))
             .then_some(next)
+            .or_else(|| state.backing_off_until(Level::SNAPSHOT, now))
     }
 
     /// Whether the last whole listing found a file at a level above the configured top. A short
@@ -453,7 +461,7 @@ impl Remembered {
             })
         };
         Plan {
-            snapshot: self.snapshot_closed_until(config, now).is_none(),
+            snapshot: self.snapshot_closed_until(config, state, now).is_none(),
             retention: matches!(
                 (config.retention(), config.l0_retention()),
                 (RetentionMode::Enforce, super::L0Retention::After(_))
@@ -499,7 +507,7 @@ impl Remembered {
             check(2),
             self.retention_wake,
             self.full_by,
-            self.snapshot_closed_until(config, now),
+            self.snapshot_closed_until(config, state, now),
         ]
         .into_iter()
         .flatten()

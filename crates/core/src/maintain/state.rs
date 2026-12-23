@@ -236,6 +236,13 @@ impl MaintainState {
         }
     }
 
+    /// Notes a snapshot whose own sync step gave no proof to begin from. It waits as after a
+    /// failure: planned again at once, a writer that outruns every such step would cost a whole
+    /// listing for each.
+    pub(crate) fn snapshot_unproven(&mut self, now: Timestamp) {
+        self.fail(Level::SNAPSHOT, now, None);
+    }
+
     fn record_compact(&mut self, now: Timestamp, job: &CompactJob, outcome: &Outcome) {
         let level = job.level();
         match outcome {
