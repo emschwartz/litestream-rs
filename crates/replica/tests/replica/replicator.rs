@@ -652,6 +652,37 @@ fn ended(stop: StopFuture) -> Option<StopOutcome> {
     outcome.recv_timeout(Duration::from_secs(20)).ok()
 }
 
+/// A later, shorter stop ends the wait of an earlier one too, with the thread inside a request:
+/// a second signal cuts a drain the daemon already waits on.
+#[test]
+fn a_later_shorter_stop_ends_an_earlier_wait() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let stall = faulty.stall_lists.lock().unwrap();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: config(),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |_| faulty.listing.load(Ordering::SeqCst));
+    let first = replicator.stop(PATIENCE);
+    clock.advance(Duration::from_secs(1));
+    let second = replicator.stop(Duration::ZERO).wait().outcome;
+    assert!(
+        matches!(second, StopOutcome::DeadlineReached(_)),
+        "{second:?}"
+    );
+    assert_eq!(ended(first), Some(second));
+    drop(stall);
+}
+
 /// A shutdown grace of zero is Go's shutdown sync timeout of zero: one final sync and no
 /// retries (`db.go:1438`), so a stop ends at its first failure instead of waiting out a backoff.
 #[test]

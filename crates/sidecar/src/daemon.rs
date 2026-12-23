@@ -23,7 +23,9 @@
 //! asks every replicator to stop within `shutdown-sync-timeout`, and within what is left of
 //! `shutdown-timeout` from that moment (of the sync timeout when that is longer), which also
 //! bounds the `-exec` child's stop: all drain at once, so N databases take the time once,
-//! not N times (Go closes them in turn). A second signal cuts every
+//! not N times (Go closes them in turn). Under `-once` the drain has no deadline until a
+//! signal, as Go's `runOnce`, and each database gives up at its first failure, as Go returns its
+//! first error. A second signal cuts every
 //! drain to nothing, and the cut is a state, not a one-off action: a database the waiter
 //! starts after it, and every drain the stop asks for after it, gets no time either.
 //! Each database's outcome is one log line.
@@ -48,14 +50,16 @@ use lsr_replica::{
     Unfinished, lock, restore_if_missing,
 };
 
-use crate::exec::ChildEnd;
+use crate::exec::{ChildEnd, Wake};
 use crate::health::{Board, DbState, Entry};
 use crate::logging::{DbEvents, Logger, Value, stop_fields};
 use crate::signals;
 
-/// The line a drain that ran out of time logs: the replica holds nothing committed after the
-/// transaction it names, so a restore lacks those commits until the next start uploads them.
-const NOT_DRAINED: &str = "database not drained: deadline reached, the replica lacks every commit after last_replicated_txid";
+/// The line a drain that ran out of time, or gave up at its one try, logs: the replica holds
+/// nothing committed after the transaction it names, so a restore lacks those commits until the
+/// next start uploads them.
+const NOT_DRAINED: &str =
+    "database not drained, the replica lacks every commit after last_replicated_txid";
 
 /// How one database ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,10 +164,14 @@ impl Started {
 
     /// Cuts every drain to nothing, now and from now on.
     pub(crate) fn cut(&self) {
-        let mut drains = lock(&self.0);
-        drains.cut = true;
-        for replicator in &drains.replicators {
-            drop(replicator.stop(Duration::ZERO));
+        lock(&self.0).cut = true;
+        self.stop_within(Duration::ZERO);
+    }
+
+    /// Ends every drain within `within` from now; one with less time keeps it.
+    fn stop_within(&self, within: Duration) {
+        for replicator in &lock(&self.0).replicators {
+            drop(replicator.stop(within));
         }
     }
 
@@ -187,8 +195,17 @@ pub(crate) enum Mode {
     /// `-once`: no waiter, so such a start is a failed start, as is a database that does not
     /// exist (it would end clean without replicating otherwise), and no replicator runs
     /// maintenance, as Go switches its monitors off before it opens the store
-    /// (`docs/decisions/D221.md`).
+    /// (`docs/decisions/D221.md`). Each replicator's one drain ends at its first failure.
     Once,
+}
+
+/// When the drains of [`Daemon::stop`] must end.
+pub(crate) enum Deadline {
+    /// Within what is left of the shutdown that began then.
+    Since(lsr_ltx::Timestamp),
+    /// None until a signal arrives here, as Go's `runOnce` has none: under `-once` the drain is
+    /// the whole run.
+    AtSignal(Receiver<Wake>),
 }
 
 /// The daemon over a plan.
@@ -339,6 +356,9 @@ impl Daemon {
         config.if_replication_stops = self.if_replication_stops;
         if self.mode == Mode::Once {
             config.maintenance = config.maintenance.one_off();
+            // Go's `runOnce` syncs once and returns at the first error, so the drain tries once
+            // too: with no deadline, one that retried would not end.
+            config.shutdown_grace = Duration::ZERO;
         }
         let started = Replicator::start(
             path,
@@ -518,15 +538,15 @@ impl Daemon {
         left
     }
 
-    /// Drains every running database within `shutdown-sync-timeout` and within what is left of
-    /// the shutdown begun at `begun` (the signal, the child's exit, or now), and reports each. Each running one
-    /// ends, as asked, with a level-9 snapshot (`-once -force-snapshot`) and then a
-    /// retention pass (`-once -enforce-retention`).
+    /// Drains every running database by `deadline`, one begun at the signal, the child's exit or
+    /// now giving each drain `shutdown-sync-timeout` of it, and reports each. Each running one
+    /// ends, as asked, with a level-9 snapshot (`-once -force-snapshot`) and then a retention
+    /// pass (`-once -enforce-retention`).
     #[must_use]
     pub(crate) fn stop(
         &self,
         waiter: Option<Waiter>,
-        begun: lsr_ltx::Timestamp,
+        deadline: Deadline,
         snapshot: bool,
         retention: bool,
     ) -> Finished {
@@ -544,11 +564,18 @@ impl Daemon {
                     if retention {
                         replicator.request_final_retention();
                     }
-                    Some(replicator.stop(self.window(begun)))
+                    Some(replicator.stop(match &deadline {
+                        Deadline::Since(begun) => self.window(*begun),
+                        Deadline::AtSignal(_) => self.started.budget(Duration::MAX),
+                    }))
                 }
                 Entry::Waiting | Entry::Failed => None,
             })
             .collect();
+        // Only now, so a signal cannot end a drain before its snapshot and retention are asked for.
+        if let Deadline::AtSignal(wake) = deadline {
+            self.end_at_signal(wake);
+        }
         let mut dbs = Vec::new();
         for (slot, sync) in slots.iter().zip(syncs) {
             let path = slot.plan.path().to_owned();
@@ -606,6 +633,24 @@ impl Daemon {
     #[must_use]
     pub(crate) fn now(&self) -> lsr_ltx::Timestamp {
         self.clock.now()
+    }
+
+    /// The first signal of a `-once` run begins its shutdown, which bounds what is left of the
+    /// drains; a further one cuts them, as in any run.
+    fn end_at_signal(&self, wake: Receiver<Wake>) {
+        let (log, started) = (Arc::clone(&self.log), self.started.clone());
+        let window = self.window(self.now());
+        let spawned = lsr_replica::stack::spawn("lsr-once", move || {
+            if let Ok(Wake::Signal(signal)) = wake.recv() {
+                signalled(&log, signal);
+                started.stop_within(window);
+            }
+        });
+        if let Err(error) = spawned {
+            let fields = [("error", error.to_string().into())];
+            self.log
+                .error("cannot watch for a signal during -once", &fields);
+        }
     }
 
     /// What is left of the shutdown budget begun at `begun`; nothing once a second signal
@@ -696,13 +741,12 @@ impl Daemon {
     pub(crate) fn log(&self) -> &Logger {
         &self.log
     }
+}
 
-    /// Logs the signal that began the shutdown.
-    pub(crate) fn signalled(&self, signal: i32) {
-        let fields = [("signal", signals::name(signal).into())];
-        self.log
-            .info("signal received, litestream shutting down", &fields);
-    }
+/// Logs the signal that began the shutdown.
+pub(crate) fn signalled(log: &Logger, signal: i32) {
+    let fields = [("signal", signals::name(signal).into())];
+    log.info("signal received, litestream shutting down", &fields);
 }
 
 /// The waiter thread and its stop.
@@ -998,7 +1042,7 @@ mod tests {
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert!(
             out.contains(
-                "msg=\"database not drained: deadline reached, the replica lacks every commit after last_replicated_txid\""
+                "msg=\"database not drained, the replica lacks every commit after last_replicated_txid\""
             ),
             "{out}"
         );
@@ -1060,7 +1104,7 @@ mod tests {
         app.execute_batch("COMMIT").unwrap();
         assert!(!daemon.retry_waiting());
         assert!(matches!(state(&board), DbState::Running(_)));
-        drop(daemon.stop(None, daemon.now(), false, false));
+        drop(daemon.stop(None, Deadline::Since(daemon.now()), false, false));
     }
 
     /// A second daemon on a meta directory another one holds waits for the lock instead of
@@ -1106,10 +1150,10 @@ mod tests {
         let (_new_app, new, new_board) = make("new.db");
         assert!(matches!(state(&new_board), DbState::Waiting));
         assert!(new.retry_waiting(), "the lock is held: still waiting");
-        drop(old.stop(None, old.now(), false, false));
+        drop(old.stop(None, Deadline::Since(old.now()), false, false));
         assert!(!new.retry_waiting());
         assert!(matches!(state(&new_board), DbState::Running(_)));
-        drop(new.stop(None, new.now(), false, false));
+        drop(new.stop(None, Deadline::Since(new.now()), false, false));
     }
 
     fn start_from(text: &str, mode: Mode) -> (Daemon, Board) {
@@ -1160,7 +1204,7 @@ mod tests {
             .unwrap();
         let (daemon, board) = start_from(&text("busy.db", "busy-meta"), Mode::Once);
         assert!(matches!(board.views().remove(0).state, DbState::Failed));
-        let finished = daemon.stop(None, daemon.now(), false, false);
+        let finished = daemon.stop(None, Deadline::Since(daemon.now()), false, false);
         assert!(!finished.clean());
         // Locked: another daemon holds the meta directory.
         let _holder = wal_db(&dir.path().join("a.db"));
@@ -1168,9 +1212,9 @@ mod tests {
         let (first, _) = start_from(&text("a.db", "shared-meta"), Mode::Once);
         let (second, board) = start_from(&text("b.db", "shared-meta"), Mode::Once);
         assert!(matches!(board.views().remove(0).state, DbState::Failed));
-        let finished = second.stop(None, second.now(), false, false);
+        let finished = second.stop(None, Deadline::Since(second.now()), false, false);
         assert!(!finished.clean());
-        drop(first.stop(None, first.now(), false, false));
+        drop(first.stop(None, Deadline::Since(first.now()), false, false));
     }
 
     /// A cut is a state: after a second signal, every drain the stop asks for gets nothing,

@@ -249,6 +249,8 @@ pub struct Faulty {
     pub panic_always: AtomicBool,
     /// A listing waits while the test holds this.
     pub stall_lists: Mutex<()>,
+    /// A listing has begun.
+    pub listing: AtomicBool,
 }
 
 impl Faulty {
@@ -260,6 +262,7 @@ impl Faulty {
             panics: AtomicU32::new(0),
             panic_always: AtomicBool::new(false),
             stall_lists: Mutex::new(()),
+            listing: AtomicBool::new(false),
         }
     }
 
@@ -305,6 +308,7 @@ impl ObjectStore for Faulty {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
+        self.listing.store(true, Ordering::SeqCst);
         drop(self.stall_lists.lock());
         self.gate(StoreOp::List)?;
         self.maybe_panic();

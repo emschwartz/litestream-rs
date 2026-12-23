@@ -63,7 +63,7 @@ pub use exec::{ChildEnd, During, ExecCommand, ExecError};
 pub use flags::{Parsed, UsageError};
 pub use http::{AddrError, MAX_CONNECTIONS, MAX_REQUEST, PPROF_NOT_SERVED};
 
-use crate::daemon::{Daemon, Mode};
+use crate::daemon::{Daemon, Deadline, Mode, signalled};
 use crate::exec::Wake;
 use crate::flags::{Flags, Source};
 use crate::health::Board;
@@ -134,16 +134,18 @@ pub fn run(args: &[String]) -> Result<Outcome, SidecarError> {
     let finished = if flags.once {
         daemon.stop(
             None,
-            daemon.now(),
+            Deadline::AtSignal(wake),
             flags.force_snapshot,
             flags.enforce_retention,
         )
     } else {
-        supervise::supervise(&daemon, command.as_ref(), &control, &wake)
+        let finished = supervise::supervise(&daemon, command.as_ref(), &control, &wake);
+        // A signal that came after the child's exit began the shutdown is still said.
+        if let Ok(Wake::Signal(signal)) = wake.try_recv() {
+            signalled(daemon.log(), signal);
+        }
+        finished
     };
-    if let Ok(Wake::Signal(signal)) = wake.try_recv() {
-        daemon.signalled(signal);
-    }
     let fields = [("clean", finished.clean().into())];
     daemon.log().info("litestream shut down", &fields);
     Ok(Outcome::Ran(finished))

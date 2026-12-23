@@ -3,13 +3,15 @@
 //! `-once` and `-restore-if-db-not-exists`, the log formats, and `lsr config check`.
 //! Every wait is on a line the daemon prints or on the process ending.
 
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::common::{Daemon, database, lsr, restores_to, rows, write};
+use crate::common::{Daemon, PATIENCE, database, lsr, restores_to, rows, write};
 
 /// `lsr replicate <args>`.
 fn start(args: &[&str]) -> Daemon {
@@ -130,6 +132,99 @@ fn a_zero_shutdown_sync_timeout_still_syncs_once() {
     restores_to(dir.path(), &replica, &app);
 }
 
+/// A server that accepts every connection and answers none, so a store request hangs on it;
+/// the channel says when a connection arrives.
+fn silent_server() -> (SocketAddr, Receiver<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (send, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+            if send.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, asked)
+}
+
+/// [`entry`] with an S3 replica served at `addr`.
+fn s3_entry(db: &Path, addr: SocketAddr) -> String {
+    format!(
+        "  - path: {}\n    replica:\n      type: s3\n      bucket: b\n      path: p\n      \
+         region: us-east-1\n      endpoint: http://{addr}\n      force-path-style: true\n      \
+         access-key-id: AKIDEXAMPLE\n      secret-access-key: secret\n",
+        db.display()
+    )
+}
+
+/// `-once` has no deadline until a signal arrives, as Go's `runOnce`: a shutdown timeout far
+/// shorter than the upload cuts nothing.
+#[test]
+fn once_is_not_cut_by_the_shutdown_sync_timeout() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    for _ in 0..8 {
+        app.execute("INSERT INTO t(v) VALUES (randomblob(2000000))", [])
+            .unwrap();
+    }
+    let cfg = config(
+        dir.path(),
+        &format!("shutdown-sync-timeout: 1ms\ndbs:\n{}", entry(&db, &replica)),
+    );
+    let (status, out) = finish(start(&["-once", "-config", cfg.to_str().unwrap()]));
+    assert_eq!(status.code(), Some(0), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
+/// Go's `-once` returns at its first error. With no deadline, a run that retried instead would
+/// never end against a store that stays broken.
+#[test]
+fn once_gives_up_at_the_first_failure() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    std::fs::create_dir_all(&replica).unwrap();
+    std::fs::write(replica.join("ltx"), b"in the way").unwrap();
+    let app = database(&db);
+    write(&app, 5);
+    let cfg = config(dir.path(), &format!("dbs:\n{}", entry(&db, &replica)));
+    let mut daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
+    // The boot may fail once before the drain is asked for, and once in it.
+    wait_retrying_under(&mut daemon, &["msg=\"database not drained"], 3);
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+}
+
+/// The first signal ends a `-once` run whose store never answers, within
+/// `shutdown-sync-timeout`.
+#[test]
+fn a_signal_ends_once_while_a_request_hangs() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    drop(database(&db));
+    let (addr, asked) = silent_server();
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "shutdown-sync-timeout: 100ms\ndbs:\n{}",
+            s3_entry(&db, addr)
+        ),
+    );
+    let daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
+    asked.recv_timeout(PATIENCE).unwrap();
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    // Cut while the request was still out: one that had failed by itself would be logged.
+    assert!(!out.contains("msg=retrying"), "{out}");
+}
+
 #[test]
 fn two_databases_from_one_config_drain_on_sigterm_and_restore() {
     let dir = TempDir::new().unwrap();
@@ -236,7 +331,7 @@ fn a_second_signal_cuts_the_drain() {
     assert_eq!(status.code(), Some(1), "{out}");
     assert!(
         out.contains(
-            "msg=\"database not drained: deadline reached, the replica lacks every commit after last_replicated_txid\""
+            "msg=\"database not drained, the replica lacks every commit after last_replicated_txid\""
         ),
         "{out}"
     );
