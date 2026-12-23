@@ -45,8 +45,10 @@
 //! Types: a name that parses as a key is the file it names, and a symlink to a
 //! regular file is that file, in `list` and `read` alike (Go's reads follow
 //! links). A key-named entry that is anything else (a directory, a FIFO, a
-//! dangling link) makes `list` fail with [`CorruptCause::NotARegularFile`]: a
-//! name that claims to be history and cannot be read is never skipped.
+//! dangling link) makes the `list` that reaches it fail with
+//! [`CorruptCause::NotARegularFile`]: a name that claims to be history and cannot
+//! be read is never skipped. A page reaches its own entries and the one after
+//! them (`docs/decisions/D758.md`).
 //! `read` checks the type before it opens, so a FIFO cannot block it.
 //!
 //! A read by range is a stat of the path, an open, a stat of the file, the read and a close.
@@ -68,7 +70,9 @@
 //! once. That suits tests, the compat harness and a restore into a local
 //! directory; a caller on an async executor should run it on a blocking thread.
 //! `list` reads a whole level directory into memory, as Go does, so its memory
-//! is proportional to the entries in one level, not to the page.
+//! is proportional to the entries in one level, not to the page. It stats only
+//! the files of the page and one past it: a stat of every file on every page
+//! made a listing of a large level quadratic.
 
 use std::future::{Future, ready};
 use std::io;
@@ -85,7 +89,8 @@ use lsr_core::WriteMode;
 
 use lsr_core::{
     BoxFuture, CorruptCause, CreatedAt, FileInfo, FileKey, Level, ListedTime, Listing, ObjectStore,
-    Opened, PageLimit, ReadLen, StoreError, StoreOp, Upload, build_listing, parse_file_name,
+    Opened, PageLimit, ReadLen, StoreError, StoreOp, Upload, build_listing, cmp_range,
+    parse_file_name,
 };
 use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange};
 use rustix::io::Errno;
@@ -349,17 +354,27 @@ impl<F: Fs> FsStore<F> {
         let entries = self
             .read_level(level)
             .map_err(|err| StoreError::from_io(StoreOp::List, None, &err))?;
-        let mut files = Vec::new();
+        let mut named = Vec::new();
         let mut unrecognized = Vec::new();
-        let dir = self.level_dir(level);
         for entry in entries {
             let name = entry.name().to_string_lossy().into_owned();
-            match classify(&self.fs, level, &dir, &entry, &name)? {
-                Entry::File(info) => files.push(info),
-                Entry::Unrecognized => unrecognized.push(name),
-                Entry::Gone => {}
+            match parse_file_name(&name) {
+                Ok(range) if after.is_none_or(|cursor| cmp_range(range, cursor).is_gt()) => {
+                    named.push((FileKey::new(level, range), entry));
+                }
+                Ok(_) => {}
+                Err(_) => unrecognized.push(name),
             }
         }
+        named.sort_unstable_by_key(|(key, _)| *key);
+        // Stats the page's files and one past it, which tells `build_listing` there is a next
+        // page. A file that is gone takes no place on the page, so the listing cannot end early.
+        let dir = self.level_dir(level);
+        let files = named
+            .into_iter()
+            .filter_map(|(key, entry)| stat_entry(&self.fs, &dir, &entry, key).transpose())
+            .take(limit.get().saturating_add(1))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(build_listing(files, &unrecognized, after, limit))
     }
 
@@ -541,25 +556,14 @@ impl<F: Fs> FsStore<F> {
     }
 }
 
-enum Entry {
-    File(FileInfo),
-    Unrecognized,
-    /// Deleted between the directory read and the stat; a concurrent
-    /// compaction does this, and the file is simply no longer there.
-    Gone,
-}
-
-fn classify(
+/// The listed file under `key`, or `None` when it was deleted between the directory read and
+/// this stat: a concurrent compaction does this, and the file is simply no longer there.
+fn stat_entry(
     fs: &impl Fs,
-    level: Level,
     dir: &Path,
     entry: &DirEntryInfo,
-    name: &str,
-) -> Result<Entry, StoreError> {
-    let Ok(range) = parse_file_name(name) else {
-        return Ok(Entry::Unrecognized);
-    };
-    let key = FileKey::new(level, range);
+    key: FileKey,
+) -> Result<Option<FileInfo>, StoreError> {
     // Follows symlinks, as the open in `read` does.
     let meta = match fs.metadata(&dir.join(entry.name())) {
         Ok(meta) => meta,
@@ -567,7 +571,7 @@ fn classify(
             return if entry.is_symlink() {
                 Err(not_a_regular_file(key))
             } else {
-                Ok(Entry::Gone)
+                Ok(None)
             };
         }
         Err(err) => return Err(StoreError::from_io(StoreOp::List, Some(key), &err)),
@@ -575,7 +579,7 @@ fn classify(
     if !meta.is_file() {
         return Err(not_a_regular_file(key));
     }
-    file_info(key, &meta).map(Entry::File)
+    file_info(key, &meta).map(Some)
 }
 
 /// The file under `key` as a listing shows it.
