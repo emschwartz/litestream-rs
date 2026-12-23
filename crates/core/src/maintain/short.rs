@@ -77,7 +77,8 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 use super::retain::short_level_zero;
 use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
-    is_snapshot_start, next_window, plan_level, snapshot_step, soonest, window_closed,
+    created_after, is_snapshot_start, next_window, plan_level, snapshot_closed, snapshot_step,
+    soonest,
 };
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
@@ -111,7 +112,7 @@ pub(crate) enum Gate {
 pub(crate) struct Remembered {
     newest: BTreeMap<Level, FileInfo>,
     /// The newest snapshot that starts a history: whether its window is still open is judged
-    /// from it, as a level's is from its newest file.
+    /// from it ([`snapshot_closed`]).
     snapshot: Option<FileInfo>,
     cover: Option<TxidRange>,
     /// The first level-0 transaction the last listing showed: while it stays the same (a file the
@@ -378,9 +379,10 @@ impl Remembered {
         }
     }
 
-    /// When level `level`'s next window opens, if the current one is closed
-    /// ([`window_closed`]). The planner would only wait for the next window, so no listing is
-    /// needed to learn that.
+    /// When level `level`'s next window opens, if the current one is closed: this engine's
+    /// compaction took every source file, or the level's newest file is dated inside the
+    /// window. The planner would only wait for the next window, so no listing is needed to
+    /// learn that.
     fn closed_until(
         &self,
         config: &Maintenance,
@@ -389,7 +391,12 @@ impl Remembered {
         now: Timestamp,
     ) -> Option<Timestamp> {
         let (start, next) = next_window(now, config.interval(level)?);
-        window_closed(state, level, self.newest.get(&level), start).then_some(next)
+        let closed = state.drained_since(level, start)
+            || self
+                .newest
+                .get(&level)
+                .is_some_and(|info| created_after(info, start));
+        closed.then_some(next)
     }
 
     /// Whether level `level` has sources above its newest file as far as is known: what this
@@ -415,7 +422,7 @@ impl Remembered {
     ) -> Option<Timestamp> {
         let snapshot = self.snapshot.as_ref()?;
         let (start, next) = next_window(now, config.snapshot_interval());
-        window_closed(state, Level::SNAPSHOT, Some(snapshot), start).then_some(next)
+        snapshot_closed(state, snapshot, start).then_some(next)
     }
 
     /// Whether the last whole listing found a file at a level above the configured top. A short
