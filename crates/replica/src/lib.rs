@@ -185,7 +185,7 @@ pub use health::{
 };
 pub use local::{
     ClearError, CreateError, IntegrityCheck, IntegrityFailure, PublishError, PublishStep,
-    clear_journal_files,
+    clear_journal_files, create_parents, remove_created,
 };
 pub use readers::ReaderGuard;
 pub use replicator::{Ready, Replicator, StartOptions, StopFuture};
