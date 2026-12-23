@@ -1,0 +1,10 @@
+# While a snapshot waits to be tried again, every short maintenance pass lists level 9 for it and
+# each upload brings such a pass forward, though the wait alone says it is not due
+# (docs/decisions/D757.md).
+name = "failed-snapshot-listed-by-every-pass"
+fix = "claude/snapshot-under-writes"
+package = "lsr-core"
+tests = [
+    "actor::tests::steady::a_snapshot_whose_steps_prove_nothing_is_not_planned_at_every_turn",
+]
+unaided_miss = "Not measured. It costs listings and changes no restored page; only the named test counts them."

@@ -6,4 +6,4 @@ package = "lsr-core"
 tests = [
     "actor::tests::sliced_snapshot::a_snapshot_that_waits_for_an_upload_holds_no_checkpoint_back",
 ]
-unaided_miss = "Not measured. It changes no restored page, only how long the WAL grows during an outage that begins at a snapshot's own step; only the named test sets that up."
+unaided_miss = "Not measured. The tail's bound on the WAL judges it, but the healthy tail's store answers at once, so a snapshot there waits for a tick or two; only the named test holds one through an outage."
