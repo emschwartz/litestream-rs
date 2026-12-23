@@ -17,9 +17,9 @@
 //! snapshot. Lower levels first so a higher level compacts what the one below
 //! just produced.
 //!
-//! A level compacts when its destination's newest file was not created inside
-//! the current window (`go_truncate(now, interval)`) and this engine has not
-//! compacted it inside that window, and then only the source
+//! A level compacts when its destination's newest file is not listed inside the
+//! current window (`go_truncate(now, interval)`, its start included) and this
+//! engine has not compacted it inside that window, and then only the source
 //! files above the destination's max, as one strictly contiguous run of at
 //! most [`MAX_INPUTS`]. The output carries the last input's timestamp
 //! (so a compaction never makes its output look older than its inputs), which a
@@ -82,7 +82,11 @@
 //! delete and reports no hold, and the wait is the schedule's alone.
 //!
 //! The snapshot is written by the actor's loop, which owns the database position;
-//! [`SnapshotJob`] only says when. Compaction never deletes its inputs, so a
+//! [`SnapshotJob`] only says when: at once on a replica with none, else once a window
+//! when the position is past the newest one. Its window is judged as a level's is,
+//! from that file's listed time and from this engine's memory of the snapshot it
+//! last wrote, which a store clock behind the host's cannot undo
+//! (`docs/decisions/D760.md`). Compaction never deletes its inputs, so a
 //! crash at any point leaves a replica that restores: the inputs are still
 //! there and the output is either visible or absent. Deletion is a separate
 //! [`DeleteJob`], built by retention.
@@ -715,13 +719,7 @@ fn plan_level(
         return step;
     }
     let (start, next) = next_window(now, interval);
-    // This engine's own compaction closed the window, whatever time its output carries.
-    if state.drained_since(dst, start) {
-        return Step::Wait(next);
-    }
-    if let Some(info) = dst_last
-        && created_after(info, start)
-    {
+    if window_closed(state, dst, dst_last, start) {
         return Step::Wait(next);
     }
     // The rule in "Holes": a tail that shows otherwise is not planned from.
@@ -878,7 +876,7 @@ fn plan_snapshot(
         return Step::Idle;
     }
     let (start, next) = next_window(now, config.snapshot_interval());
-    if created_after(snap, start) {
+    if window_closed(state, Level::SNAPSHOT, Some(snap), start) {
         return Step::Wait(next);
     }
     Step::Run(Job::Snapshot(SnapshotJob {
@@ -900,9 +898,18 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
     (Some(inputs.range().max()) >= inventory.newest()).then_some(inputs)
 }
 
-/// Whether the listing dates the file after `start`.
-fn created_after(info: &FileInfo, start: Timestamp) -> bool {
-    info.listed_at().at() > start
+/// Whether `level`'s window that began at `start` is closed: this engine's own job closed it
+/// ([`MaintainState::drained_since`]), or the level's `newest` file is listed inside it. The
+/// start is inside: S3 lists whole seconds, so a file begun in a window's first second is
+/// listed at the start itself. Go tests "after the start", once a window, when its level
+/// monitor fires; this is asked at every pass.
+fn window_closed(
+    state: &MaintainState,
+    level: Level,
+    newest: Option<&FileInfo>,
+    start: Timestamp,
+) -> bool {
+    state.drained_since(level, start) || newest.is_some_and(|info| info.listed_at().at() >= start)
 }
 
 /// Why a job did not finish.

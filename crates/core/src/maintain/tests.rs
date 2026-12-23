@@ -819,6 +819,22 @@ fn a_snapshot_this_engine_wrote_closes_its_window_whatever_the_store_lists() {
     assert!(matches!(next, Due::Run(Job::Snapshot(_))), "{next:?}");
 }
 
+/// A snapshot closes the window it began in, however late it ends.
+#[test]
+fn a_snapshot_begun_in_the_window_before_leaves_this_one_open() {
+    let i = converged(T0 - 5000, 3, 4);
+    let mut state = MaintainState::default();
+    let job = Job::Snapshot(SnapshotJob {
+        after: None,
+        through: txid(3),
+        from: None,
+    });
+    state.begins(&job, at(T0 - 5000));
+    state.record_snapshot(at(T0 + 200), None);
+    let got = due_state(&i, at(T0 + 5000), &defaults(), None, &mut state);
+    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
+}
+
 #[test]
 fn an_old_snapshot_and_a_newer_position_ask_for_a_new_snapshot() {
     let i = converged(T0 - 1000, 3, 4);

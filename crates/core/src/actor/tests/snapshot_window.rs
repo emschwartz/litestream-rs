@@ -2,6 +2,11 @@
 //! window's first second is listed at the window's start, and a bucket clock behind the
 //! host's lists it before the window opened.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test clocks are small bounded values"
+)]
+
 use std::collections::BTreeSet;
 
 use super::*;

@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index 33958d174..3571e2f08 100644
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -909,7 +909,7 @@ fn window_closed(
+     newest: Option<&FileInfo>,
+     start: Timestamp,
+ ) -> bool {
+-    state.drained_since(level, start) || newest.is_some_and(|info| info.listed_at().at() >= start)
++    state.drained_since(level, start) || newest.is_some_and(|info| info.listed_at().at() > start)
+ }
+ 
+ /// Why a job did not finish.
