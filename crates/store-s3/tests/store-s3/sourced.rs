@@ -493,6 +493,16 @@ fn a_part_that_fails_once_is_sent_again_and_the_upload_completes() {
             },
             vec![Duration::from_secs(1)],
         ),
+        // S3's answer to a part whose body stopped arriving.
+        (
+            Fault::Status {
+                on: Shape::UploadPart,
+                status: 400,
+                code: Some("RequestTimeout"),
+                retry_after: None,
+            },
+            vec![Duration::from_millis(100)],
+        ),
     ] {
         let harness = FakeHarness::with_config(small_parts());
         harness.wire.push(Fault::Pass {
