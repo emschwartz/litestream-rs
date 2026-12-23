@@ -163,7 +163,7 @@ fn a_snapshot_is_never_published_above_the_newest_uploaded_file() {
     for _ in 0..50 {
         let tick = rig.tick(&mut actor, now);
         assert!(
-            newest(&rig, Level::SNAPSHOT) <= actor.replicated().map(Txid::get),
+            newest(&rig, Level::SNAPSHOT) <= newest(&rig, Level::ZERO),
             "{tick:?}"
         );
         if newest(&rig, Level::SNAPSHOT).is_some() {
@@ -186,6 +186,20 @@ fn held_snapshot() -> (Rig, Actor) {
     panic!("the snapshot was never whole");
 }
 
+/// Ticks from `now` on, at the engine's own wakes, until the replica holds a snapshot.
+fn until_a_snapshot(rig: &mut Rig, actor: &mut Actor, mut now: i64) {
+    for _ in 0..200 {
+        if newest(rig, Level::SNAPSHOT).is_some() {
+            return;
+        }
+        now = match next_of(&rig.tick(actor, now)) {
+            Some(Next::At(at)) => now.max(at.unix_millis()),
+            Some(Next::Now | Next::OnWalChange) | None => now,
+        };
+    }
+    panic!("the replica never held a snapshot");
+}
+
 /// A snapshot that waits for its last transaction's upload is no work to tick for: the engine
 /// sleeps out the upload's wait, and the store gets no request for it meanwhile.
 #[test]
@@ -203,16 +217,40 @@ fn a_snapshot_that_waits_for_an_upload_is_no_slice() {
 }
 
 /// The wait can last as long as a store outage, and the snapshot reads nothing in it, so the
-/// engine's checkpoints go on: the WAL does not grow for the length of the outage.
+/// engine's checkpoints go on: the WAL does not grow for the length of the outage. One copies a
+/// later commit over the pages the snapshot read, and the snapshot published after it still
+/// holds them as they were.
 #[test]
 fn a_snapshot_that_waits_for_an_upload_holds_no_checkpoint_back() {
     let (mut rig, mut actor) = held_snapshot();
+    let end = actor.staged().unwrap();
     actor.kept.cfg.checkpoint.min_pages = NonZeroU32::new(1);
     let calls = rig.ck.calls().len();
-    rig.commit(10);
+    // Not page 1: the fake checkpointer's bump frame empties it.
+    let later = [2, 3].map(|n| (pg(n), vec![10; PS.bytes()]));
+    rig.wal.append_tx(&later, nz(3));
     rig.settle(&mut actor, T0 + 2_000);
     assert!(rig.ck.calls().len() > calls);
+    let mut page = vec![0; PS.bytes()];
+    rig.db.read_page(pg(2), &mut page).unwrap();
+    assert_eq!(page, vec![10; PS.bytes()], "the checkpoint copied nothing");
     assert!(actor.engine.snapshot_held());
+
+    rig.remote.refuse_uploads.store(false, Ordering::SeqCst);
+    until_a_snapshot(&mut rig, &mut actor, T0 + 2_000);
+    assert_eq!(newest(&rig, Level::SNAPSHOT), Some(end.get()));
+    let fills = |target| {
+        let sink = MemSink::new();
+        block_on(restore(&rig.remote.inner, target, sink.clone())).unwrap();
+        let db = sink.published().unwrap();
+        [1, 2, 3].map(|n| {
+            let page = db.page(n).unwrap();
+            assert!(page.iter().all(|byte| *byte == page[0]), "page {n} is torn");
+            page[0]
+        })
+    };
+    assert_eq!(fills(RestoreTarget::Txid(end)), [9, 2, 3]);
+    assert_eq!(fills(RestoreTarget::Latest)[1..], [10, 10]);
 }
 
 /// The staged file a waiting snapshot ends at does not read back, so it is dropped and its id
@@ -247,6 +285,36 @@ fn a_snapshot_ends_with_the_staged_file_it_waits_for() {
         actor.replicated().map(Txid::get)
     );
     assert_eq!(restored_page(&rig, 1), vec![9; PS.bytes()]);
+}
+
+/// The byte cap cuts the snapshot's own step short, so it proves nothing: the rest is staged and
+/// uploaded, and the snapshot is taken after one wait, at what the replica then holds.
+#[test]
+fn a_snapshot_whose_step_the_byte_cap_cuts_short_is_taken_after_a_wait() {
+    let (mut rig, mut actor) = before_first_snapshot_with(ActorConfig {
+        sync_interval: Duration::from_secs(1),
+        sync: SyncConfig {
+            cap: NonZeroU64::new(1),
+        },
+        ..cfg()
+    });
+    actor.engine.maintain.state.refuse_seed();
+    // The sync interval holds the WAL step, so the snapshot's own step stages the first of these.
+    actor.engine.synced_at = Some(ts(T0));
+    for n in 9..12 {
+        rig.commit(n);
+    }
+    assert_eq!(
+        event(&rig.tick(&mut actor, T0)),
+        Some(&Event::Synced { files: 1 })
+    );
+    assert!(actor.engine.sliced.is_none());
+    rig.settle(&mut actor, T0 + 1);
+    assert_eq!(newest(&rig, Level::SNAPSHOT), None);
+    assert_eq!(newest(&rig, Level::ZERO), actor.staged().map(Txid::get));
+    until_a_snapshot(&mut rig, &mut actor, T0 + 1);
+    assert_eq!(newest(&rig, Level::SNAPSHOT), newest(&rig, Level::ZERO));
+    assert_eq!(restored_page(&rig, 1), vec![11; PS.bytes()]);
 }
 
 /// Ticks until the snapshot is part-way: a tick that ends sending with no staged file in

@@ -63,8 +63,14 @@ fn drive(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
     drive_at(STEADY, rig, actor, from, until)
 }
 
-/// [`drive`] at another `pace`. No snapshot may be published above what the replica was
-/// confirmed to hold.
+/// The newest transaction the bucket holds at level 0, whatever the engine believes.
+fn uploaded(rig: &Rig) -> Option<Txid> {
+    let files = Rig::files(&rig.remote, Level::ZERO);
+    files.iter().map(|f| f.key.range().max()).max()
+}
+
+/// [`drive`] at another `pace`. No snapshot may be published above the newest level-0 file in
+/// the bucket.
 fn drive_at(pace: Pace, rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> i64 {
     let mut now = from;
     let mut commit_at = from;
@@ -83,7 +89,10 @@ fn drive_at(pace: Pace, rig: &mut Rig, actor: &mut Actor, from: i64, until: i64)
         }) = event
         {
             let end = Some(info.key.range().max());
-            assert!(end <= actor.replicated(), "{info:?} is above the replica");
+            assert!(
+                end <= uploaded(rig),
+                "{info:?} is above the bucket's level 0"
+            );
         }
         let idle = event == Some(&Event::Idle);
         now += cost(event, pace);
@@ -424,7 +433,8 @@ fn short_bill(pace: Pace) -> BTreeMap<(Request, u8), usize> {
 fn a_steady_writer_with_short_intervals_pays_the_bill_and_no_more() {
     let bill = short_bill(STEADY);
     let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
-    // One per interval, and one more for each of the three snapshots' own steps.
+    assert_eq!(at(Request::Put, 9), 3, "{bill:?}");
+    // One per interval, and one more for each snapshot's own step.
     assert!((330..=336).contains(&at(Request::Put, 0)), "{bill:?}");
     assert!((32..=34).contains(&at(Request::Put, 1)), "{bill:?}");
     assert!(at(Request::Put, 2) <= 18, "{bill:?}");
@@ -453,7 +463,7 @@ fn a_writer_that_commits_during_every_upload_gets_a_snapshot_in_each_window() {
     assert_eq!(at(Request::Put, 9), 3, "{bill:?}");
     assert!((32..=34).contains(&at(Request::Put, 1)), "{bill:?}");
     // One file per interval, and one more for each snapshot's own step.
-    assert!(at(Request::Put, 0) <= 340, "{bill:?}");
+    assert!((330..=336).contains(&at(Request::Put, 0)), "{bill:?}");
 }
 
 /// The same for a writer that commits during every sync too, so no step ever finds nothing new:
@@ -476,6 +486,36 @@ fn a_writer_that_commits_during_every_sync_gets_its_snapshot_too() {
     assert!(at(Request::Put, 0) <= 32, "{bill:?}");
 }
 
+/// A snapshot whose own step gives no proof (the byte cap cut it short, or its read transaction
+/// was taken again, as here at every step) is planned again after a wait that doubles, not at
+/// once: each plan costs a whole listing. The compactions go on meanwhile, and the snapshot is
+/// taken once a step proves something.
+#[test]
+fn a_snapshot_whose_steps_prove_nothing_is_not_planned_at_every_turn() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(short_intervals());
+    // Ten seconds before a snapshot window opens.
+    let start = 600_110_000;
+    let now = drive(&mut rig, &mut actor, start, start + 8_000);
+    rig.wal.lapse_at_next_syncs(u32::MAX);
+    let mark = rig.remote.requests_made();
+    let now = drive(&mut rig, &mut actor, now, now + 100_000);
+    let unproven = bill(&rig, mark);
+    let at = |request: Request, level: u8| unproven.get(&(request, level)).copied().unwrap_or(0);
+    assert_eq!(at(Request::Put, 9), 0, "{unproven:?}");
+    assert!((9..=11).contains(&at(Request::Put, 1)), "{unproven:?}");
+    // Four tries, 10, 20 and 40 seconds apart. Each lists level 9 twice, in the pass that plans
+    // it and in the whole listing after it. The compactions into levels 1 to 3 that are due with
+    // the first try go ahead of it, each in a pass that lists level 9 too. No pass between tries
+    // does.
+    assert!((8..=11).contains(&at(Request::List, 9)), "{unproven:?}");
+    rig.wal.lapse_at_next_syncs(0);
+    let mark = rig.remote.requests_made();
+    drive(&mut rig, &mut actor, now, now + 90_000);
+    let bill = bill(&rig, mark);
+    assert_eq!(bill.get(&(Request::Put, 9)), Some(&1), "{bill:?}");
+}
+
 /// The pages a scheduled verify asked for come within a few intervals under the same writer, at
 /// a transaction the replica holds, and asking for them does not make the engine cut a level-0
 /// file for every upload meanwhile.
@@ -492,7 +532,7 @@ fn a_writer_that_commits_during_every_upload_gets_its_live_pages() {
         let bill = bill(&rig, mark);
         let live = actor.take_live_pages();
         assert!(live.is_some(), "no pages after five intervals: {bill:?}");
-        assert!(live.map(|live| live.txid()) <= actor.replicated());
+        assert!(live.map(|live| live.txid()) <= uploaded(&rig));
         // One file per interval, and one more for the read's own step.
         let puts = bill.get(&(Request::Put, 0)).copied().unwrap_or(0);
         assert!(puts <= 7, "{bill:?}");

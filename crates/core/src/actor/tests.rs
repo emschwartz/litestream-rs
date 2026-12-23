@@ -957,7 +957,11 @@ fn a_snapshot_due_during_a_backlog_is_published_after_its_last_transaction() {
     let mut actor = Actor::new(config);
     let now = now + 1;
     let mut seen = Vec::new();
-    while actor.replicated() < newest {
+    let uploaded = |rig: &Rig| {
+        let files = Rig::files(&rig.remote, Level::ZERO);
+        files.iter().map(|f| f.key.range().max()).max()
+    };
+    while uploaded(&rig) < newest {
         assert!(seen.len() < 400, "never caught up: {seen:?}");
         seen.push(rig.tick(&mut actor, now));
         assert_eq!(
