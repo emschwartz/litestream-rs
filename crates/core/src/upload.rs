@@ -247,7 +247,7 @@ pub(crate) fn remote_key(staged: FileKey) -> FileKey {
 }
 
 /// The next step from a state, given the newest staged transaction. The file named is the
-/// single-id key at the next id; the step finds the staged file under it ([`staged_at`]). Pure.
+/// single-id key at the next id; the step opens the staged file under it ([`open_staged`]). Pure.
 #[must_use]
 pub(crate) fn plan_upload(state: &UploadState, newest_staged: Option<Txid>) -> UploadPlan {
     match state {
@@ -317,17 +317,16 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     let plan = plan_upload(&state, newest_staged);
     let file = match plan {
         // A send in flight reads on from the file it holds, which may be gone from staging by
-        // now (`Opened` follows the file, not the name), so the listing is made only for one
-        // not begun.
+        // now (`Opened` follows the file, not the name), so only one not begun is opened.
         UploadPlan::Upload(key) => match in_flight.holding(&key) {
-            Some(file) => Some(file),
-            None => staged_at(staging, key.range().min())
+            Some(file) => Some((file, None)),
+            None => open_staged(staging, key)
                 .await
                 .map_err(|fault| fail(state, fault))?,
         },
         UploadPlan::Idle | UploadPlan::List => None,
     };
-    if let Some(file) = &file {
+    if let Some((file, _)) = &file {
         in_flight.oldest = Some(file.staged_at());
     }
     let sending = in_flight.take_for(file).await;
@@ -358,6 +357,25 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
     }
 }
 
+/// The staged file under `key`, held open; `None` when staging holds none. It is opened by its
+/// name, as Go opens it, and its length and time come from the open file: a listing reads the
+/// whole directory, so one a file made a backlog of n files cost n squared
+/// (`docs/decisions/D755.md`). Only a store with nothing to hold open is listed.
+async fn open_staged<L: Role>(
+    staging: &L,
+    key: FileKey,
+) -> Result<Option<(Pending, Option<Box<dyn Opened>>)>, Fault> {
+    match staging.open(&key).await {
+        Ok(Some(held)) => Ok(Some((Pending::of(&held.info()), Some(held)))),
+        Ok(None) => {
+            let listed = staged_at(staging, key.range().min()).await?;
+            Ok(listed.map(|file| (file, None)))
+        }
+        Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(L::fault(&err)),
+    }
+}
+
 /// The staged level-0 file that starts at `next`, with its length;
 /// `None` when staging holds none. One listing page of two entries, past the id before it.
 async fn staged_at<L: Role>(staging: &L, next: Txid) -> Result<Option<Pending>, Fault> {
@@ -371,25 +389,29 @@ async fn staged_at<L: Role>(staging: &L, next: Txid) -> Result<Option<Pending>, 
         .files
         .iter()
         .find(|info| info.key.range().min() == next)
-        .map(|info| Pending {
-            key: info.key,
-            size: info.size,
-            listed: info.listed,
-        }))
+        .map(Pending::of))
 }
 
-/// A staged file about to be sent: its key and the length it had when listed, which the upload
+/// A staged file about to be sent: its key and the length it had when found, which the upload
 /// takes as the plan of its request shape and never as a promise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
     key: FileKey,
     size: u64,
-    /// What the listing says of when the file was staged.
+    /// What staging says of when the file was staged.
     listed: ListedTime,
 }
 
 impl Pending {
-    /// When the file was staged, as the listing says.
+    const fn of(info: &FileInfo) -> Self {
+        Self {
+            key: info.key,
+            size: info.size,
+            listed: info.listed,
+        }
+    }
+
+    /// When the file was staged, as staging says.
     fn staged_at(&self) -> Timestamp {
         self.listed.shown()
     }
@@ -1008,7 +1030,7 @@ pub(crate) struct Sending {
     decoder: Decoder,
     /// How many bytes were read: where the next read starts.
     offset: u64,
-    /// The staged file held open since its first read, by a store that has something to hold
+    /// The staged file held open since before its first read, by a store that has something to hold
     /// (a file store, which would otherwise open the file again for every chunk).
     source: Option<Box<dyn Opened>>,
     /// Second reads that gave nothing, noted by the readers the upload's parts hold.
@@ -1067,16 +1089,23 @@ impl InFlight {
             .filter(|file| file.key.range().min() == key.range().min())
     }
 
-    /// The send in flight when it is of `file`, as listed; any other is ended, and a new send
-    /// of `file`, when there is one, starts at its first byte.
-    async fn take_for(&mut self, file: Option<Pending>) -> Option<Box<Sending>> {
+    /// The send in flight when it is of `file`; any other is ended, and a new send of `file`,
+    /// when there is one, starts at its first byte, reading what is held open of it.
+    async fn take_for(
+        &mut self,
+        file: Option<(Pending, Option<Box<dyn Opened>>)>,
+    ) -> Option<Box<Sending>> {
         match (self.sending.take(), file) {
-            (Some(sending), Some(file)) if sending.file == file => Some(sending),
+            (Some(sending), Some((file, _))) if sending.file == file => Some(sending),
             (stale, file) => {
                 if let Some(stale) = stale {
                     stale.abort().await;
                 }
-                file.map(|file| Sending::start(file, Begin::Guarded))
+                file.map(|(file, source)| {
+                    let mut sending = Sending::start(file, Begin::Guarded);
+                    sending.source = source;
+                    sending
+                })
             }
         }
     }
@@ -1520,8 +1549,8 @@ impl Sending {
                 .ok()
                 .and_then(ReadLen::new)
                 .unwrap_or(CHUNK);
-            // Opened once, at the file's first byte: a send that begins again is a new send.
-            if self.offset == 0 {
+            // A send that begins again is a new send, and opens the file anew.
+            if self.offset == 0 && self.source.is_none() {
                 self.source = staging
                     .open(key)
                     .await

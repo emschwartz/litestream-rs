@@ -235,6 +235,7 @@ struct ProbeUpload {
 /// A file a [`Probe`] holds open: the bytes it had when it was opened, whatever is put
 /// under its key afterwards, as an open file outlives a rename over its name.
 struct ProbeOpened {
+    info: FileInfo,
     bytes: Vec<u8>,
     log: Arc<Mutex<Log>>,
 }
@@ -246,6 +247,10 @@ impl std::fmt::Debug for ProbeOpened {
 }
 
 impl Opened for ProbeOpened {
+    fn info(&self) -> FileInfo {
+        self.info
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         let (failed, flip) = {
             let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -366,11 +371,12 @@ impl ObjectStore for Probe {
             }
             let whole = ReadLen::new(ReadLen::MAX_RAW).unwrap();
             let bytes = inner.read(&key, 0, whole).await?;
+            let info = inner.open(&key).await?.unwrap().info();
             {
                 let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
                 log.opens = log.opens.saturating_add(1);
             }
-            let held: Box<dyn Opened> = Box::new(ProbeOpened { bytes, log });
+            let held: Box<dyn Opened> = Box::new(ProbeOpened { info, bytes, log });
             Ok(Some(held))
         }
     }
