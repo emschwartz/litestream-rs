@@ -9,7 +9,8 @@
 //! created exclusively, so two uploads to one key never share bytes), sets
 //! its mtime to the created-at time as Go does, fsyncs it, renames it into place and fsyncs the directory (a
 //! [`WriteMode::New`] upload hard-links it into place instead, which fails on
-//! a taken name, then removes the scratch name). Go sets the
+//! a taken name, then removes the scratch name; on a filesystem without hard
+//! links it renames, as any other upload). Go sets the
 //! mtime after the rename; setting it first means no reader ever sees the file
 //! with the wrong time.
 //!
@@ -87,6 +88,7 @@ use lsr_core::{
     Opened, PageLimit, ReadLen, StoreError, StoreOp, Upload, build_listing, parse_file_name,
 };
 use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange};
+use rustix::io::Errno;
 
 /// A stored file held open for a run of reads ([`ObjectStore::open`]). It follows the file it
 /// opened, not the name.
@@ -179,6 +181,15 @@ fn is_own_scratch(name: &str) -> bool {
         .split_once('-')
         .is_some_and(|(pid, serial)| digits(pid) && digits(serial));
     own && parse_file_name(&format!("{key}.ltx")).is_ok()
+}
+
+/// Whether `link` failed because the filesystem cannot make hard links. std's `Unsupported`
+/// covers `ENOSYS`, `EOPNOTSUPP` and `ENOTSUP` (what macOS answers); Linux answers `EPERM`
+/// where a filesystem has no link operation (exFAT, vfat, many FUSE and network mounts).
+/// std calls `EPERM` and `EACCES` both `PermissionDenied`, and `EACCES` (a directory this
+/// process may not write) stays an error.
+fn cannot_hard_link(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported || Errno::from_io_error(err) == Some(Errno::PERM)
 }
 
 /// Syncs `file`'s bytes, and notes it in the test journal: one call, so the sync and the
@@ -712,7 +723,10 @@ impl<F: Fs> FsUpload<F> {
     /// upload found the target taken. A hard link fails atomically on a
     /// taken name, which a rename cannot; the scratch name it leaves is
     /// removed by the caller. A filesystem without hard links publishes by
-    /// rename, as a `Replace` does.
+    /// rename, as a `Replace` does. A name already taken is still refused
+    /// there, because Linux and macOS answer `EEXIST` before they ask the
+    /// filesystem for a link; only a writer that takes the name between the
+    /// two calls is overwritten (`docs/decisions/D757.md`).
     fn publish(&self) -> io::Result<bool> {
         if self.mode == WriteMode::New {
             match self.fs.hard_link(&self.scratch, &self.target) {
@@ -726,7 +740,7 @@ impl<F: Fs> FsUpload<F> {
                     return Ok(true);
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+                Err(err) if cannot_hard_link(&err) => {}
                 Err(err) => return Err(err),
             }
         }
