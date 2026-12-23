@@ -17,7 +17,8 @@ fn a_backlog_is_sent_without_listing_staging() {
     }
     assert_eq!(state, UploadState::At(Some(txid(5))));
     assert_eq!(files(&remote).len(), 5);
-    assert_eq!((staging.log().lists, staging.log().opens), (0, 5));
+    let log = staging.log();
+    assert_eq!((log.lists, log.opens), (0, 5));
 }
 
 /// A staged file that is not there is lost, whether the store says so on the open or, holding
