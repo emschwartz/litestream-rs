@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
+index 8b151482f..ad7b5e190 100644
+--- a/crates/core/src/actor/maintain.rs
++++ b/crates/core/src/actor/maintain.rs
+@@ -422,7 +422,7 @@ impl Actor {
+         let stepped = self.step(env).await;
+         self.step_ended(env.clock, began, &stepped);
+         let (files, proof) = match self.stepped(stepped, now) {
+-            Ok((files, Some(proof))) => (files, proof),
++            Ok((files, Some(proof))) if files == 0 => (files, proof),
+             // A reset wal-index gives no proof until the next commit, and
+             // nothing new is committed until then: the listing after that
+             // commit's upload plans the snapshot again.
+@@ -434,7 +434,7 @@ impl Actor {
+             }
+             // The byte cap cut the step short, or the read transaction was retaken under it:
+             // the next listing plans the snapshot again.
+-            Ok((files, None)) => return self.ran(Event::Synced { files }, now),
++            Ok((files, _)) => return self.ran(Event::Synced { files }, now),
+             // A failed step waits on the sync task, and the listing with it:
+             // the next is due when the step may run again, not at once.
+             Err(Tick::Ran { event, .. }) => {

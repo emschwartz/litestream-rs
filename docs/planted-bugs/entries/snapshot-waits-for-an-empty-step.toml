@@ -1,0 +1,9 @@
+# A level-9 snapshot begins only from a sync step that staged nothing, so a writer that commits
+# during every upload never gets one (docs/decisions/D757.md).
+name = "snapshot-waits-for-an-empty-step"
+fix = "claude/snapshot-under-writes"
+package = "lsr-core"
+tests = [
+    "actor::tests::steady::a_writer_that_commits_during_every_sync_gets_its_snapshot_too",
+]
+unaided_miss = "Not measured. It starves a snapshot only under commits that arrive during every upload, and the swarm runs with no sync interval; only the paced scenarios set that up."
