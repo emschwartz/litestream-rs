@@ -1,7 +1,7 @@
 //! The level-9 snapshot: every page of the database as of the synced transaction.
 //!
-//! Go writes it through `SnapshotReader` while holding `chkMu` (`db.go:2877-2960`,
-//! `3102-3117`): pages from the database file, overlaid with the WAL frames up to
+//! Go writes it through `SnapshotReader` while holding `chkMu` (`db.go:3414-3661`,
+//! `3127-3136`): pages from the database file, overlaid with the WAL frames up to
 //! the last synced offset, so no checkpoint runs under it. Here a snapshot begins
 //! from a [`SyncedThrough`], each slice that reads checks that the read it was
 //! proven under still holds, and the actor, the only thing that can start a

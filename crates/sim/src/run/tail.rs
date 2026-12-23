@@ -30,11 +30,15 @@
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
 //! restarts the WAL from its start. Once a commit has reached the replica, the WAL holds at most
 //! the minimum, one commit's frames and the engine's own bump frame. Nor does either engine
-//! checkpoint while a snapshot reads the database (Go's `chkMu`, `db.go:2629-2638`): each commit
+//! checkpoint while a snapshot reads the database (Go's `chkMu`, taken at `db.go:3489` and let
+//! go by the `defer` at `3557` when the copy ends; a checkpoint skips, `3127-3136`): each commit
 //! made then may add its own frames, and the first one after it may still find them. A snapshot
 //! whose upload was handed the whole file reads nothing more, however long its commit waits, and
-//! buys the WAL no room (`docs/decisions/D757.md`). An engine that stops checkpointing after a
-//! sync lets the WAL grow until the interval or the truncate threshold.
+//! buys the WAL no room (`docs/decisions/D757.md`). Two level-9 uploads that read no database, a
+//! first snapshot merged from level-0 files and the staged `[1, 1]` base, get the same room until
+//! they are whole, though the engine holds no checkpoint back for them, so one that wrongly did
+//! would be excused. An engine that stops checkpointing after a sync lets the WAL grow until the
+//! interval or the truncate threshold.
 //! A backlog the WAL held when the tail began is staged a file at a time, with the checkpoint
 //! after the last, so the WAL is not judged while that backlog shrinks with each commit, until a
 //! sync reaches the WAL's end (docs/decisions/D644.md).
