@@ -301,6 +301,52 @@ fn restore_if_db_not_exists_restores_or_starts_fresh() {
     restores_to(dir.path(), &replica, &app);
 }
 
+/// The database's directory is not there yet and the replica holds a backup: the daemon makes
+/// the directory and restores into it, as Go does.
+#[test]
+fn restore_if_db_not_exists_restores_into_a_missing_directory() {
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("source.db");
+    let db = dir.path().join("data/app/app.db");
+    let replica_url = file_url(&dir.path().join("replica"));
+    let replica_arg = replica_url.as_str();
+    let app = database(&source);
+    write(&app, 12);
+    let (status, out) = finish(start(&["-once", source.to_str().unwrap(), replica_arg]));
+    assert_eq!(status.code(), Some(0), "{out}");
+    let args = ["-once", "-restore-if-db-not-exists", db.to_str().unwrap()];
+    let (status, out) = finish(start(&[args[0], args[1], args[2], replica_arg]));
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(out.contains("msg=\"restore completed\""), "{out}");
+    assert_eq!(rows(&database(&db)), rows(&app));
+}
+
+/// The database's directory is not there yet and the replica is empty: the daemon starts
+/// fresh and leaves no directory, as Go does, so the application makes it and its database.
+#[test]
+fn restore_if_db_not_exists_starts_fresh_under_a_missing_directory() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("data/app/app.db");
+    let replica = dir.path().join("replica");
+    let replica_url = file_url(&replica);
+    let mut daemon = start(&[
+        "-restore-if-db-not-exists",
+        db.to_str().unwrap(),
+        &replica_url,
+    ]);
+    daemon.wait_for(&["msg=\"no backup found, starting fresh\""]);
+    daemon.wait_for(&["msg=\"waiting for database\""]);
+    assert!(!dir.path().join("data").exists(), "the directory was left");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let app = database(&db);
+    write(&app, 12);
+    daemon.wait_for(&["msg=\"initialized db\""]);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(0), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
 /// A database the daemon restored, with no write from the application: the WAL has no header,
 /// and the first sync is a snapshot that writes one itself. It is staged at once, with no
 /// retry; before, the sync task logged `retrying` some 70,000 times in four seconds.

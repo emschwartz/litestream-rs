@@ -1,0 +1,5 @@
+name = "restore-target-directory-not-made"
+fix = "claude/sidecar-start-restore"
+package = "lsr-cli"
+test_bin = "cli"
+tests = ["restore_if_db_not_exists_restores_into_a_missing_directory"]

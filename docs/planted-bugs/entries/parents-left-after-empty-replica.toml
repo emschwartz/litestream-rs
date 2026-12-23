@@ -1,0 +1,5 @@
+name = "parents-left-after-empty-replica"
+fix = "claude/sidecar-start-restore"
+package = "lsr-cli"
+test_bin = "cli"
+tests = ["restore_if_db_not_exists_starts_fresh_under_a_missing_directory"]
