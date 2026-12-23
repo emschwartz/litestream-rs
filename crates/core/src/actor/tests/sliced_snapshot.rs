@@ -63,6 +63,8 @@ fn before_a_long_snapshot() -> (Rig, Actor) {
     rig.wal.append_tx(&pages, nz(PAGES));
     let staged = actor.staged().map(Txid::get);
     for _ in 0..200 {
+        // Maintenance gets no turn ahead of this upload: the snapshot begins once it is up.
+        actor.engine.maintain.passed_over = 0;
         let newer = staged.is_some() && actor.staged().map(Txid::get) > staged;
         if newer && newest(&rig, Level::ZERO) == actor.staged().map(Txid::get) {
             return (rig, actor);

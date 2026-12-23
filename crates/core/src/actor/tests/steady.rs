@@ -401,7 +401,7 @@ fn short_bill(pace: Pace) -> BTreeMap<(Request, u8), usize> {
 ///
 /// | request | Go | before | here (count) |
 /// |---|---|---|---|
-/// | level-0 PUT | 336 | 1,356 | 345 |
+/// | level-0 PUT | 336 | 1,356 | 333 |
 /// | level-1 PUT | 33 | 52 | 33 |
 /// | level-2 PUT | 18 | 12 | 11 |
 /// | level-3 PUT | 7 | 6 | 6 |
@@ -410,21 +410,22 @@ fn short_bill(pace: Pace) -> BTreeMap<(Request, u8), usize> {
 /// | level-0 GET | 0 | 1,359 | 0 |
 /// | any HEAD | 0 | 2,319 | 0 |
 /// | DELETE batches | 103 | 64 | 66 |
-/// | LIST, all levels | 284 | 998 | 338 |
+/// | LIST, all levels | 284 | 998 | 279 |
 ///
 /// LIST is the type nearest Go's: about one level-0 and one level-1 listing per 5 second
 /// retention check, as Go's `EnforceL0RetentionByTime` makes (`db.go`, levels 1 and 0, never
 /// level 9), and a whole listing, one request per level, for each snapshot (level 5 is only ever
 /// listed by a whole listing) and at start. A snapshot that finds commits since its last sync
-/// takes its proof after their upload from the same decision, not from another whole listing
-/// (`docs/decisions/D243.md`). The check reads no snapshot (`docs/decisions/D254.md`).
+/// stages them as one file more and begins from that step's proof, so it costs one whole listing
+/// and one level-0 PUT (`docs/decisions/D757.md`). The check reads no snapshot (`docs/decisions/D254.md`).
 /// Level 1 and level 2 GET one more than Go in this run (inputs read, as Go's; the bounds
 /// allow it, and the difference is not explained further).
 #[test]
 fn a_steady_writer_with_short_intervals_pays_the_bill_and_no_more() {
     let bill = short_bill(STEADY);
     let at = |request: Request, level: u8| bill.get(&(request, level)).copied().unwrap_or(0);
-    assert!((335..=350).contains(&at(Request::Put, 0)), "{bill:?}");
+    // One per interval, and one more for each of the three snapshots' own steps.
+    assert!((330..=336).contains(&at(Request::Put, 0)), "{bill:?}");
     assert!((32..=34).contains(&at(Request::Put, 1)), "{bill:?}");
     assert!(at(Request::Put, 2) <= 18, "{bill:?}");
     assert!(at(Request::Put, 3) <= 7, "{bill:?}");
@@ -462,9 +463,10 @@ fn a_writer_that_commits_during_every_upload_gets_a_snapshot_in_each_window() {
 fn a_writer_that_commits_during_every_sync_gets_its_snapshot_too() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(short_intervals());
-    // Ten seconds before a snapshot window opens.
+    // Ten seconds before a snapshot window opens; the first compactions after the boot are over
+    // when the count begins.
     let start = 600_110_000;
-    let now = drive_at(DURING_SYNCS, &mut rig, &mut actor, start, start + 5_000);
+    let now = drive_at(DURING_SYNCS, &mut rig, &mut actor, start, start + 8_000);
     let mark = rig.remote.requests_made();
     drive_at(DURING_SYNCS, &mut rig, &mut actor, now, now + 30_000);
     let bill = bill(&rig, mark);
