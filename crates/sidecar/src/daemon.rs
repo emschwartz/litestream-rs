@@ -5,7 +5,7 @@
 //! does not answer yet open a store that asks again with each request, logged and reported
 //! by health, as Go's SDK fetches them per request); with
 //! `-restore-if-db-not-exists` (or the key) and no file, restore the newest state,
-//! a replica with no files being Go's "no backup found, starting fresh"; then
+//! once, a replica with no files being Go's "no backup found, starting fresh"; then
 //! `Replicator::start`, which returns once the read transaction pins the
 //! WAL; the log sink goes in with it, before the thread runs, so no boot line is lost. A
 //! database that fails any of these is logged and left out; the others keep
@@ -299,13 +299,16 @@ impl Daemon {
         slot
     }
 
-    /// Starts one database if its file exists; `first` logs the wait the first time.
+    /// Starts one database if its file exists; the `first` attempt restores a missing one that
+    /// asks for it, and logs the wait.
     fn try_start(&self, slot: &Slot, first: bool) -> Result<Entry, Failure> {
         let path = slot.plan.path();
         let Some(store) = &slot.store else {
             return Ok(Entry::Failed);
         };
-        if slot.restore && !exists(path) {
+        // On the first attempt only, as Go restores once before it builds the databases: a
+        // replica that answered empty is not asked again while the database waits.
+        if first && slot.restore && !exists(path) {
             self.restore(path, store, slot.plan.config())?;
         }
         if !exists(path) {
