@@ -1428,11 +1428,11 @@ recovered_by = "sim::`run::tests::wal_seam::a_forced_snapshot_clears_the_refused
 table = "Restore"
 id = "REST-6"
 circumstance = "A store read fails"
-response = "refuse. The CLI's store wrapper retries first"
+response = "refuse. Every restore (the library's, the sidecar's at start, the command's) reads through the retry layer, so a passing failure is sent again first, up to 5 tries (docs/decisions/D764.md)"
 signal = "exit 1, as Go"
 at_risk = "None"
 recovery = "Run again"
-detected_by = "core::`a_store_error_other_than_not_found_ends_the_restore_without_retry`"
+detected_by = "core::`a_store_error_other_than_not_found_ends_the_restore_without_retry`, replica::`restore_through_the_public_entry_survives_a_lost_connection`, replica::`restore_through_the_public_entry_survives_a_refused_listing`, replica::`restore_through_the_public_entry_sends_what_a_bare_restore_sends`; plant::`library-restore-sends-once`"
 survived_by = "sim::`a_store_down_for_each_operation_leaves_restorable_files_and_restores_fail_cleanly`"
 notes = "S: restores through a replica store that fails every read or listing fail with `RestoreError::Store` or `Inventory`; none publishes"
 
@@ -1564,13 +1564,13 @@ notes = "The kill's on-disk state is made by hand with a hard link in the tests.
 [[row]]
 table = "Restore"
 id = "REST-18"
-circumstance = "The replica's endpoint takes connections and never answers, or answers every listing with a failure, during a `restore` (or its `-dry-run`)"
-response = "Every listing of the restore together is held to 120 seconds from the first (`RESTORE_LISTING_BUDGET`): a failed listing is retried under the usual policy until the next retry would begin at or after that time, then the restore fails. A request already in flight is not cut short, so the bound is 120 seconds plus one request deadline (60 seconds by default). Before, each level was retried five times at the request deadline in turn, about 33 minutes with a silent endpoint. The retry rules of replication and of the restore's reads are unchanged. Go retries nothing here (D211)"
+circumstance = "The replica's endpoint takes connections and never answers, or answers every listing with a failure, during a restore: `lsr restore` (or its `-dry-run`), the library's, or the sidecar's at start"
+response = "Every listing of the restore together is held to 120 seconds from the first (`RESTORE_LISTING_BUDGET`): a failed listing is retried under the usual policy until the next retry would begin at or after that time, then the restore fails. A request already in flight is not cut short, so the bound is 120 seconds plus one request deadline (60 seconds by default). Before, each level was retried five times at the request deadline in turn, about 33 minutes with a silent endpoint. Replication keeps the policy alone, as do a restore's reads. Go tries each listing request up to 8 times and bounds no phase (docs/decisions/D211.md, docs/decisions/D764.md)"
 signal = "exit 1, the error names the endpoint, the seconds, how many listing requests were made and what the last one failed with"
 at_risk = "A restore against a slow but live endpoint whose listing takes longer than the budget fails where it might have finished; run it again"
 recovery = "Operator: check the endpoint, run the restore again"
 detected_by = "core::`a_spent_listing_budget_stops_the_retries_and_says_what_was_tried`, core::`the_budget_ends_a_retry_that_would_begin_at_its_end`, core::`the_budget_starts_at_the_first_listing`, core::`a_spent_budget_leaves_later_listings_one_attempt_each`, core::`a_batch_listing_is_held_to_the_budget_too`, core::`reads_keep_the_policys_attempts_after_the_budget_is_spent`, core::`a_store_without_a_budget_retries_listings_by_the_policy_alone`, core::`a_budget_that_is_never_spent_reports_nothing`, cli::`a_restore_that_cannot_list_names_the_endpoint_and_what_was_tried`, cli::`a_restore_error_with_the_budget_unspent_is_not_renamed`, cli::`the_restore_listing_budget_is_two_minutes`; plant::`listing-budget-never-spent`, plant::`restore-timeout-not-named`"
-notes = "The daemon's restore-if-missing at start keeps the retry policy alone (it is not a person waiting, and its failure is a reported start state)."
+notes = "Only the command renames the error; the library's and the sidecar's end with the store's last failure."
 
 [[row]]
 table = "Restore"
