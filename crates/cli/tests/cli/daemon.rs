@@ -225,6 +225,35 @@ fn a_signal_ends_once_while_a_request_hangs() {
     assert!(!out.contains("msg=retrying"), "{out}");
 }
 
+/// Go restores every database before any replicates, and a signal meanwhile cancels the start
+/// and exits 1 (`replicate.go:106-110`).
+#[test]
+fn a_signal_during_a_startup_restore_ends_the_run() {
+    let dir = TempDir::new().unwrap();
+    let (ready, missing) = (dir.path().join("ready.db"), dir.path().join("missing.db"));
+    drop(database(&ready));
+    let (addr, asked) = silent_server();
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "dbs:\n{}{}    restore-if-db-not-exists: true\n",
+            entry(&ready, &dir.path().join("replica")),
+            s3_entry(&missing, addr)
+        ),
+    );
+    let mut daemon = with_config(&cfg);
+    daemon.wait_for(&["msg=\"attempting restore before replication\""]);
+    asked.recv_timeout(PATIENCE).unwrap();
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    // Cut, not failed, and nothing had started to replicate.
+    assert!(!out.contains("msg=\"restore failed\""), "{out}");
+    assert!(!out.contains("msg=\"initialized db\""), "{out}");
+    assert!(!missing.exists());
+}
+
 #[test]
 fn two_databases_from_one_config_drain_on_sigterm_and_restore() {
     let dir = TempDir::new().unwrap();

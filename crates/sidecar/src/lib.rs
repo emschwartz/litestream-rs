@@ -63,7 +63,7 @@ pub use exec::{ChildEnd, During, ExecCommand, ExecError};
 pub use flags::{Parsed, UsageError};
 pub use http::{AddrError, MAX_CONNECTIONS, MAX_REQUEST, PPROF_NOT_SERVED};
 
-use crate::daemon::{Daemon, Deadline, Mode, signalled};
+use crate::daemon::{Daemon, Deadline, Mode, Restores, signalled};
 use crate::exec::Wake;
 use crate::flags::{Flags, Source};
 use crate::health::Board;
@@ -117,37 +117,44 @@ pub fn run(args: &[String]) -> Result<Outcome, SidecarError> {
     if let Some(target) = &addr {
         listen(&log, target, &board);
     }
-    let restore = flags.restore_if_db_not_exists;
-    let daemon = Arc::new(Daemon::start(
+    let restores = Restores {
+        all: flags.restore_if_db_not_exists,
+        wake: &wake,
+    };
+    let mode = if flags.once {
+        Mode::Once
+    } else {
+        Mode::Serving
+    };
+    let started = Daemon::start(
         &plan,
-        restore,
+        restores,
         Arc::clone(&log),
         control.started(),
         board,
-        if flags.once {
-            Mode::Once
-        } else {
-            Mode::Serving
-        },
+        mode,
         if_replication_stops,
-    ));
-    let finished = if flags.once {
-        daemon.stop(
+    );
+    let finished = match started.map(Arc::new) {
+        // A signal cut the restores: nothing replicates, so there is nothing to drain.
+        Err(cut) => cut,
+        Ok(daemon) if flags.once => daemon.stop(
             None,
             Deadline::AtSignal(wake),
             flags.force_snapshot,
             flags.enforce_retention,
-        )
-    } else {
-        let finished = supervise::supervise(&daemon, command.as_ref(), &control, &wake);
-        // A signal that came after the child's exit began the shutdown is still said.
-        if let Ok(Wake::Signal(signal)) = wake.try_recv() {
-            signalled(daemon.log(), signal);
+        ),
+        Ok(daemon) => {
+            let finished = supervise::supervise(&daemon, command.as_ref(), &control, &wake);
+            // A signal that came after the child's exit began the shutdown is still said.
+            if let Ok(Wake::Signal(signal)) = wake.try_recv() {
+                signalled(&log, signal);
+            }
+            finished
         }
-        finished
     };
     let fields = [("clean", finished.clean().into())];
-    daemon.log().info("litestream shut down", &fields);
+    log.info("litestream shut down", &fields);
     Ok(Outcome::Ran(finished))
 }
 

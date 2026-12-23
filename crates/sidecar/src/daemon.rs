@@ -1,15 +1,16 @@
 //! One process, many databases: a replicator per database, a waiter for
 //! databases that do not exist yet, and one drain at the end.
 //!
-//! **Start.** In config order, per database: open its store (credentials from a source that
-//! does not answer yet open a store that asks again with each request, logged and reported
-//! by health, as Go's SDK fetches them per request); with
-//! `-restore-if-db-not-exists` (or the key) and no file, restore the newest state,
-//! once, a replica with no files being Go's "no backup found, starting fresh"; then
-//! `Replicator::start`, which returns once the read transaction pins the
+//! **Start.** Three passes, each in config order. Every database's store is opened
+//! (credentials from a source that does not answer yet open a store that asks again with each
+//! request, logged and reported by health, as Go's SDK fetches them per request). Then every
+//! database with `-restore-if-db-not-exists` (or the key) and no file is restored to the
+//! newest state, once, a replica with no files being Go's "no backup found, starting fresh";
+//! as in Go, none replicates before all are restored, and a signal meanwhile ends the start and
+//! the run. Then `Replicator::start` for each, which returns once the read transaction pins the
 //! WAL; the log sink goes in with it, before the thread runs, so no boot line is lost. A
-//! database that fails any of these is logged and left out; the others keep
-//! running (Go exits instead), and the exit code says so at the end.
+//! database that fails any of these is logged and left out; the others keep running (Go exits
+//! instead), and the exit code says so at the end.
 //!
 //! **Waiting.** A database whose file does not exist yet is checked again every
 //! `monitor-interval` by one waiter thread, which starts it once the file appears
@@ -186,6 +187,80 @@ impl Started {
     }
 }
 
+/// How often [`Daemon::start`] looks whether the restores are done, between signals.
+const RESTORE_POLL: Duration = Duration::from_millis(50);
+
+/// What [`Daemon::start`] restores, and what may cut it short.
+pub(crate) struct Restores<'a> {
+    /// Go's `-restore-if-db-not-exists`.
+    pub(crate) all: bool,
+    /// Where a signal arrives.
+    pub(crate) wake: &'a Receiver<Wake>,
+}
+
+/// One database to restore, owned by the thread that does it.
+struct RestoreJob {
+    index: usize,
+    path: PathBuf,
+    store: Arc<dyn DynStore>,
+    config: Config,
+}
+
+/// Runs every restore in `jobs`; the ones that failed, by their database's place in the plan.
+fn run_restores(log: &Logger, jobs: &[RestoreJob]) -> Vec<(usize, Failure)> {
+    jobs.iter()
+        .filter_map(|job| {
+            let failed = restore(log, &job.path, &job.store, &job.config).err()?;
+            Some((job.index, failed))
+        })
+        .collect()
+}
+
+/// Go's `restoreIfNeeded`.
+///
+/// A restore records a takeover record through what it restored, in the meta directory
+/// `config` names, so the replicator started on it builds on the replica instead of refusing it.
+fn restore(
+    log: &Logger,
+    path: &Path,
+    store: &Arc<dyn DynStore>,
+    config: &Config,
+) -> Result<(), Failure> {
+    log.info(
+        "attempting restore before replication",
+        &[("path", path.into())],
+    );
+    match restore_if_missing(&**store, path, config) {
+        Ok(IfMissing::Restored(restored)) => {
+            log.info("restore completed", &[("path", path.into())]);
+            let msg = format!("takeover recorded through {}", restored.reached());
+            log.info(&msg, &[("path", path.into())]);
+        }
+        Ok(IfMissing::Exists) => log.info(
+            "database exists, skipping restore",
+            &[("path", path.into())],
+        ),
+        Ok(IfMissing::EmptyReplica) => {
+            log.info("no backup found, starting fresh", &[("path", path.into())]);
+        }
+        Err(error @ RestoreError::TrustRecord { .. }) => {
+            return Err(Failure {
+                msg: "restore completed but the takeover record could not be written",
+                error: error.to_string(),
+                transient: false,
+            });
+        }
+        Err(error) => {
+            return Err(Failure {
+                msg: "restore failed",
+                error: error.to_string(),
+                transient: false,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// How the daemon runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -233,18 +308,21 @@ impl std::fmt::Debug for Daemon {
 }
 
 impl Daemon {
-    /// Opens every store and starts every database that exists; each appears on `board`.
-    /// When this returns, every database that exists has its read transaction held.
-    #[must_use]
+    /// Opens every store, restores every database that asks for it, then starts every database
+    /// that exists; each appears on `board`. When this returns, every database that exists has
+    /// its read transaction held.
+    ///
+    /// # Errors
+    /// A signal came while the restores ran: nothing was started.
     pub(crate) fn start(
         plan: &Plan,
-        restore_all: bool,
+        restores: Restores<'_>,
         log: Arc<Logger>,
         started: Started,
         board: Board,
         mode: Mode,
         if_replication_stops: IfReplicationStops,
-    ) -> Self {
+    ) -> Result<Self, Finished> {
         let daemon = Self {
             mode,
             if_replication_stops,
@@ -261,14 +339,30 @@ impl Daemon {
                 .log
                 .error("no databases specified in configuration", &[]);
         }
-        for db in plan.dbs() {
-            let restore = db.restore_if_missing() || (restore_all && !db.from_dir());
-            let slot = daemon.open(db.clone(), restore);
-            let (path, kind) = (db.path().to_owned(), db.replica().kind());
+        let mut slots: Vec<Slot> = plan
+            .dbs()
+            .iter()
+            .map(|db| {
+                let restore = db.restore_if_missing() || (restores.all && !db.from_dir());
+                daemon.open(db.clone(), restore)
+            })
+            .collect();
+        if let Some(signal) = daemon.restore_missing(&mut slots, restores.wake) {
+            signalled(&daemon.log, signal);
+            let cut = |slot: Slot| (slot.plan.path().to_owned(), End::DidNotStart);
+            return Err(Finished {
+                dbs: slots.into_iter().map(cut).collect(),
+                child: None,
+                app_held: None,
+            });
+        }
+        for mut slot in slots {
+            daemon.first_start(&mut slot);
+            let (path, kind) = (slot.plan.path().to_owned(), slot.plan.replica().kind());
             daemon.board.push(path, kind, slot.state.clone());
             lock(&daemon.slots).push(slot);
         }
-        daemon
+        Ok(daemon)
     }
 
     fn open(&self, plan: DbPlan, restore: bool) -> Slot {
@@ -296,45 +390,97 @@ impl Daemon {
                 None
             }
         };
-        let mut slot = Slot {
+        Slot {
             plan,
             store,
             restore,
             state: Entry::Failed,
             last_error: None,
-        };
-        if slot.store.is_some() {
-            match self.try_start(&slot, true) {
-                Ok(state) => slot.state = state,
-                Err(failure) => {
-                    // The waiter retries a slot that is waiting, as it does a file that
-                    // appears mid-creation.
-                    let failure = Failure {
-                        transient: failure.transient && self.mode == Mode::Serving,
-                        ..failure
-                    };
-                    if failure.transient {
-                        slot.state = Entry::Waiting;
-                    }
-                    self.failed(&mut slot, failure, false);
-                }
-            }
         }
-        slot
     }
 
-    /// Starts one database if its file exists; the `first` attempt restores a missing one that
-    /// asks for it, and logs the wait.
+    /// Restores every missing database that asks for it, before any replicates, as Go's `Run`
+    /// does (`replicate.go:305-310`). The restores run on a thread of their own, so that a
+    /// signal on `wake` ends the start at once, as Go cancels it (`replicate.go:106-110`):
+    /// nothing replicates yet, and the next restore reclaims the scratch file this one leaves.
+    /// Returns that signal.
+    fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> Option<i32> {
+        let jobs: Vec<RestoreJob> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.restore && !exists(slot.plan.path()))
+            .filter_map(|(index, slot)| {
+                Some(RestoreJob {
+                    index,
+                    path: slot.plan.path().to_owned(),
+                    store: Arc::clone(slot.store.as_ref()?),
+                    config: slot.plan.config().clone(),
+                })
+            })
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        let jobs = Arc::new(jobs);
+        let (log, theirs) = (Arc::clone(&self.log), Arc::clone(&jobs));
+        let spawned = lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, &theirs));
+        let failures = match spawned {
+            Ok(thread) => {
+                while !thread.is_finished() {
+                    match wake.recv_timeout(RESTORE_POLL) {
+                        Ok(Wake::Signal(signal)) => return Some(signal),
+                        Ok(Wake::ChildExited) | Err(RecvTimeoutError::Timeout) => {}
+                        // No sender left, so no signal can come.
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            Err(error) => {
+                let fields = [("error", error.to_string().into())];
+                self.log
+                    .error("cannot start a thread to restore on", &fields);
+                run_restores(&self.log, &jobs)
+            }
+        };
+        for (index, failure) in failures {
+            if let Some(slot) = slots.get_mut(index) {
+                self.failed(slot, failure, false);
+            }
+        }
+        None
+    }
+
+    /// The first start of a database. One whose restore failed stays out.
+    fn first_start(&self, slot: &mut Slot) {
+        if slot.last_error.is_some() {
+            return;
+        }
+        match self.try_start(slot, true) {
+            Ok(state) => slot.state = state,
+            Err(failure) => {
+                // The waiter retries a slot that is waiting, as it does a file that appears
+                // mid-creation.
+                let failure = Failure {
+                    transient: failure.transient && self.mode == Mode::Serving,
+                    ..failure
+                };
+                if failure.transient {
+                    slot.state = Entry::Waiting;
+                }
+                self.failed(slot, failure, false);
+            }
+        }
+    }
+
+    /// Starts one database if its file exists; the `first` attempt logs the wait.
     fn try_start(&self, slot: &Slot, first: bool) -> Result<Entry, Failure> {
         let path = slot.plan.path();
         let Some(store) = &slot.store else {
             return Ok(Entry::Failed);
         };
-        // On the first attempt only, as Go restores once before it builds the databases: a
-        // replica that answered empty is not asked again while the database waits.
-        if first && slot.restore && !exists(path) {
-            self.restore(path, store, slot.plan.config())?;
-        }
         if !exists(path) {
             // Go's `-once` fails here: a database that does not exist has no position to send
             // (`replica.go:214`), and no waiter runs to start it later.
@@ -432,53 +578,6 @@ impl Daemon {
                     .info("multipart upload may hold in memory", &fields);
             }
         }
-    }
-
-    /// Go's `restoreIfNeeded`.
-    ///
-    /// A restore records a takeover record through what it restored, in the meta directory
-    /// `config` names, so the replicator started on it builds on the replica instead of
-    /// refusing it.
-    fn restore(
-        &self,
-        path: &Path,
-        store: &Arc<dyn DynStore>,
-        config: &Config,
-    ) -> Result<(), Failure> {
-        self.log.info(
-            "attempting restore before replication",
-            &[("path", path.into())],
-        );
-        match restore_if_missing(&**store, path, config) {
-            Ok(IfMissing::Restored(restored)) => {
-                self.log.info("restore completed", &[("path", path.into())]);
-                let msg = format!("takeover recorded through {}", restored.reached());
-                self.log.info(&msg, &[("path", path.into())]);
-            }
-            Ok(IfMissing::Exists) => self.log.info(
-                "database exists, skipping restore",
-                &[("path", path.into())],
-            ),
-            Ok(IfMissing::EmptyReplica) => {
-                self.log
-                    .info("no backup found, starting fresh", &[("path", path.into())]);
-            }
-            Err(error @ RestoreError::TrustRecord { .. }) => {
-                return Err(Failure {
-                    msg: "restore completed but the takeover record could not be written",
-                    error: error.to_string(),
-                    transient: false,
-                });
-            }
-            Err(error) => {
-                return Err(Failure {
-                    msg: "restore failed",
-                    error: error.to_string(),
-                    transient: false,
-                });
-            }
-        }
-        Ok(())
     }
 
     /// Starts the waiter for databases whose file does not exist yet, if there are any.
@@ -895,6 +994,17 @@ mod tests {
         assert!(daemon.dbs().first().unwrap().restore_if_missing());
     }
 
+    /// [`Daemon::start`] for a test, which no signal reaches.
+    fn start(plan: &Plan, log: Arc<Logger>, started: Started, board: Board, mode: Mode) -> Daemon {
+        let (_send, wake) = mpsc::sync_channel(1);
+        let restores = Restores {
+            all: false,
+            wake: &wake,
+        };
+        let stops = IfReplicationStops::Report;
+        Daemon::start(plan, restores, log, started, board, mode, stops).unwrap()
+    }
+
     fn daemon(started: &Started) -> Daemon {
         let text = "shutdown-sync-timeout: 30s\ndbs: []\n";
         let loaded = GoConfig::parse(text, Expand::Off, &ProcessEnv).unwrap();
@@ -905,15 +1015,7 @@ mod tests {
             Runtime::system().clock,
             Box::new(io::sink()),
         ));
-        Daemon::start(
-            &plan,
-            false,
-            log,
-            started.clone(),
-            Board::default(),
-            Mode::Serving,
-            IfReplicationStops::Report,
-        )
+        start(&plan, log, started.clone(), Board::default(), Mode::Serving)
     }
 
     /// Lines written to a buffer the test reads back.
@@ -952,14 +1054,12 @@ mod tests {
             Runtime::system().clock,
             Box::new(lines.clone()),
         ));
-        let daemon = Daemon::start(
+        let daemon = start(
             &plan,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         // The first restore is done: any listing from here on is a retry's.
         let store = lsr_core::MemStore::new();
@@ -990,14 +1090,12 @@ mod tests {
         ));
         let empty = GoConfig::parse("dbs: []\n", Expand::Off, &ProcessEnv).unwrap();
         let none = lsr_config::plan(&empty.config, &ProcessEnv).unwrap();
-        let daemon = Daemon::start(
+        let daemon = start(
             &none,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         daemon.initialized(plan.dbs().first().unwrap());
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
@@ -1025,14 +1123,12 @@ mod tests {
             Runtime::system().clock,
             Box::new(lines.clone()),
         ));
-        let daemon = Daemon::start(
+        let daemon = start(
             &plan,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         let end = End::Stopped(StopOutcome::DeadlineReached(Unfinished {
             unsynced_wal_bytes: Some(115_009_832),
@@ -1089,15 +1185,7 @@ mod tests {
         ));
         let board = Board::default();
         let started = Started::default();
-        let daemon = Daemon::start(
-            &plan,
-            false,
-            log,
-            started,
-            board.clone(),
-            Mode::Serving,
-            IfReplicationStops::Report,
-        );
+        let daemon = start(&plan, log, started, board.clone(), Mode::Serving);
         let state = |board: &Board| board.views().remove(0).state;
         assert!(matches!(state(&board), DbState::Waiting));
         assert!(daemon.retry_waiting(), "still locked: still waiting");
@@ -1133,15 +1221,7 @@ mod tests {
                 Box::new(io::sink()),
             ));
             let board = Board::default();
-            let daemon = Daemon::start(
-                &plan,
-                false,
-                log,
-                Started::default(),
-                board.clone(),
-                Mode::Serving,
-                IfReplicationStops::Report,
-            );
+            let daemon = start(&plan, log, Started::default(), board.clone(), Mode::Serving);
             (app, daemon, board)
         };
         let state = |board: &Board| board.views().remove(0).state;
@@ -1166,15 +1246,7 @@ mod tests {
             Box::new(io::sink()),
         ));
         let board = Board::default();
-        let daemon = Daemon::start(
-            &plan,
-            false,
-            log,
-            Started::default(),
-            board.clone(),
-            mode,
-            IfReplicationStops::Report,
-        );
+        let daemon = start(&plan, log, Started::default(), board.clone(), mode);
         (daemon, board)
     }
 
