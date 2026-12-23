@@ -1,9 +1,11 @@
+diff --git a/crates/replica/src/restore.rs b/crates/replica/src/restore.rs
+index 87c62f70e..84c059308 100644
 --- a/crates/replica/src/restore.rs
 +++ b/crates/replica/src/restore.rs
-@@ -68,12 +68,9 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
-         lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
-     })
-     .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??;
+@@ -71,12 +71,9 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
+         source,
+     })?;
+     let restored = publish(store, to, how).inspect_err(|_| remove_created(&created))?;
 -    write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
 -        RestoreError::TrustRecord {
 -            restored,

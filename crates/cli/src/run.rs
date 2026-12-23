@@ -39,7 +39,7 @@ use lsr_core::{
 };
 use lsr_replica::local::{
     ClearError, CreateError, Existing, FileSink, IntegrityCheck, IntegrityFailure, PublishError,
-    clear_journal_files, preflight,
+    clear_journal_files, create_parents, preflight, remove_created,
 };
 use lsr_store_fs::FsStore;
 use lsr_store_s3::{ConfigError, CredentialError, S3Credentials};
@@ -476,7 +476,8 @@ impl From<CreateError> for CliError {
             other @ (CreateError::TargetExists(_)
             | CreateError::RestoreInProgress(_)
             | CreateError::Inspect { .. }
-            | CreateError::Scratch { .. }) => Self::Create(other),
+            | CreateError::Scratch { .. }
+            | CreateError::Parent { .. }) => Self::Create(other),
         }
     }
 }
@@ -1145,42 +1146,6 @@ fn note_replan(replan: &Replan) {
 /// before anything else (`CalcRestoreTarget`); `-if-replica-exists` excuses it from v0.5.21.
 async fn empty_for_timestamp<S: ObjectStore>(store: &S, asked: bool) -> Result<bool, CliError> {
     Ok(asked && Inventory::load(store).await?.newest().is_none())
-}
-
-/// Creates the output's missing parent directories, as Go's restore does (mode 0700,
-/// `replica.go:728`), and fsyncs the directory that holds each new one, so the output's own
-/// directory sync later makes a durable path. Returns what it created, outermost first.
-fn create_parents(output: &Path) -> io::Result<Vec<PathBuf>> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let mut missing = Vec::new();
-    let mut at = output.parent();
-    while let Some(dir) = at.filter(|d| !d.as_os_str().is_empty()) {
-        if dir.symlink_metadata().is_ok() {
-            break;
-        }
-        missing.push(dir.to_path_buf());
-        at = dir.parent();
-    }
-    missing.reverse();
-    let mut created = Vec::new();
-    for dir in missing {
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        created.push(dir.clone());
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(created)
-}
-
-/// Removes the directories [`create_parents`] made for a restore that failed, innermost
-/// first; a directory something else has written into since stays.
-fn remove_created(created: &[PathBuf]) {
-    for dir in created.iter().rev() {
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-    }
 }
 
 /// The restore's checks and plan, without its writes: the output is checked
