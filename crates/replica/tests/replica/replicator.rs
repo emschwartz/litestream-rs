@@ -11,8 +11,8 @@ use crate::common;
 
 use std::cell::RefCell;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::{
@@ -24,7 +24,7 @@ use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
     Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
-    Replicator, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
+    Replicator, SetupError, StartError, StopCause, StopFuture, StopOutcome, Task, Unfinished,
     restore_if_missing, verify,
 };
 use rusqlite::Connection;
@@ -642,6 +642,48 @@ fn a_second_stop_keeps_the_earlier_deadline() {
         "{second:?}"
     );
     assert_eq!(first.wait().outcome, second);
+}
+
+/// A stop's wait, or `None` when it does not end in real time: on the fake clock a stop that
+/// never ends would hang the test.
+fn ended(stop: StopFuture) -> Option<StopOutcome> {
+    let (send, outcome) = mpsc::channel();
+    std::thread::spawn(move || send.send(stop.wait().outcome));
+    outcome.recv_timeout(Duration::from_secs(20)).ok()
+}
+
+/// A shutdown grace of zero is Go's shutdown sync timeout of zero: one final sync and no
+/// retries (`db.go:1438`), so a stop ends at its first failure instead of waiting out a backoff.
+#[test]
+fn a_stop_with_no_shutdown_grace_tries_the_upload_once() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, _clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: Config {
+                shutdown_grace: Duration::ZERO,
+                ..config()
+            },
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| {
+        h.replicated.is_some() && h.unreplicated_since.is_none()
+    });
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = ended(replicator.stop(PATIENCE));
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.health().counters.retries, 1);
 }
 
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait

@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lsr_core::{
-    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
+    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent, Fault,
     Phase as EnginePhase, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource, WhyBlocked,
     blocks_writes, retry_wait, staged_past,
 };
@@ -559,6 +559,7 @@ impl Worker {
         self.seen.counters.ticks = self.seen.counters.ticks.saturating_add(1);
         if let Tick::Ran { event, .. } = &tick {
             self.count(event);
+            self.give_up_after_one_try(event, now);
             if matches!(
                 event,
                 EngineEvent::Synced { .. } | EngineEvent::Checkpointed { .. }
@@ -590,6 +591,15 @@ impl Worker {
             Tick::Drained { txid } => Turn::Done(StopOutcome::Drained { txid }),
             Tick::DeadlineReached(left) => Turn::Done(StopOutcome::DeadlineReached(left)),
             Tick::Stopped(cause) => self.stopped(cause),
+        }
+    }
+
+    /// A stop under a shutdown grace of zero is one try, as Go's shutdown sync timeout of
+    /// zero is (`db.go:1438`): after a failure the next tick meets a deadline that is now.
+    fn give_up_after_one_try(&mut self, event: &EngineEvent, now: Timestamp) {
+        if self.stop.is_some() && self.config.shutdown_grace.is_zero() && ends_one_try(event) {
+            self.stop = Some(now);
+            self.actor.begin_shutdown(now);
         }
     }
 
@@ -1033,6 +1043,26 @@ impl Worker {
             EnginePhase::Stopped(cause) => Phase::Stopped(cause),
         }
     }
+}
+
+/// Whether `event` is the failure that ends a one-try stop: a failed store call or local write,
+/// or a task degraded. The engine's own races with a writing application are retried, and a
+/// run of them degrades the task.
+fn ends_one_try(event: &EngineEvent) -> bool {
+    if let EngineEvent::Retrying { fault, .. } = event {
+        return !matches!(
+            fault,
+            Fault::SqliteBusy
+                | Fault::ReadersHeld
+                | Fault::WalMoved
+                | Fault::WalIndexInconsistent
+                | Fault::WalChangedUnderRead
+                | Fault::NothingToSnapshot
+                | Fault::ReadTxLost
+                | Fault::StagedLost
+        );
+    }
+    matches!(event, EngineEvent::Degraded { .. })
 }
 
 /// Hands `event` to `sink`, if there is one; a panic in it is counted in `panics`, never fatal.

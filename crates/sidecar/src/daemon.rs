@@ -621,9 +621,16 @@ impl Daemon {
         self.started.budget(self.limit.saturating_sub(spent))
     }
 
-    /// What each database's drain gets of the shutdown begun at `begun`.
+    /// What each database's drain gets of the shutdown begun at `begun`. A zero
+    /// `shutdown-sync-timeout` is Go's one try with no retries (`db.go:1438`): all of what is
+    /// left bounds it, and the replicator ends it at its first failure.
     fn window(&self, begun: lsr_ltx::Timestamp) -> Duration {
-        self.left(begun).min(self.grace)
+        let left = self.left(begun);
+        if self.grace.is_zero() {
+            left
+        } else {
+            left.min(self.grace)
+        }
     }
 
     /// Logs how the database at `path` ended. `replicated` is the newest transaction its replica

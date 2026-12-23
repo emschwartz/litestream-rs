@@ -103,6 +103,33 @@ fn an_ignored_hangup_leaves_the_daemon_replicating() {
     restores_to(dir.path(), &replica, &app);
 }
 
+/// `shutdown-sync-timeout: 0` is in Go one final sync with no retries (`db.go:1438`), not no
+/// sync at all.
+#[test]
+fn a_zero_shutdown_sync_timeout_still_syncs_once() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    // The hour between polls leaves the later writes to the final sync.
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "shutdown-sync-timeout: 0s\ndbs:\n  - path: {}\n    monitor-interval: 1h\n    \
+             replica:\n      path: {}\n",
+            db.display(),
+            replica.display()
+        ),
+    );
+    let mut daemon = start(&["-log-level", "debug", "-config", cfg.to_str().unwrap()]);
+    daemon.wait_for(&["msg=uploaded", "Put"]);
+    write(&app, 10);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(0), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
 #[test]
 fn two_databases_from_one_config_drain_on_sigterm_and_restore() {
     let dir = TempDir::new().unwrap();
