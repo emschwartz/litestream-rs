@@ -29,6 +29,15 @@ struct Object {
 }
 
 impl Object {
+    /// The object under `key` as a listing shows it.
+    fn info(&self, key: FileKey, lazy: bool) -> FileInfo {
+        FileInfo {
+            key,
+            size: u64::try_from(self.bytes.len()).unwrap_or(u64::MAX),
+            listed: self.listed(lazy),
+        }
+    }
+
     fn listed(&self, lazy: bool) -> ListedTime {
         if lazy {
             ListedTime::LastModified(self.last_modified)
@@ -212,11 +221,7 @@ impl MemStore {
             .objects
             .iter()
             .filter(|(key, _)| key.level() == level)
-            .map(|(key, object)| FileInfo {
-                key: *key,
-                size: u64::try_from(object.bytes.len()).unwrap_or(u64::MAX),
-                listed: object.listed(lazy),
-            })
+            .map(|(key, object)| object.info(*key, lazy))
             .collect();
         let unrecognized: Vec<String> = state
             .unrecognized
@@ -274,18 +279,25 @@ impl MemStore {
     }
 }
 
-/// An object of a [`MemStore`] opened ([`ObjectStore::open`]): the store and the key.
+/// An object of a [`MemStore`] opened ([`ObjectStore::open`]): the store and the object as it
+/// was then.
 #[derive(Debug)]
 struct MemOpened {
     store: MemStore,
-    key: FileKey,
+    info: FileInfo,
 }
 
 impl Opened for MemOpened {
+    fn info(&self) -> FileInfo {
+        self.info
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
-        Box::pin(std::future::ready(
-            self.store.read_now(&self.key, offset, len),
-        ))
+        Box::pin(std::future::ready(self.store.read_now(
+            &self.info.key,
+            offset,
+            len,
+        )))
     }
 }
 
@@ -322,16 +334,18 @@ impl ObjectStore for MemStore {
         &self,
         key: &FileKey,
     ) -> impl Future<Output = Result<Option<Box<dyn Opened>>, StoreError>> + Send {
-        let held = if self.lock().objects.contains_key(key) {
-            let held: Box<dyn Opened> = Box::new(MemOpened {
-                store: self.clone(),
-                key: *key,
-            });
-            Ok(Some(held))
-        } else {
-            Err(StoreError::NotFound { key: *key })
+        let info = {
+            let state = self.lock();
+            let object = state.objects.get(key);
+            object.map(|object| object.info(*key, state.lazy))
         };
-        std::future::ready(held)
+        let held = info.map(|info| -> Box<dyn Opened> {
+            Box::new(MemOpened {
+                store: self.clone(),
+                info,
+            })
+        });
+        std::future::ready(held.map(Some).ok_or(StoreError::NotFound { key: *key }))
     }
 
     fn created_at(

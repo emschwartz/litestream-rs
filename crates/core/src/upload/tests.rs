@@ -202,6 +202,8 @@ struct Log {
     hidden: Option<FileKey>,
     /// Whether the store holds a file open when asked to ([`ObjectStore::open`]).
     hold_open: bool,
+    /// What the next open of a file fails with.
+    fail_open: Option<StoreError>,
     /// Files it was asked to hold open, and did.
     opens: u32,
     /// Reads through what it held open.
@@ -235,6 +237,7 @@ struct ProbeUpload {
 /// A file a [`Probe`] holds open: the bytes it had when it was opened, whatever is put
 /// under its key afterwards, as an open file outlives a rename over its name.
 struct ProbeOpened {
+    info: FileInfo,
     bytes: Vec<u8>,
     log: Arc<Mutex<Log>>,
 }
@@ -246,6 +249,10 @@ impl std::fmt::Debug for ProbeOpened {
 }
 
 impl Opened for ProbeOpened {
+    fn info(&self) -> FileInfo {
+        self.info
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         let (failed, flip) = {
             let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -358,19 +365,26 @@ impl ObjectStore for Probe {
         &self,
         key: &FileKey,
     ) -> impl Future<Output = Result<Option<Box<dyn Opened>>, StoreError>> + Send {
-        let hold = self.log().hold_open;
+        let (hold, failed) = {
+            let mut log = self.log();
+            (log.hold_open, log.fail_open.take())
+        };
         let (inner, log, key) = (self.inner.clone(), Arc::clone(&self.log), *key);
         async move {
+            if let Some(err) = failed {
+                return Err(err);
+            }
             if !hold {
                 return Ok(None);
             }
             let whole = ReadLen::new(ReadLen::MAX_RAW).unwrap();
             let bytes = inner.read(&key, 0, whole).await?;
+            let info = inner.open(&key).await?.unwrap().info();
             {
                 let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
                 log.opens = log.opens.saturating_add(1);
             }
-            let held: Box<dyn Opened> = Box::new(ProbeOpened { bytes, log });
+            let held: Box<dyn Opened> = Box::new(ProbeOpened { info, bytes, log });
             Ok(Some(held))
         }
     }
@@ -1638,6 +1652,7 @@ fn a_refused_put_over_a_longer_object_is_not_confirmed_by_its_ends() {
     );
 }
 
+mod backlog;
 mod endless;
 mod parts;
 mod phases;

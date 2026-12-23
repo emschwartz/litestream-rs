@@ -45,7 +45,10 @@ fn a_boot_refusal_after_staging_was_put_back_is_answered_by_trust_local_while_a_
             Op::OtherConnectionCommit { pages: 2 },
             Op::WalDamage {
                 op: WalOp::TearHeader,
-                ticks: 6,
+                // One more tick ends with the engine asking for a takeover record, and a boot
+                // that finds one takes the replica over and refuses nothing. The crash falls in
+                // the tick before that one, wherever in it the draw puts it.
+                ticks: 5,
             },
             Op::Crash(CrashKind::Process),
         ],

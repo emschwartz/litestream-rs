@@ -93,10 +93,14 @@ use lsr_ltx::{HEADER_LEN, Header, Timestamp, TxidRange};
 #[derive(Debug)]
 struct Held<T> {
     file: T,
-    key: FileKey,
+    info: FileInfo,
 }
 
 impl<T: FsFile> Opened for Held<T> {
+    fn info(&self) -> FileInfo {
+        self.info
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         // Past the end is empty at every offset, and no file reaches this one; a seek that
         // far fails.
@@ -104,7 +108,7 @@ impl<T: FsFile> Opened for Held<T> {
             Ok(_) => self
                 .file
                 .read_at(offset, len.get())
-                .map_err(|err| StoreError::from_io(StoreOp::Read, Some(self.key), &err)),
+                .map_err(|err| StoreError::from_io(StoreOp::Read, Some(self.info.key), &err)),
             Err(_) => Ok(Vec::new()),
         };
         Box::pin(ready(read))
@@ -560,12 +564,16 @@ fn classify(
     if !meta.is_file() {
         return Err(not_a_regular_file(key));
     }
-    let created_at = mtime_created_at(&meta, key)?;
-    Ok(Entry::File(FileInfo {
+    file_info(key, &meta).map(Entry::File)
+}
+
+/// The file under `key` as a listing shows it.
+fn file_info(key: FileKey, meta: &Meta) -> Result<FileInfo, StoreError> {
+    Ok(FileInfo {
         key,
         size: meta.len(),
-        listed: ListedTime::Created(created_at),
-    }))
+        listed: ListedTime::Created(mtime_created_at(meta, key)?),
+    })
 }
 
 /// The file's mtime as its created-at time: this store keeps the writer's created-at time there.
@@ -638,9 +646,10 @@ impl<F: Fs> ObjectStore for FsStore<F> {
         &self,
         key: &FileKey,
     ) -> impl Future<Output = Result<Option<Box<dyn Opened>>, StoreError>> + Send {
-        let held = self.open_file(key).map(|(file, _meta)| {
-            let held: Box<dyn Opened> = Box::new(Held { file, key: *key });
-            Some(held)
+        let held = self.open_file(key).and_then(|(file, meta)| {
+            let info = file_info(*key, &meta)?;
+            let held: Box<dyn Opened> = Box::new(Held { file, info });
+            Ok(Some(held))
         });
         ready(held)
     }

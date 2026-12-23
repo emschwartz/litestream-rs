@@ -849,6 +849,9 @@ pub trait ObjectStore: Send + Sync {
 /// either is safe; which of the two files a reader ends up holding is the only difference
 /// (`docs/decisions/D234.md`).
 pub trait Opened: Send + fmt::Debug {
+    /// The object as a listing would have shown it when it was opened.
+    fn info(&self) -> FileInfo;
+
     /// [`ObjectStore::read`] of the opened object.
     ///
     /// # Errors

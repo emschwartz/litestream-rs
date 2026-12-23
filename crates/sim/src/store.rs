@@ -779,6 +779,10 @@ struct FaultsOpened {
 }
 
 impl Opened for FaultsOpened {
+    fn info(&self) -> FileInfo {
+        self.inner.info()
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             let verdict = lock(&self.state).decide(Call::Read, Some(self.key));
@@ -1237,6 +1241,10 @@ impl<S> YieldEachCall<S> {
 struct YieldOpened(Box<dyn Opened>);
 
 impl Opened for YieldOpened {
+    fn info(&self) -> FileInfo {
+        self.0.info()
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             YieldNow(false).await;
@@ -2271,6 +2279,10 @@ struct RecorderOpened {
 }
 
 impl Opened for RecorderOpened {
+    fn info(&self) -> FileInfo {
+        self.inner.info()
+    }
+
     fn read(&mut self, offset: u64, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         let key = self.key;
         self.log.with(|s| bump(&mut s.counts.reads));
