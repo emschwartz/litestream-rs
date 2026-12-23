@@ -867,6 +867,39 @@ mod cases {
         assert!(list_all(&h.store).unwrap().files.is_empty());
     }
 
+    /// A policy without `s3:AbortMultipartUpload` refuses every abort: the id is asked about once
+    /// and forgotten, not sent again before every later upload (`docs/s3-permissions.md`).
+    #[test]
+    fn a_refused_abort_is_not_sent_again() {
+        let h = FakeHarness::new();
+        for _ in 0..2 {
+            h.wire.push(Fault::Status {
+                on: Shape::Abort,
+                status: 403,
+                code: Some("AccessDenied"),
+                retry_after: None,
+            });
+        }
+        // A dropped multipart upload leaves its id behind.
+        block_on(async {
+            let mut up = h
+                .store
+                .begin_upload(
+                    &key(0, 1, 1),
+                    Timestamp::from_unix_millis(5),
+                    WriteMode::Replace,
+                )
+                .await
+                .unwrap();
+            up.write(&body(PART)).await.unwrap();
+        });
+        for next in [2, 3] {
+            write_all(&h.store, &key(0, next, next), b"next", 4).unwrap();
+        }
+        assert_eq!(count(&h.wire, Shape::Abort), 1);
+        assert_eq!(h.store.pending_orphans(), 0);
+    }
+
     #[test]
     fn a_lost_abort_ack_orphans_the_id_and_the_retry_succeeds() {
         let h = FakeHarness::new();
