@@ -45,12 +45,18 @@ impl Runner {
             self.report.reach.bump("later_windows.nothing_waiting");
             return Ok(());
         }
-        // One second past the longest interval: every window a waiting file fell in has closed.
+        // One second past the longest interval, after what the clock was set back by: every window
+        // a waiting file fell in has closed. Until the clock passes the latest time it has read
+        // the engine compacts nothing it took for done, as a running Go does
+        // (docs/decisions/D778.md).
+        let now = self.now();
+        let behind = self.w.high.at_least(now).saturating_duration_since(now);
         let past = self
             .maintenance
             .interval(top)
             .map_or(Duration::ZERO, lsr_core::Interval::as_duration)
-            .saturating_add(Duration::from_secs(1));
+            .saturating_add(Duration::from_secs(1))
+            .saturating_add(behind);
         self.clock_jump(i64::try_from(past.as_millis()).unwrap_or(i64::MAX));
         if !self.rest_counted(false)? {
             self.report.reach.bump("later_windows.ended");
