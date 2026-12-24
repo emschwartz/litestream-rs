@@ -112,27 +112,15 @@ fn verify_defaults_to_contents_and_takes_depth_and_json() {
     );
 }
 
+/// `files` was removed for `ltx -level all` (`docs/decisions/D767.md`): a script that still calls it
+/// is told what to call instead.
 #[test]
-fn files_takes_replica_and_json() {
-    assert_eq!(
-        parsed("files --replica r --json"),
-        Ok(Command::Files(FilesArgs {
-            replica: Replica::Dir("r".into()),
-            json: true,
-            resolved: false,
-        }))
-    );
-    let Ok(Command::Files(args)) = parsed("files --replica s3://b/p --created-at") else {
-        panic!("--created-at is refused beside an s3 replica");
-    };
-    assert!(args.resolved);
-    // A directory has no per-file reads to ask for, so the flag would change nothing there.
-    assert_eq!(
-        usage("files --replica r --created-at"),
-        UsageError::S3FlagForDirectory {
-            flag: "--created-at"
-        }
-    );
+fn files_is_a_usage_error_that_names_ltx_level_all() {
+    for line in ["files", "files --replica r --json", "files --help"] {
+        let error = usage(line);
+        assert_eq!(error, UsageError::FilesRemoved, "{line}");
+        assert!(error.to_string().contains("lsr ltx -level all"), "{error}");
+    }
 }
 
 #[test]
@@ -143,7 +131,7 @@ fn help_and_version_in_every_spelling() {
         "help",
         "restore --help",
         "verify -h",
-        "files --replica r --help",
+        "trust-local app.db --replica r --help",
     ] {
         assert_eq!(parsed(line), Ok(Command::Help), "{line}");
     }
@@ -239,9 +227,9 @@ fn unknown_flag_including_one_another_command_takes() {
         }
     );
     assert_eq!(
-        usage("files --replica r --output o"),
+        usage("trust-local app.db --replica r --output o"),
         UsageError::UnknownFlag {
-            command: "files",
+            command: "trust-local",
             flag: "--output".into()
         }
     );
@@ -261,7 +249,7 @@ fn duplicate_flag_even_a_switch() {
         UsageError::DuplicateFlag { flag: "--replica" }
     );
     assert_eq!(
-        usage("files --replica r --json --json"),
+        usage("verify --replica r --json --json"),
         UsageError::DuplicateFlag { flag: "--json" }
     );
 }
@@ -282,7 +270,7 @@ fn missing_value_at_the_end_and_before_another_flag() {
 fn missing_required_flag() {
     for (line, command) in [
         ("verify", "verify"),
-        ("files --json", "files"),
+        ("verify --json", "verify"),
         ("trust-local app.db", "trust-local"),
     ] {
         assert_eq!(
@@ -440,7 +428,7 @@ fn bad_integrity_check() {
 
 #[test]
 fn a_url_replica_is_refused_by_scheme_only() {
-    let https = usage("files --replica https://x/y");
+    let https = usage("verify --replica https://x/y");
     assert_eq!(
         https,
         UsageError::UnsupportedReplica {
@@ -452,11 +440,11 @@ fn a_url_replica_is_refused_by_scheme_only() {
 
 fn s3(line: &str) -> S3Config {
     match parsed(line) {
-        Ok(Command::Files(FilesArgs {
+        Ok(Command::Verify(VerifyArgs {
             replica: Replica::S3(config),
             ..
         })) => *config,
-        other => panic!("not an s3 files command: {other:?}"),
+        other => panic!("not an s3 verify command: {other:?}"),
     }
 }
 
@@ -466,7 +454,7 @@ fn s3(line: &str) -> S3Config {
 fn parse_s3_forms() {
     // The region is named, so the process's own environment cannot change the row; what a URL
     // with none gets is tested in `lsr-config` against an environment of the test's own.
-    let config = s3("files --replica s3://bucket/path?region=us-east-1");
+    let config = s3("verify --replica s3://bucket/path?region=us-east-1");
     assert_eq!(config.bucket().as_str(), "bucket");
     assert_eq!(config.prefix().as_str(), "path");
     assert_eq!(config.region().as_str(), "us-east-1");
@@ -477,22 +465,22 @@ fn parse_s3_forms() {
     assert_eq!(config.style(), UrlStyle::VirtualHost);
     assert_eq!(config.provider(), Provider::Aws);
     assert_eq!(
-        s3("files --replica s3://bucket/a/b/c").prefix().as_str(),
+        s3("verify --replica s3://bucket/a/b/c").prefix().as_str(),
         "a/b/c"
     );
     // A bucket with no path is the whole bucket, as under Go: keys start with a slash. Without
     // the slash Go's prefix is `.` (keys `./0000/...`), which the `url` type cannot carry: refused.
-    let bare = s3("files --replica s3://bucket/");
+    let bare = s3("verify --replica s3://bucket/");
     assert_eq!(bare.bucket().as_str(), "bucket");
     assert_eq!(bare.prefix().as_str(), "");
     assert_eq!(
-        usage("files --replica s3://bucket"),
+        usage("verify --replica s3://bucket"),
         UsageError::BadReplicaUrl {
             reason: ReplicaProblem::NoSlashAfterBucket
         }
     );
     assert!(matches!(
-        usage("files --replica s3:///p"),
+        usage("verify --replica s3:///p"),
         UsageError::BadReplicaUrl {
             reason: ReplicaProblem::BucketRequired
         }
@@ -504,14 +492,14 @@ fn parse_s3_forms() {
 /// http endpoint in path style; a provider whose endpoint litestream-rs does not derive is refused.
 #[test]
 fn go_s_host_spellings_read_as_the_daemon_reads_them() {
-    let aws = s3("files --replica s3://my-bucket.s3.us-west-2.amazonaws.com/db");
+    let aws = s3("verify --replica s3://my-bucket.s3.us-west-2.amazonaws.com/db");
     assert_eq!(aws.bucket().as_str(), "my-bucket");
     assert_eq!(aws.region().as_str(), "us-west-2");
     assert_eq!(
         aws.endpoint().url().as_str(),
         "https://s3.us-west-2.amazonaws.com/"
     );
-    let minio = s3("files --replica s3://bucket.localhost:9000/p");
+    let minio = s3("verify --replica s3://bucket.localhost:9000/p");
     assert_eq!(minio.bucket().as_str(), "bucket");
     assert_eq!(minio.endpoint().url().as_str(), "http://localhost:9000/");
     assert_eq!(minio.style(), UrlStyle::Path);
@@ -522,7 +510,7 @@ fn go_s_host_spellings_read_as_the_daemon_reads_them() {
     ] {
         assert!(
             matches!(
-                usage(&format!("files --replica s3://{host}/p")),
+                usage(&format!("verify --replica s3://{host}/p")),
                 UsageError::BadReplicaUrl {
                     reason: ReplicaProblem::ProviderHost { .. }
                 }
@@ -570,14 +558,14 @@ fn restore_accepts_every_url_the_daemon_accepts() {
 #[test]
 fn s3_flags_set_endpoint_region_and_style() {
     let config = s3(
-        "files --replica s3://b/p --endpoint http://127.0.0.1:9000 --region eu-west-1 --force-path-style",
+        "verify --replica s3://b/p --endpoint http://127.0.0.1:9000 --region eu-west-1 --force-path-style",
     );
     assert_eq!(config.endpoint().url().as_str(), "http://127.0.0.1:9000/");
     assert_eq!(config.region().as_str(), "eu-west-1");
     assert_eq!(config.style(), UrlStyle::Path);
     assert_eq!(config.provider(), Provider::Minio);
     // As Go's `endpoint` key: an endpoint turns path style on.
-    let tigris = s3("files --replica s3://b/p --endpoint https://fly.storage.tigris.dev");
+    let tigris = s3("verify --replica s3://b/p --endpoint https://fly.storage.tigris.dev");
     assert_eq!(tigris.provider(), Provider::Tigris);
     assert_eq!(tigris.style(), UrlStyle::Path);
 }
@@ -585,13 +573,13 @@ fn s3_flags_set_endpoint_region_and_style() {
 #[test]
 fn a_flag_overrides_the_url_query() {
     let config = s3(
-        "files --replica s3://b/p?region=us-west-2&forcePathStyle=false&endpoint=http://a:1 --region eu-west-1 --force-path-style --endpoint http://b:2",
+        "verify --replica s3://b/p?region=us-west-2&forcePathStyle=false&endpoint=http://a:1 --region eu-west-1 --force-path-style --endpoint http://b:2",
     );
     assert_eq!(config.region().as_str(), "eu-west-1");
     assert_eq!(config.style(), UrlStyle::Path);
     assert_eq!(config.endpoint().url().as_str(), "http://b:2/");
     // The query alone still works, and an endpoint with a query of its own survives.
-    let alone = s3("files --replica s3://b/p?endpoint=http%3A%2F%2Fa%3A1");
+    let alone = s3("verify --replica s3://b/p?endpoint=http%3A%2F%2Fa%3A1");
     assert_eq!(alone.endpoint().url().as_str(), "http://a:1/");
 }
 
@@ -599,17 +587,17 @@ fn a_flag_overrides_the_url_query() {
 fn bad_s3_flags_name_the_flag_and_not_the_value() {
     for (line, flag, reason) in [
         (
-            "files --replica s3://b/p --endpoint ftp://h",
+            "verify --replica s3://b/p --endpoint ftp://h",
             "--endpoint",
             ConfigError::UnsupportedScheme,
         ),
         (
-            "files --replica s3://b/p --endpoint http://user:hunter2@h",
+            "verify --replica s3://b/p --endpoint http://user:hunter2@h",
             "--endpoint",
             ConfigError::BadUrl,
         ),
         (
-            "files --replica s3://b/p --region no/good",
+            "verify --replica s3://b/p --region no/good",
             "--region",
             ConfigError::BadRegion,
         ),
@@ -622,7 +610,7 @@ fn bad_s3_flags_name_the_flag_and_not_the_value() {
 
 #[test]
 fn a_url_with_userinfo_or_a_secret_query_never_prints() {
-    let err = usage("files --replica s3://AK:hunter2@b/p");
+    let err = usage("verify --replica s3://AK:hunter2@b/p");
     assert_eq!(
         err,
         UsageError::BadReplicaUrl {
@@ -630,7 +618,7 @@ fn a_url_with_userinfo_or_a_secret_query_never_prints() {
         }
     );
     assert!(!err.to_string().contains("hunter2"));
-    let err = usage("files --replica s3://b/p?secret=hunter2");
+    let err = usage("verify --replica s3://b/p?secret=hunter2");
     assert_eq!(
         err,
         UsageError::BadReplicaUrl {
@@ -650,7 +638,7 @@ fn s3_flags_with_a_directory_replica_are_refused() {
         "--force-path-style",
     ] {
         let name = flag.split(' ').next().unwrap();
-        let err = usage(&format!("files --replica dir {flag}"));
+        let err = usage(&format!("verify --replica dir {flag}"));
         assert!(
             matches!(&err, UsageError::S3FlagForDirectory { flag } if *flag == name),
             "{err:?}"
@@ -663,7 +651,7 @@ fn s3_flags_are_taken_by_every_command() {
     for line in [
         "restore --replica s3://b/p --output o --region eu-west-1",
         "verify --replica s3://b/p --endpoint http://h:9 --force-path-style",
-        "files --replica s3://b/p --region eu-west-1",
+        "trust-local app.db --replica s3://b/p --region eu-west-1",
     ] {
         assert!(parsed(line).is_ok(), "{line}");
     }
@@ -821,8 +809,7 @@ fn sample(flag: &str) -> &'static [&'static str] {
         | "-f"
         | "--json"
         | "-json"
-        | "-verbose"
-        | "--created-at" => &[],
+        | "-verbose" => &[],
         other => {
             panic!("{other} has no sample: give a new flag one, and so a proof it does something")
         }
@@ -942,20 +929,6 @@ const FORMS: &[Form] = &[
         inert: &[],
     },
     Form {
-        label: "files dir",
-        command: CommandName::Files,
-        base: "files --replica r",
-        in_base: &["--replica"],
-        inert: &[],
-    },
-    Form {
-        label: "files s3",
-        command: CommandName::Files,
-        base: "files --replica s3://b/p",
-        in_base: &["--replica"],
-        inert: &[],
-    },
-    Form {
         label: "trust-local dir",
         command: CommandName::TrustLocal,
         base: "trust-local app.db --replica r",
@@ -1014,7 +987,6 @@ fn every_flag_changes_the_command_or_is_refused() {
                     | CommandName::Wal
                     | CommandName::Version => 1,
                     CommandName::Verify
-                    | CommandName::Files
                     | CommandName::TrustLocal
                     | CommandName::Replicate
                     | CommandName::Config => with.len(),

@@ -5,9 +5,7 @@
 //! blocks the thread, which is all a one-shot command needs: the command's future runs on
 //! the main thread (`lsr_replica::block_on`) while the runtime's worker drives the sockets. A
 //! restore's store is the library's own (`lsr_replica::retried_for_restore`), so the command
-//! and the library cannot differ. How many created-at times fell back to the object's
-//! `LastModified` is the store's own count (`S3Store::created_at_stats`), which counts a
-//! file once however many times a read of it was retried.
+//! and the library cannot differ.
 
 use std::time::Duration;
 
