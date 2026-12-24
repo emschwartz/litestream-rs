@@ -332,7 +332,9 @@ fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
         matches!(event(&boot), Some(Event::Booted { .. })),
         "{boot:?}"
     );
-    assert_eq!(actor.degraded(Task::Sync), None);
+    // The boot alone does not say the bug is gone (the next test).
+    let state = actor.degraded(Task::Sync).map(|state| state.cause);
+    assert_eq!(state, Some(DegradedCause::Bug));
     assert_eq!(actor.phase(), Phase::Running);
     rig.commit(2);
     rig.settle(&mut actor, until.unix_millis() + 1);

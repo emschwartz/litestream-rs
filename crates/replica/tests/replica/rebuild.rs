@@ -507,7 +507,8 @@ fn a_degraded_task_is_still_reported_while_the_engine_is_rebuilt() {
     faulty.panic_always.store(false, Ordering::SeqCst);
     faulty.refuse.store(false, Ordering::SeqCst);
     clock.release();
-    moved_until(&replicator, &clock, (POLL, 240), |h| {
+    // The panic's `Bug` outlasts the boot by `MAX_BACKOFF`.
+    moved_until(&replicator, &clock, (POLL, 400), |h| {
         caught_up(h) && !h.is_degraded()
     });
     assert!(matches!(

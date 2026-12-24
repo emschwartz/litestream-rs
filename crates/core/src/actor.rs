@@ -1173,12 +1173,16 @@ impl Actor {
                 // longer than the last one, up to the cap: the files sent again in between
                 // did not make it (issue #540).
                 if let Waiter::Task(task) = waiter {
-                    self.kept.tasks.get_mut(task).resume_regressed();
+                    self.kept
+                        .tasks
+                        .get_mut(task)
+                        .resume(DegradedCause::RemoteRegressed);
                 }
                 waiter
             }
             Action::Rebuild => {
                 self.rebuild();
+                self.kept.tasks.get_mut(Task::Sync).resume(cause);
                 Waiter::Task(Task::Sync)
             }
         };

@@ -828,6 +828,7 @@ impl Actor {
             self.engine.maintain.remembered.begin_first_start();
         }
         self.kept.tasks.get_mut(task).succeed();
+        self.kept.tasks.booted(now);
         self.ran(Event::Booted { cause }, now)
     }
 }
