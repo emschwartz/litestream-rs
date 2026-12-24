@@ -6,9 +6,7 @@
 //! A file is a [`Header`], page frames (see [`FrameError`] for both page
 //! encodings Go has written), an end-of-pages marker, a page index and a
 //! [`Trailer`]. [`Decoder`] and [`ReadDecoder`] read and verify a whole file in
-//! order; [`Encoder`] writes one. With the `testing` feature, `PageIndex` and
-//! `decode_frame` read one page out of order, for fuzzing: no checksum covers
-//! a page read that way, so nothing else may.
+//! order; [`Encoder`] writes one.
 
 #![forbid(unsafe_code)]
 
@@ -46,8 +44,6 @@ pub use frame::FrameError;
 pub use header::{HEADER_LEN, Header, HeaderError, HeaderFields, WalOrigin};
 pub use ids::{ParseTxidError, Txid, TxidRange};
 pub use index::{INDEX_TAIL_LEN, IndexError};
-#[cfg(any(test, feature = "testing"))]
-pub use index::{IndexEntry, PageIndex, decode_frame};
 pub use order::OrderError;
 pub use page::{DbPages, PageNo, PageRef, PageSize, lock_page};
 pub use time::{Timestamp, TimestampParseError};
