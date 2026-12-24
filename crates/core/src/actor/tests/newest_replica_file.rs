@@ -494,15 +494,11 @@ fn damage_halfway(rig: &Rig, key: &FileKey) {
     super::second_writer::put_whole(&rig.remote.inner, key, &bytes);
 }
 
-/// Restores the latest state, or the file the restore refused.
-fn latest(rig: &Rig) -> Result<MemSink, FileKey> {
+/// Restores the latest state.
+fn latest(rig: &Rig) -> Result<MemSink, crate::restore::RestoreError> {
     let sink = MemSink::new();
     let target = RestoreTarget::Latest;
-    match block_on(restore(&rig.remote.inner, target, sink.clone())) {
-        Ok(_) => Ok(sink),
-        Err(crate::restore::RestoreError::File { key, .. }) => Err(key),
-        Err(other) => panic!("{other:?}"),
-    }
+    block_on(restore(&rig.remote.inner, target, sink.clone())).map(|_| sink)
 }
 
 /// Starts over a replica whose newest file, `key`, is damaged where the start does not read it
@@ -524,7 +520,10 @@ fn a_start_passes_over_damage(mut rig: Rig, key: FileKey, reports: &[(Task, Degr
     let sent = ranges(&rig.remote).last().map(|(_, newest)| *newest);
     assert_eq!(staged(&rig).last().copied(), sent);
     assert_eq!(reported(&actor), reports);
-    assert_eq!(latest(&rig).unwrap_err(), key);
+    let Err(crate::restore::RestoreError::File { key: refused, .. }) = latest(&rig) else {
+        panic!("the restore of the latest state was not refused for a file");
+    };
+    assert_eq!(refused, key);
 
     no_stop(&run(&mut rig, &mut actor, T0 + 86_000_000, T0 + 86_400_000));
     assert_eq!(restored(&rig), 40);
@@ -596,7 +595,10 @@ fn a_whole_copy_above_a_damaged_first_snapshot_restores_when_the_snapshot_is_lar
                 assert!(large, "the restore did not read the snapshot");
                 assert_eq!(sink.published().unwrap().page(2), Some(noise(2)));
             }
-            Err(refused) => assert_eq!((refused, large), (one, false)),
+            Err(crate::restore::RestoreError::File { key: refused, .. }) => {
+                assert_eq!((refused, large), (one, false));
+            }
+            Err(other) => panic!("{other:?}"),
         }
     }
 }
