@@ -6,8 +6,9 @@ use crate::common;
 use crate::waiting;
 
 use std::cell::Cell;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,14 +16,15 @@ use common::{PATIENCE, Site, config, fake, moved_until, wait};
 use lsr_core::WriteMode;
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    CreatedAt, FileInfo, FileKey, L0Retention, Level, Listing, Maintenance, ObjectStore, PageLimit,
-    ReadLen, StoreError, Upload,
+    CheckpointConfig, CreatedAt, FileInfo, FileKey, L0Retention, Level, Listing, Maintenance,
+    ObjectStore, PageLimit, ReadLen, StoreError, Upload,
 };
 use lsr_ltx::{Encoder, Event as LtxEvent, ReadDecoder, TxidRange};
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    ChannelSink, Config, DynStore, Event, EventReceiver, Health, Mismatch, NonZeroDuration, Phase,
-    Replicator, Timestamp, Txid, Verification, VerifyOutcome,
+    ChannelSink, Config, DynStore, Event, EventReceiver, FakeClockHandle, Health, Mismatch,
+    NonZeroDuration, Park, Phase, Replicator, Runtime, StopOutcome, Timestamp, Txid, Verification,
+    VerifyOutcome,
 };
 use lsr_store_fs::FsStore;
 
@@ -803,6 +805,114 @@ fn a_verify_stuck_in_the_store_does_not_delay_syncs() {
         verified_at
     );
     site.assert_restores(&*site.store());
+}
+
+/// The fake park, told apart by who waits: a paced read is the only caller of [`Park::park`]
+/// (the thread's loop waits in [`Park::park_from`]). So a paced wait moves the clock to its own
+/// end, and the loop's waits stay for the test to move. The wait [`Self::hold_next`] holds
+/// stops for the test, then waits on the fake park, so what the test did lands during it.
+struct PacedWaits {
+    fake: Arc<dyn Park>,
+    clock: FakeClockHandle,
+    hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+impl PacedWaits {
+    /// Holds the next paced wait: the receiver hears that it is there, and a send lets it wait.
+    fn hold_next(&self) -> (Receiver<()>, Sender<()>) {
+        let (there, heard) = channel();
+        let (go, gone) = channel();
+        *self.hold.lock().unwrap() = Some((there, gone));
+        (heard, go)
+    }
+}
+
+impl Park for PacedWaits {
+    fn park(&self, until: Option<Timestamp>) {
+        let held = self.hold.lock().unwrap().take();
+        if let Some((there, go)) = held {
+            there.send(()).unwrap();
+            go.recv().unwrap();
+            self.fake.park(until);
+        } else if let Some(until) = until {
+            self.clock
+                .advance(until.saturating_duration_since(self.clock.now()));
+        }
+    }
+
+    fn park_from(&self, until: Option<Timestamp>, read: Timestamp) {
+        self.fake.park_from(until, read);
+    }
+
+    fn unpark(&self) {
+        self.fake.unpark();
+    }
+}
+
+/// A stop that lands while a paced read waits does not wait for the thread's next poll. The
+/// read waits on the thread's own park, so the stop's wake ends that wait and must still reach
+/// the thread's loop.
+#[test]
+fn a_stop_during_a_paced_read_does_not_wait_for_the_next_poll() {
+    let site = Site::new();
+    // Pages in the database file itself: a page the WAL holds is read from the WAL, unpaced.
+    site.commit(50);
+    site.app
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
+        .unwrap();
+    let gated = Arc::new(Gated::new(&site));
+    let store: Arc<dyn DynStore> = Arc::<Gated>::clone(&gated);
+    let (runtime, clock) = fake();
+    let park = Arc::new(PacedWaits {
+        fake: Arc::clone(&runtime.park),
+        clock: clock.clone(),
+        hold: Mutex::new(None),
+    });
+    // Nothing but the verify and the poll falls due in the minutes this runs for.
+    let config = Config {
+        poll_interval: NonZeroDuration::new(EVERY).unwrap(),
+        checkpoint: CheckpointConfig {
+            interval: None,
+            ..CheckpointConfig::default()
+        },
+        snapshot_read_limit: NonZeroU64::new(1 << 20),
+        ..verifying_quietly()
+    };
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config,
+            runtime: Some(Runtime {
+                park: Arc::<PacedWaits>::clone(&park),
+                ..runtime
+            }),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, caught_up);
+    let parked = waiting::seen_or(&replicator, &clock, &|_| false).unwrap();
+    assert!(parked.is_none());
+    let (reading, go) = park.hold_next();
+    clock.advance(EVERY);
+    reading
+        .recv_timeout(PATIENCE)
+        .expect("the verify's read never waited");
+    let stop = replicator.stop(PATIENCE);
+    go.send(()).unwrap();
+    // The verify is in the store: the read is over, and the run's end will wake nothing.
+    gated.wait_entered();
+    // Half a poll interval: a stop that waits for the poll is not there by then.
+    moved_until(&replicator, &clock, (POLL, 30), |h| {
+        matches!(h.phase, Phase::Stopped(_))
+    });
+    let outcome = stop.wait().outcome;
+    assert!(
+        matches!(outcome, StopOutcome::Drained { .. }),
+        "{outcome:?}"
+    );
+    gated.release();
 }
 
 /// [`settle_maintenance`] from a replica whose snapshot holds every level-0 file, as when the

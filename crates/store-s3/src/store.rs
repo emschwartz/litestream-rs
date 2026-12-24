@@ -31,8 +31,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt as _;
 
 use lsr_core::{
-    BatchKind, Clock, CreatedAt, CreatedAtSource, FileInfo, FileKey, Level, ListAt, ListedTime,
-    Listing, ObjectStore, PageLimit, ReadLen, ReadStream, StoreError, StoreOp, WriteMode,
+    BatchKind, Clock, CreatedAt, FileInfo, FileKey, Level, ListAt, ListedTime, Listing,
+    ObjectStore, PageLimit, ReadLen, ReadStream, StoreError, StoreOp, WriteMode,
 };
 use lsr_ltx::{Timestamp, TxidRange};
 
@@ -57,19 +57,6 @@ mod stream;
 
 use root::Root;
 use stream::S3Stream;
-
-/// What the created-at times read so far found, for the event layer (this crate emits no
-/// events). A listing reads none; each [`ObjectStore::created_at`] and
-/// [`ObjectStore::read_with_created_at`] that settles adds one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ListStats {
-    /// Created-at times that came from the object's metadata.
-    pub from_metadata: u64,
-    /// Objects with no created-at time metadata, which take their `LastModified` as the created-at time.
-    pub fell_back: u64,
-    /// Files listed and gone by the time their created-at time or content was read.
-    pub vanished: u64,
-}
 
 /// What the store's create-only writes ([`WriteMode::New`]) met, for the
 /// event layer (this crate emits no events).
@@ -106,7 +93,6 @@ pub(crate) struct Inner<T> {
     /// answer instead of looking again.
     settling: tokio::sync::Mutex<()>,
     deadline: Duration,
-    stats: Mutex<ListStats>,
     writes: Mutex<WriteStats>,
     pub(crate) orphans: Orphans,
     /// Parts started by any upload of this store that have not ended, and who waits for
@@ -275,7 +261,6 @@ impl<T: Transport> S3Store<T> {
                 root: Mutex::new(Root::new(config.prefix().clone())),
                 settling: tokio::sync::Mutex::new(()),
                 deadline: config.deadline(),
-                stats: Mutex::new(ListStats::default()),
                 writes: Mutex::new(WriteStats::default()),
                 orphans: Orphans::default(),
             }),
@@ -319,16 +304,6 @@ impl<T: Transport> S3Store<T> {
         *self
             .inner
             .writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The created-at time counts since the store was made (a listing reads none).
-    #[must_use]
-    pub fn created_at_stats(&self) -> ListStats {
-        *self
-            .inner
-            .stats
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -626,25 +601,6 @@ impl<T: Transport> Inner<T> {
         Ok(())
     }
 
-    fn tally(&self, add: impl FnOnce(&mut ListStats)) {
-        add(&mut self.stats.lock().unwrap_or_else(PoisonError::into_inner));
-    }
-
-    fn tally_created_at(&self, result: &Result<CreatedAt, StoreError>) {
-        self.tally(|stats| match result {
-            Ok(created_at) => match created_at.origin() {
-                CreatedAtSource::Fallback => stats.fell_back = stats.fell_back.saturating_add(1),
-                CreatedAtSource::Metadata | CreatedAtSource::Mtime => {
-                    stats.from_metadata = stats.from_metadata.saturating_add(1);
-                }
-            },
-            Err(StoreError::NotFound { .. }) => {
-                stats.vanished = stats.vanished.saturating_add(1);
-            }
-            Err(_) => {}
-        });
-    }
-
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         let op = StoreOp::Read;
         self.ready(op).await?;
@@ -668,9 +624,17 @@ impl<T: Transport> Inner<T> {
     /// listing gave for it, checked against the size the caller saw. An
     /// unparseable created-at time is `Corrupt { BadCreatedAt }` here, not at listing time (a listing cannot see metadata).
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        let result = self.head_created_at(file).await;
-        self.tally_created_at(&result);
-        result
+        let op = StoreOp::Read;
+        let key = file.key;
+        let head = self
+            .head(op, &key)
+            .await
+            .map_err(|failed| judge(op, Some(&key), None, failed))?;
+        let listed = match file.listed {
+            ListedTime::Created(created_at) => created_at.at(),
+            ListedTime::LastModified(at) => at,
+        };
+        created_at_from_head(op, &head, file.size, listed)
     }
 
     /// The size and stored created-at time of `key`, from one HEAD.
@@ -702,31 +666,12 @@ impl<T: Transport> Inner<T> {
         })
     }
 
-    async fn head_created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        let op = StoreOp::Read;
-        let key = file.key;
-        let head = self
-            .head(op, &key)
-            .await
-            .map_err(|failed| judge(op, Some(&key), None, failed))?;
-        let listed = match file.listed {
-            ListedTime::Created(created_at) => created_at.at(),
-            ListedTime::LastModified(at) => at,
-        };
-        created_at_from_head(op, &head, file.size, listed)
-    }
-
     async fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
-        let results: Vec<Result<CreatedAt, StoreError>> =
-            futures_util::stream::iter(files.iter().copied())
-                .map(|file| async move { self.head_created_at(&file).await })
-                .buffered(self.width(BatchKind::ResolvedCreatedAt).get())
-                .collect()
-                .await;
-        for result in &results {
-            self.tally_created_at(result);
-        }
-        results
+        futures_util::stream::iter(files.iter().copied())
+            .map(|file| async move { self.created_at(&file).await })
+            .buffered(self.width(BatchKind::ResolvedCreatedAt).get())
+            .collect()
+            .await
     }
 
     /// The first bytes and the created-at time from one ranged GET, which carries the
@@ -749,12 +694,7 @@ impl<T: Transport> Inner<T> {
             .boxed()
             .await
             .map_err(|err| failure(op, err));
-        let head = Self::range_head(&key, 0, got).inspect_err(|err| {
-            if let StoreError::NotFound { .. } = err {
-                self.tally_created_at(&Err(err.clone()));
-            }
-        })?;
-        let Some((partial, out)) = head else {
+        let Some((partial, out)) = Self::range_head(&key, 0, got)? else {
             return Ok((Vec::new(), self.created_at(file).await?));
         };
         // The metadata is read before the body is taken out of the answer, and judged after
@@ -766,11 +706,7 @@ impl<T: Transport> Inner<T> {
             cause,
         })?;
         match carried {
-            Some(at) => {
-                let created_at = CreatedAt::metadata(at);
-                self.tally_created_at(&Ok(created_at));
-                Ok((bytes, created_at))
-            }
+            Some(at) => Ok((bytes, CreatedAt::metadata(at))),
             None => Ok((bytes, self.created_at(file).await?)),
         }
     }

@@ -121,8 +121,12 @@ impl Connection {
         Self::open_c(&c_string(name)?, flags, vfs)
     }
 
+    /// The one call that opens a connection: each gets a page cache of its own, also in a
+    /// process that called `sqlite3_enable_shared_cache`. Connections that share a cache lock
+    /// whole tables against each other, so the engine's own read would refuse its own write.
     #[expect(unsafe_code, reason = "sqlite3_open_v2 is a C call")]
     fn open_c(name: &CStr, flags: c_int, vfs: Option<&str>) -> Result<Self, SqliteError> {
+        let flags = flags | ffi::SQLITE_OPEN_PRIVATECACHE;
         let vfs = vfs.map(c_string).transpose()?;
         let mut db: *mut ffi::sqlite3 = ptr::null_mut();
         // SAFETY: two NUL-terminated strings (or null for the default VFS) that outlive the call,

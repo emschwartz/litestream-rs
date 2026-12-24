@@ -2,7 +2,7 @@
 default: check
 
 # The land gate: format, lints, tests. A branch lands only when this is green.
-check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test sqlx-lock-fresh sim-fresh
+check: fmt-check clippy test test-opt doctest features go-pin-single upstream-test-map-fresh evidence-fresh planted-bugs-apply planted-bugs-names planted-bugs-judge-test sim-classify-test long-reach-gate-test checker-deltas-test prod-lines-test sqlx-lock-fresh sim-fresh
 
 fmt-check:
     cargo fmt --all -- --check
@@ -241,6 +241,10 @@ checker-deltas-test:
 # that is found fails.
 planted-bugs-judge-test:
     python3 scripts/test_planted_bugs.py
+
+# The production line count (scripts/prod-lines.py) leaves test code out: fake trees, no build.
+prod-lines-test:
+    python3 scripts/test_prod_lines.py
 
 # The long tier's reach gate can fail: fake shards, no build (docs/decisions/D420.md).
 long-reach-gate-test:
