@@ -590,21 +590,20 @@ impl Runner {
             .collect();
         // Each refused part with the file its upload was writing: the transport logs the path of
         // the request each fault met.
-        let refused_parts: Vec<CarriedPart> = new
-            .iter()
-            .zip(new_paths)
-            .filter(|(fault, _)| fault.on() == Shape::UploadPart && crate::remote::refuses(fault))
-            .map(|(_, path)| CarriedPart { path: path.clone() })
-            .collect();
+        // With it, whether that upload told the engine of its answers since.
         let landing = self.w.remote_s3.as_ref().and_then(|s3| s3.landing());
-        let polled = (new.iter().zip(new_paths).enumerate())
+        let refused: Vec<(CarriedPart, bool)> = (new.iter().zip(new_paths).enumerate())
             .filter(|(_, (fault, _))| {
                 fault.on() == Shape::UploadPart && crate::remote::refuses(fault)
             })
-            .any(|(at, (_, path))| {
+            .map(|(at, (_, path))| {
                 let at = self.denials_seen.0.saturating_add(at);
-                landing.is_some_and(|landing| landing.asked_since(path, at))
-            });
+                let told = landing.is_some_and(|landing| landing.asked_since(path, at));
+                (CarriedPart { path: path.clone() }, told)
+            })
+            .collect();
+        let unpolled = unseen_by_an_idle_tick(&refused);
+        let refused_parts = refused.into_iter().map(|(part, _)| part).collect();
         let refusals = denials.len().saturating_add(usize::from(deletes_refused));
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
@@ -636,7 +635,7 @@ impl Runner {
             parts_only,
             part_paths,
             refused_parts,
-            unpolled: !polled,
+            unpolled,
             sweep: swept,
             refusals,
             masked,
@@ -697,8 +696,8 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
 /// docs/decisions/D457.md): the send is still going, or the tick's step was a sync, a checkpoint
 /// or a prune, which poll no upload, or maintenance while every part request of the tick was a
 /// level-0 file's (`level_zero_parts`), which only the upload step polls. An idle tick may have
-/// polled every upload, so it is excused only when none of the refused parts' uploads was
-/// polled after its part was answered (`unpolled`, docs/decisions/D780.md). A maintenance step
+/// polled every upload, so it is excused only for refusals a correct engine cannot have seen
+/// (`unpolled`, [`unseen_by_an_idle_tick`]). A maintenance step
 /// polls its own job's parts, and the upload step its own: neither is excused here. What an
 /// upload step leaves of a job's parts is [`owed_past_upload_step`]'s to say.
 const fn polls_no_send(event: &Event, level_zero_parts: bool, unpolled: bool) -> bool {
@@ -748,6 +747,18 @@ fn owed_past_upload_step(did: &Did, refused: &[CarriedPart]) -> Option<Vec<Carri
         .iter()
         .filter(|part| part.owner() == Task::Maintenance);
     Some(jobs.cloned().collect())
+}
+
+/// Whether a correct engine that ended a tick idle has seen none of the parts refused in it, each
+/// given with whether its upload told the engine of its answers since (docs/decisions/D780.md).
+/// The tick asks the level-0 upload before the job part-way, whose question can land the
+/// level-0 part, and does not ask a finished snapshot that waits for its level-0 file. A merge
+/// (levels 1 to 8) it always asks last, so an idle tick that did not has skipped it.
+fn unseen_by_an_idle_tick(refused: &[(CarriedPart, bool)]) -> bool {
+    refused.iter().all(|(part, told)| {
+        let level = part.path.rsplit('/').nth(1);
+        !told && (level == Some("0000") || level == Some("0009"))
+    })
 }
 
 /// Whether a request path names a level-0 file (`<db>/0000/<range>.ltx`): the upload task's,
@@ -1075,8 +1086,8 @@ struct Owed {
     part_paths: Vec<String>,
     /// The refused part requests, each with the file it belonged to.
     refused_parts: Vec<CarriedPart>,
-    /// The engine asked none of those parts' uploads about its parts after the part was
-    /// answered, so it has seen none of the refusals.
+    /// A correct engine that ended the tick idle has seen none of the refusals
+    /// ([`unseen_by_an_idle_tick`]).
     unpolled: bool,
 }
 
@@ -1408,6 +1419,31 @@ mod tests {
         }
         // `polls_no_send` still excuses no upload step by itself.
         assert!(!polls_no_send(&Event::Uploaded(listed), false, true));
+    }
+
+    /// An idle tick is excused for a level-0 part and a snapshot's that no upload told the engine
+    /// of. The checker can fail: a merge's part is owed in the tick, since every idle tick asks a
+    /// merge last, and so is any part the engine was told of, also beside one it was not
+    /// (docs/decisions/D780.md).
+    #[test]
+    fn an_idle_tick_owes_a_merges_part_and_any_part_it_was_told_of() {
+        let staged = part("/sim/db/0000/0000000000000009-0000000000000009.ltx");
+        let merged = part("/sim/db/0001/0000000000000002-0000000000000008.ltx");
+        let snapshot = part("/sim/db/0009/0000000000000001-0000000000000009.ltx");
+        let unseen = [(staged.clone(), false), (snapshot, false)];
+        assert!(unseen_by_an_idle_tick(&unseen));
+        assert!(!unseen_by_an_idle_tick(&[(merged.clone(), false)]));
+        assert!(!unseen_by_an_idle_tick(&[
+            (staged.clone(), false),
+            (merged, false)
+        ]));
+        assert!(!unseen_by_an_idle_tick(&[(staged.clone(), true)]));
+        assert!(!unseen_by_an_idle_tick(&[
+            (staged.clone(), false),
+            (staged, true)
+        ]));
+        assert!(polls_no_send(&Event::Idle, true, true));
+        assert!(!polls_no_send(&Event::Idle, true, false));
     }
 
     fn degraded(cause: DegradedCause, retries: u32) -> Degraded {

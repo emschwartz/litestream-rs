@@ -141,8 +141,8 @@ struct Lands {
     /// The last question landed nothing with a part started.
     landed_none: AtomicBool,
     counts: Mutex<PartCounts>,
-    /// By the file an upload writes, how many provider faults had been met when the engine last
-    /// asked that upload about its parts: the answers it had by then.
+    /// By the file an upload writes, how many provider faults had been met when that upload last
+    /// told the engine of its parts' answers ([`Landing::note_asked`]).
     asked: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -264,15 +264,15 @@ impl Landing {
         }
     }
 
-    /// Notes that the engine asks the upload of `key` about its parts, with every part that has
-    /// landed so far answered.
+    /// Notes that the engine learns, from the upload of `key`, the answer of every part of it that
+    /// has landed so far: it asks about the parts, or a write or the commit fails.
     pub(crate) fn note_asked(&self, key: &FileKey) {
         let met = self.wire.fired().len();
         let mut asked = (self.lands.asked.lock()).unwrap_or_else(PoisonError::into_inner);
         asked.insert(key.to_string(), met);
     }
 
-    /// Whether the engine asked the upload of the file at `path` about its parts after the
+    /// Whether the upload of the file at `path` told the engine of its parts' answers after the
     /// provider fault at `fault`, counted from zero in the order they were met.
     pub(crate) fn asked_since(&self, path: &str, fault: usize) -> bool {
         (self.lands.asked.lock())
@@ -1281,25 +1281,49 @@ impl ObjectStore for RemoteBackend {
     }
 }
 
+/// A write or a commit that failed told the engine of a part's refusal, if one had been met, as
+/// an answer to a question about the parts does ([`Landing::note_asked`]). One that succeeded may
+/// have collected no answer, so it says nothing.
+fn note_failed<T>(landing: Option<&(Landing, FileKey)>, answer: &Result<T, StoreError>) {
+    if let (Some((landing, key)), Err(_)) = (landing, answer) {
+        landing.note_asked(key);
+    }
+}
+
 impl Upload for RemoteUpload {
     async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
         match self {
             Self::Mem(u) => u.write(chunk).await,
-            Self::S3(u) => u.0.write(chunk).await,
+            Self::S3(u) => {
+                let (upload, landing) = &mut **u;
+                let wrote = upload.write(chunk).await;
+                note_failed(landing.as_ref(), &wrote);
+                wrote
+            }
         }
     }
 
     async fn write_from(&mut self, chunk: &[u8], again: &dyn Reread) -> Result<(), StoreError> {
         match self {
             Self::Mem(u) => u.write_from(chunk, again).await,
-            Self::S3(u) => u.0.write_from(chunk, again).await,
+            Self::S3(u) => {
+                let (upload, landing) = &mut **u;
+                let wrote = upload.write_from(chunk, again).await;
+                note_failed(landing.as_ref(), &wrote);
+                wrote
+            }
         }
     }
 
     async fn commit(self) -> Result<FileInfo, StoreError> {
         match self {
             Self::Mem(u) => u.commit().await,
-            Self::S3(u) => u.0.commit().await,
+            Self::S3(u) => {
+                let (upload, landing) = *u;
+                let committed = upload.commit().await;
+                note_failed(landing.as_ref(), &committed);
+                committed
+            }
         }
     }
 
