@@ -450,7 +450,7 @@ fn course_stop_judged(
 ) -> Result<Runner, Violation> {
     use crate::generate::{Hold, HttpFault, HttpShape};
     let mut runner = Runner::configured(
-        Seed::new(0),
+        Seed::new(2),
         &Opts {
             remote_s3: true,
             remote_parts: crate::remote::Parts::new(256, 1),
@@ -458,14 +458,17 @@ fn course_stop_judged(
         },
     );
     let before = [
+        // Files of one length, so that the boot's read of the last bytes lies too.
+        Op::Shrink { pages: 6 },
+        Op::UntilPublished,
         Op::Commit {
-            pages: 1,
+            pages: 2,
             grow: false,
         },
         Op::Shutdown,
         Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
         Op::Commit {
-            pages: 1,
+            pages: 2,
             grow: false,
         },
         Op::Tick,
@@ -475,12 +478,17 @@ fn course_stop_judged(
         Op::Restart,
         Op::StagingDamage(MetaOp::DeleteNewest),
         Op::Commit {
-            pages: 1,
+            pages: 2,
             grow: false,
         },
     ];
     before.iter().try_for_each(|op| runner.apply_judged(op))?;
     judge(&mut runner);
+    // The course begins only while no listing answers (docs/decisions/D766.md).
+    runner.apply_judged(&Op::Hold {
+        hold: Hold::StoreDownAll,
+        ticks: 40,
+    })?;
     let placed = runner.place(Hold::LyingReads);
     runner.reads_lying = true;
     for _ in 0..20 {
@@ -543,7 +551,7 @@ fn a_course_stop_after_one_torn_read_is_not_excused() {
     let violation = course_stop_judged(
         |_| {},
         |runner| {
-            read(runner, &crate::testkit::fkey(0, 2, 2), false);
+            read(runner, &crate::testkit::fkey(0, 3, 3), false);
         },
     )
     .err()

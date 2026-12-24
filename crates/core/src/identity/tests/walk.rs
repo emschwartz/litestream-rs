@@ -84,7 +84,7 @@ fn listed(key: FileKey, size: u64) -> FileInfo {
 fn found(staging: &MemStore, remote: &MemStore, files: &[FileInfo], tip: u64) -> Option<u8> {
     let inventory = Inventory::from_files(files.iter().copied()).unwrap();
     let stores = (&Staging(staging), &Replica(remote), &inventory);
-    block_on(newest_page(stores, tx(tip), pg(2)))
+    block_on(newest_page(stores, tx(tip), None, pg(2)))
         .unwrap()
         .map(|page| page[0])
 }
@@ -154,6 +154,7 @@ fn a_wal_that_moved_only_its_end_or_only_its_epoch_is_walmoved() {
             &mut db,
             stores,
             tx(1),
+            None,
         ));
         match moved {
             Some(_) => assert_eq!(got, Err(Fault::WalMoved), "{moved:?}"),

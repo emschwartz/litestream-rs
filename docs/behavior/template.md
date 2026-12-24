@@ -43,7 +43,7 @@ Each guarantee is stated as something an outside observer can check, the conditi
 
 | Guarantee | Open on main | Counted against it |
 |---|---|---|
-| G0 a restore of the latest state succeeds and is not older than what health reported | Yes | UP-11 (unseen case), MAINT-11, D2 (accepted) |
+| G0 a restore of the latest state succeeds and is not older than what health reported | Yes | UP-11 (unseen case), MAINT-11, BOOT-32, D2 (accepted) |
 | G1 a successful restore is a committed state | Hazards, none with a test that fails on main in the gate | BOOT-19 (accepted, as Go does it, D173), BOOT-18 (a lagging listing, cut by D173) |
 | G2 latest does not go backwards unreported | None shown on main | The exceptions' signals can be missing after a bucket rollback (D17, CHK-4) |
 | G3 as-of returns nothing begun after the instant | None since D675 (a file replaced during the restore); before that, #98 | Checked by the simulator's per-read clock since C7 was fixed (RUN-25, RUN-26) |
@@ -155,6 +155,7 @@ After a rewind the replica still holds the lost branch. Its transactions stay re
 
 **Counted against G0.**
 - UP-11 (a hole below the newest file) and MAINT-11: after files are removed from the replica while the engine runs, a restore of the latest state refuses with `Gap` until the next scheduled snapshot, up to 24 hours, behind `/healthz` 200. A hole below the newest file shows as `replica_hole` on the maintenance task from the next maintenance listing that holds on it (D423); nothing repairs it. A documented limit of D173, not an expected-fail test.
+- BOOT-32: a start goes on past damage in a part of the replica's newest file it does not read, as Go does. A restore of the latest state is then refused until the next scheduled snapshot, up to 24 hours, behind `/healthz` 200. The maintenance task reports `remote_corrupt` from the first merge on, except when the damaged file is the replica's first snapshot, which no merge reads: then health is clean. An accepted limit (`docs/decisions/D766.md`).
 - D2: after a failed WAL fsync the engine goes on as Go does (RUN-3, `docs/decisions/D173.md`): it keeps staging and runs the fsync again, and it keeps nothing across a restart. A power loss after the failure can leave the database behind what was staged; the next boot snapshots (`LocalRewound`). Commits the kernel dropped from the page cache are lost to SQLite too.
 
 **Evidence.** Oracle `LatestLostAck` (the latest restore is not older than the newest transaction the engine acknowledged) and oracle `RestoreRefused` on the simulator runs listed under G1. Acknowledgements survive power loss (CHK-2, which fixed C2).
@@ -371,7 +372,7 @@ While any task is degraded, retention pins the newest transaction the replica he
 
 ### Boot
 
-A boot runs on the first tick of every process, and again after a rebuild. In order: list the replica and read back its newest level-0 file; sweep the staged files; read and check the pending staged files (each whole, chained to the one before); read the newest staged file; decide (`core/src/actor/boot.rs`). A failure at any step starts the boot again from the top after the sync task's wait. Nothing is uploaded before the boot finishes.
+A boot runs on the first tick of every process, and again after a rebuild. In order: list the replica and compare its newest level-0 file with the staged copy, when staging holds one; sweep the staged files; read and check the pending staged files (each whole, chained to the one before); read the newest staged file, and with staging empty or behind the replica the replica's newest file; decide (`core/src/actor/boot.rs`). A failure at any step starts the boot again from the top after the sync task's wait. Nothing is uploaded before the boot finishes.
 
 <!-- rows: Boot -->
 

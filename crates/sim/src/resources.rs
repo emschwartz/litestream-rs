@@ -32,14 +32,13 @@ pub const SLICES_AHEAD: u64 = 8;
 /// (1 MiB) and a page of slack.
 pub const WRITE_CHUNK_LIMIT: u64 = (1 << 20) + (1 << 16);
 
-/// Listing calls one tick may make: a boot lists every one of the ten levels (`Level::ALL`) for
-/// its own inventory and again for the page size's prefix, and level 0 once more for the replica's
-/// newest file when it drops staged files it must first take a takeover for (`Boot::vouch`), so 21. The identity check's restore, which made
-/// this 30, is gone (`docs/decisions/D609.md`).
-pub const LIST_CALLS_PER_TICK: u64 = 21;
+/// Listing calls one tick may make: an upload tick lists every one of the ten levels
+/// (`Level::ALL`), and again when the store refuses the file it then sends as taken by other bytes.
+/// A boot lists them once and decides everything from that (`docs/decisions/D766.md`).
+pub const LIST_CALLS_PER_TICK: u64 = 20;
 
 /// Listing calls one tick may make, given per level the most files the replica held there at
-/// any point of the tick: each of the three scans of level 0 in [`LIST_CALLS_PER_TICK`] lists it in
+/// any point of the tick: each of the two scans of a level in [`LIST_CALLS_PER_TICK`] lists it in
 /// as many calls as it has pages, never fewer than one. A page is the engine's full-scan page,
 /// one key short of [`PageLimit::MAX`] (`lsr_core`'s inventory asks 999 so a store that proves
 /// "more follows" with one key past the page fills one request), so a level of 1000 files or
@@ -51,7 +50,7 @@ pub fn list_calls(files_per_level: impl IntoIterator<Item = u64>) -> u64 {
         .into_iter()
         .fold(LIST_CALLS_PER_TICK, |sum, files| {
             let pages_past_first = files.saturating_sub(1).checked_div(page).unwrap_or(0);
-            sum.saturating_add(pages_past_first.saturating_mul(3))
+            sum.saturating_add(pages_past_first.saturating_mul(2))
         })
 }
 

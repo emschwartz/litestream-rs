@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/witness.rs b/crates/core/src/witness.rs
-index c0a3c48a5..bfee56872 100644
+index 3f12b19d1..0178bcb08 100644
 --- a/crates/core/src/witness.rs
 +++ b/crates/core/src/witness.rs
-@@ -367,7 +367,11 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
+@@ -108,7 +108,11 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
      let mut prev = None;
-     let mut linked = confirmed.is_none();
+     let mut unlinked = remote.zip(file);
      let mut listing = StagedPages::from(confirmed);
 +    let mut all = Vec::new();
      while let Some(page) = listing.next(staging).await? {

@@ -1,0 +1,9 @@
+# The same plant as local-course-below-the-takeover-record, against the simulator: a start that has
+# the record and no listing, which would forbid the course by itself (docs/decisions/D766.md).
+name = "local-course-below-the-takeover-record-sim"
+patch = "local-course-below-the-takeover-record"
+fix = "claude/cut-bridge"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["stripped_origin_torn::a_restore_in_flight_never_meets_a_stripped_file_put_again"]
+unaided_miss = "It needs a staged file below the newest one lost, a boot that cannot link the newest and then fails for 15 seconds, and a last boot that reads the replica's newest file torn; one fresh seed in thousands drew it."

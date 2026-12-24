@@ -137,8 +137,8 @@ fn a_boot_reads_each_pending_staged_file_once() {
 }
 
 /// With a file the replica confirmed and staging no longer holds, the boot reads each
-/// pending file once from staging, and the confirmed file once from the replica, for the
-/// link the first pending file must follow.
+/// pending file once from staging, and only the confirmed file's header from the replica, for
+/// the link the first pending file must follow.
 #[test]
 fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     let (mut rig, mut actor) = caught_up();
@@ -163,9 +163,7 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     assert_eq!(again, vec![1, 1]);
     let size: u64 = staged.iter().map(|info| info.size).sum();
     assert_eq!(rig.staging.read_bytes() - before, size);
-    // The listing verifies the replica's newest file and the pass reads it for its link:
-    // neither is a read of staging.
-    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 2);
+    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 1);
 }
 
 /// A pending file that is torn, with a whole file after it, is never uploaded: the boot
@@ -322,6 +320,34 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
         record.covers(Txid::new(3).unwrap()),
         "the record {record:?} stops short of the replica's newest key"
     );
+}
+
+/// A killed process's put of staged file 3 lands once the next boot has listed the replica, and
+/// that boot refuses its copy of 3. The takeover record is kept through 3 before the copy goes, so
+/// a crash before the snapshot is staged does not leave the boot after it to take the file for
+/// another writer's.
+#[test]
+fn a_put_that_lands_after_the_boots_listing_is_the_engines_own_once_its_copy_is_refused() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    rig.remote.hidden.lock().unwrap().push(key);
+    misplace_staged_tail(&rig);
+    rig.wal.force_restart();
+    rig.commit(4);
+    // The boot drops the copy, and the process dies with the snapshot unstaged.
+    rig.staging.refuse_uploads.store(true, Ordering::SeqCst);
+    rig.settle(&mut Actor::new(cfg()), T0 + 2);
+    assert_eq!(staged(&rig), vec![2]);
+
+    rig.staging.refuse_uploads.store(false, Ordering::SeqCst);
+    rig.remote.hidden.lock().unwrap().clear();
+    let mut next = Actor::new(cfg());
+    next.remember_takeover(rig.takeover.expect("a takeover was kept before the drop"));
+    let seen = rig.settle(&mut next, T0 + 3);
+    no_stop(&seen);
+    assert_eq!(restored(&rig), 4);
 }
 
 /// Every staged file's bytes, by transaction.

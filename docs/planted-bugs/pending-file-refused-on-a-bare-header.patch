@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 93712b477..a448a683d 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -315,7 +315,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
+         Some(refused @ (key, Bad::Unchained)) => {
+             // The first pass may rest on a header alone, which no checksum covers. This one
+             // reads the whole file, as a refusal deletes what the replica may not hold.
+-            let again = scan(staging, base(LinkRead::Whole), wal).await?.bad;
++            let again = scan(staging, base(LinkRead::Header), wal).await?.bad;
+             if let Some((_, Bad::Unlinked(fault))) = again {
+                 return Err(BootStep::Unread(fault));
+             }

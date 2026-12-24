@@ -1,0 +1,8 @@
+# A boot that lists the replica but cannot read its newest file, which staging no longer holds, never
+# begins to stage and checkpoint from local state: the WAL grows until an operator acts
+# (docs/decisions/D766.md).
+name = "unread-newest-file-begins-no-course"
+fix = "claude/boot-tail-reads"
+package = "lsr-core"
+tests = ["a_course_begins_when_the_replicas_newest_file_does_not_read"]
+unaided_miss = "It needs the replica's newest file unreadable for 15 seconds while listings answer, with staging lacking it: the simulator's store faults end within a few ticks or take the listing down too."

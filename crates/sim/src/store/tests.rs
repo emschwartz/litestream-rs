@@ -88,6 +88,27 @@ fn faults_wrapper_leaves_raw_store_clean() {
     );
 }
 
+/// A lie reaches a read of an object's last bytes too, and not the one-byte read that asks
+/// whether the object is there.
+#[test]
+fn a_flip_reaches_a_read_that_starts_past_its_byte() {
+    let raw = MemStore::new();
+    put(&raw, 0, 1, 1, &ltx(1, 1, 1, 7, None));
+    let read = |offset: u64, len: u32| {
+        let flip = FaultShape::FlipByteOnRead { at: 3 };
+        let faults = Faults::new(raw.clone(), vec![(StoreOp::Read, 0, flip)], 1);
+        let len = ReadLen::new(len).unwrap();
+        let clean = block_on(raw.read(&fkey(0, 1, 1), offset, len)).unwrap();
+        let got = block_on(faults.read(&fkey(0, 1, 1), offset, len)).unwrap();
+        (clean, got)
+    };
+    let (clean, got) = read(20, 8);
+    assert_eq!(got.first().copied(), clean.first().map(|b| b ^ 1));
+    assert_eq!(got.get(1..), clean.get(1..));
+    let (clean, got) = read(0, 1);
+    assert_eq!(got, clean);
+}
+
 #[test]
 fn err_before_publish_is_invisible() {
     let raw = MemStore::new();

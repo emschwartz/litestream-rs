@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 43c6939..cb50443 100644
+index 5758dfdff..50fd07830 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -303,7 +303,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
+@@ -282,7 +282,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
      // the replica's object is another writer's, they go, and recovery
      // snapshots above what the replica holds.
      if let Some(from) = diverged {
@@ -10,4 +10,4 @@ index 43c6939..cb50443 100644
 +        if let Some(tip) = tip.filter(|tip| gate.refuses(*tip) && false) {
              return Err(BootStep::Refused(tip));
          }
-         gate.vouch(remote, tip).await?;
+         gate.vouch(tip)?;

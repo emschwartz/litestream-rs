@@ -1064,12 +1064,11 @@ fn a_new_meta_directory_under_an_empty_wal_index_reads_the_database_file() {
 /// The gate's own arithmetic, case by case: the takeover it asks for is the lower of where
 /// staging stood and the replica's newest transaction, unless the held record covers it, and an
 /// empty replica needs none. The empty-replica case is the one an optimized build once got wrong
-/// (see `BootGate::vouch`); whether a miscompile shows depends on how the store's calls inline,
+/// (see `BootGate::vouch`); whether a miscompile shows depends on how the calls inline,
 /// so the end-to-end tests in lsr-sim (`empty_replica_boot`) and lsr-replica, run optimized by
 /// `just test-opt`, are what catch it. This one pins the rule itself.
 #[test]
 fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
-    let empty = MemStore::default();
     let held = |n| Some(TakeoverRecord::through(tx(n)));
     let cases = [
         (None, Some(2), None, Ok(())),
@@ -1101,7 +1100,7 @@ fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
             local: local.map(tx),
             listed: tip.map(tx),
         };
-        let got = block_on(gate.vouch(&Replica(&empty), tip.map(tx)));
+        let got = gate.vouch(tip.map(tx));
         assert_eq!(got, want, "{gate:?} over tip {tip:?}");
     }
 }
@@ -1111,14 +1110,12 @@ fn the_gate_vouches_for_the_lower_of_staging_and_the_replica() {
 /// made a later boot refuse the engine's own file.
 #[test]
 fn a_drop_above_the_next_id_vouches_through_the_newest_listed_key() {
-    let listed = MemStore::default();
-    super::witness::put_l0(&listed, 5, b"read wrong");
     let gate = BootGate {
         takeover: None,
         local: Some(tx(6)),
         listed: Some(tx(5)),
     };
-    let got = block_on(gate.vouch(&Replica(&listed), Some(tx(2))));
+    let got = gate.vouch(Some(tx(2)));
     assert_eq!(got, Err(BootStep::Vouch(TakeoverRecord::through(tx(5)))));
 }
 

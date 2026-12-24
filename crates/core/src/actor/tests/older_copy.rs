@@ -112,6 +112,30 @@ fn a_database_with_a_counter_at_or_above_the_replicas_carries_on() {
     }
 }
 
+/// A redeploy reads the replica's newest file for two questions, whether the WAL still holds it
+/// and whether it holds the counter's page, and downloads it once for both.
+#[test]
+fn a_redeploy_reads_the_replicas_newest_file_once() {
+    let mut rig = redeployed();
+    let mark = rig.remote.reads_made();
+    let boot = boot(&mut rig, &mut Actor::new(cfg()));
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::AheadOfReplica { tip: tx(4) })
+        })
+    );
+    // The counter's page is in the file below it.
+    assert_eq!(
+        rig.remote.reads_from(&FileKey::staged(tx(4)), mark).len(),
+        1
+    );
+    assert_eq!(
+        rig.remote.reads_from(&FileKey::staged(tx(3)), mark).len(),
+        1
+    );
+}
+
 /// The snapshot above the replica holds the database as it is: the latest restore reads the
 /// commits the replica never got,.
 #[test]
@@ -186,6 +210,16 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
     carries_on(&mut rig);
 }
 
+/// The file below the replica's newest, which holds the counter's page, does not verify. A boot
+/// answers for the newest file alone, so this one is no evidence.
+#[test]
+fn an_older_replica_file_that_does_not_verify_gives_no_evidence() {
+    let mut rig = redeployed();
+    super::witness::put_l0(&rig.remote.inner, 3, &[0x5a; 200]);
+    carries_on(&mut rig);
+    assert_eq!(rig.uncompared, [tx(4)]);
+}
+
 /// A takeover record short of the replica still stops whatever the counter says.
 #[test]
 fn a_takeover_record_short_of_the_replica_still_stops() {
@@ -253,7 +287,7 @@ fn boot(rig: &mut Rig, actor: &mut Actor) -> Tick {
 fn an_older_copy_with_the_working_folder_kept_follows_the_database_file() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
     let mut actor = Actor::new(cfg());
-    let reads = rig.remote.reads.lock().unwrap().len();
+    let mark = rig.remote.reads_made();
     let tick = boot(&mut rig, &mut actor);
     assert_eq!(
         tick,
@@ -264,8 +298,8 @@ fn an_older_copy_with_the_working_folder_kept_follows_the_database_file() {
             next: Next::Now,
         }
     );
-    // Only the boot's own read of the replica's newest level-0 file.
-    assert_eq!(rig.remote.reads.lock().unwrap().len() - reads, 1);
+    // Only the boot's own read of the end of the replica's newest level-0 file.
+    assert_eq!(rig.remote.reads_made() - mark, 1);
     assert!(rig.uncompared.is_empty());
     let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 2), vec![0x44; PS.bytes()]);
     rig.wal.force_restart();

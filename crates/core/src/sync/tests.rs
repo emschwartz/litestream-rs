@@ -437,7 +437,7 @@ fn recorded() -> (Rig, Position) {
 async fn boot_pass(staging: &MemStore) -> Result<crate::witness::Scan, Fault> {
     crate::witness::scan(
         &Staging(staging),
-        crate::witness::Base::Replica(&crate::fault::role::Replica(&MemStore::new()), None),
+        crate::witness::Base::Replica(&crate::fault::role::Replica(&MemStore::new()), None, None),
         None::<crate::recover::BootWal<'_, Cursor<Vec<u8>>>>,
     )
     .await

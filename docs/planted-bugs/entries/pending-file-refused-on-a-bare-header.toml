@@ -1,0 +1,9 @@
+# The boot deletes a staged file, and every one after it, because the header of the replica's newest
+# file says that the staged file does not follow it. No checksum covers a header read on its own: one
+# damaged in the bucket reads the same twice, and the files deleted may exist nowhere else
+# (docs/decisions/D766.md).
+name = "pending-file-refused-on-a-bare-header"
+fix = "claude/boot-tail-reads"
+package = "lsr-core"
+tests = ["a_replica_header_with_other_salts_refuses_no_pending_file"]
+unaided_miss = "It needs the replica's newest file pruned from staging while a later file waits there, and damage in the few header bytes that name the WAL range, which still decode; the simulator's damage to a stored object is a short or changed body."

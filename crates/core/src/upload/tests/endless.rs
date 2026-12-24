@@ -111,7 +111,7 @@ fn the_boot_pass_judges_the_first_staged_file_without_listing_them_all() {
     let staging = Endless::default();
     let found = block_on(scan(
         &Staging(&staging),
-        Base::Replica(&Replica(&MemStore::new()), None),
+        Base::Replica(&Replica(&MemStore::new()), None, None),
         None::<crate::recover::BootWal<'_, std::io::Cursor<Vec<u8>>>>,
     ))
     .unwrap();

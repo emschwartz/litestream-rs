@@ -1,0 +1,13 @@
+# The boot's listing step downloads the replica's newest file whole to verify it when staging holds
+# no copy, and recovery or the pending files' link then reads what it needs of it again: a file that
+# can be the whole database is downloaded twice at every start on a disk that keeps no working
+# directory (docs/decisions/D766.md).
+name = "boot-reads-an-uncopied-tail-twice"
+fix = "claude/boot-tail-reads"
+package = "lsr-core"
+tests = [
+    "with_staging_gone_boot_continues_from_the_replicas_newest_staged_file",
+    "a_large_newest_file_the_wal_no_longer_holds_is_not_read_whole_at_boot",
+    "a_pending_file_above_a_pruned_newest_file_costs_one_header_read",
+]
+unaided_miss = "The plant costs requests and bytes and changes no restored page; the simulator allows a boot three whole reads of the newest file (docs/decisions/D738.md), and only the request-count tests count one."

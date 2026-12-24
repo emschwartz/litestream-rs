@@ -349,9 +349,9 @@ pub fn meta_wiped_remote_kept_with_commits() -> Scenario {
 }
 
 /// The boot after the wipe (the last before the oracle judged) continued, staged no copy of the
-/// whole database before the oracle, and asked the replica for one
-/// listing per level (the upload task's), the upload task's read-back of the newest file, and
-/// one read of that file for the WAL's word.
+/// whole database before the oracle, and asked the replica for one listing per level (the
+/// upload task's) and one read of the newest file, for the WAL's word
+/// (`docs/decisions/D766.md`).
 fn last_boot_continues(report: &RunReport) -> Result<(), String> {
     let judged = report
         .seen
@@ -379,7 +379,7 @@ fn last_boot_continues(report: &RunReport) -> Result<(), String> {
             remote_calls,
             remote_lists,
             ..
-        }) if *remote_lists == levels && remote_calls.checked_sub(levels) == Some(2) => Ok(()),
+        }) if *remote_lists == levels && remote_calls.checked_sub(levels) == Some(1) => Ok(()),
         other => Err(format!("the boot's replica calls were {other:?}")),
     }
 }

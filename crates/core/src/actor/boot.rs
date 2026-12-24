@@ -22,6 +22,10 @@ pub(super) struct Booted {
 pub(super) enum BootStep {
     /// A fault; the boot runs again by its policy.
     Fault(Fault),
+    /// The replica's newest file, which a pending staged file must follow and staging holds no copy
+    /// of, did not read: a fault too, and like a listing that failed it leaves the boot nothing to
+    /// decide from.
+    Unread(Fault),
     /// The boot would drop staged files the replica holds, and needs this
     /// takeover durable first.
     Vouch(TakeoverRecord),
@@ -59,21 +63,14 @@ impl BootGate {
     /// staging vouched for once they are gone, unless the held record covers
     /// it already. That is `local`, capped at the replica's newest key: the
     /// confirmed `tip`, or a newer level-0 key judged torn (it may be this
-    /// engine's own upload, read wrong), as listed. Pending files above every replica key vouch for
-    /// nothing there, so one put back from a backup never raises it.
-    pub(super) async fn vouch<R: Role>(
-        self,
-        remote: &R,
-        tip: Option<Txid>,
-    ) -> Result<(), BootStep> {
+    /// engine's own upload, read wrong), as this boot listed it. Pending files above every
+    /// replica key vouch for nothing there, so one put back from a backup never raises it.
+    pub(super) fn vouch(self, tip: Option<Txid>) -> Result<(), BootStep> {
         let record = self.takeover;
         let covers = |txid: Txid| record.is_some_and(|record| record.covers(txid));
         let Some(local) = self.local.filter(|local| !covers(*local)) else {
             return Ok(());
         };
-        let listed = newest_replica_level_zero(remote)
-            .await?
-            .map(|info| info.key.range().max());
         // Early returns, not `Option::map` with `min` and a guarded match: rustc 1.95 to at
         // least 1.102 (1.94 was sound) miscompiles that form with optimization in some
         // instantiations, so an empty replica read as transaction zero and a boot that dropped
@@ -83,7 +80,7 @@ impl BootGate {
         // (https://github.com/llvm/llvm-project/issues/245656, tracked for rustc at
         // https://github.com/rust-lang/rust/issues/166505). `just test-opt` runs the scenarios
         // that catch it.
-        let Some(replica) = tip.max(listed) else {
+        let Some(replica) = tip.max(self.listed) else {
             return Ok(());
         };
         let through = replica.min(local);
@@ -174,6 +171,7 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
         remote,
         Some(Txid::MAX),
         (None, Some(Txid::MAX)),
+        crate::upload::Uncopied::Leave,
     )
     .await;
     let (upload, diverged, empty, inventory) = match listed {
@@ -258,8 +256,9 @@ pub(super) struct BootStaged {
 /// otherwise it becomes the suspect and the boot fails with `StagedLost`, to read it again on
 /// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
 /// once it is booted, so a boot that stops part-way (a takeover to record) keeps the doubt
-/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
-/// with all after it, once a second pass agrees; two passes that disagree retry the boot.
+/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow
+/// the file before it is deleted, with all after it, once a second pass agrees, which reads the
+/// replica's newest file whole if the answer rests on it; two passes that disagree retry the boot.
 ///
 /// The listing leaves a torn newest key unconfirmed, for its staged copy to
 /// be uploaded over it. When that copy is the file refused and a read finds
@@ -268,7 +267,7 @@ pub(super) struct BootStaged {
 /// transaction the replica holds, so the snapshot goes above it.
 async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
     (staging, remote): (&L, &R),
-    listed: Listed,
+    listed: &Listed,
     suspect: &mut Option<FileKey>,
     mut wal: Option<BootWal<'_, W>>,
     unsent: &Unsent<'_>,
@@ -277,10 +276,13 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         mut upload,
         diverged,
         gate,
-        empty: _,
-        inventory: _,
-    } = listed;
+        ref inventory,
+        ..
+    } = *listed;
     let tip = upload.confirmed();
+    let tip_file = tip
+        .and_then(|tip| crate::upload::listed_tail(inventory, tip))
+        .map(|info| info.key);
     // The staged files from `from` on cannot continue the replica: unless
     // the replica's object is another writer's, they go, and recovery
     // snapshots above what the replica holds.
@@ -288,43 +290,53 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         if let Some(tip) = tip.filter(|tip| gate.refuses(*tip)) {
             return Err(BootStep::Refused(tip));
         }
-        gate.vouch(remote, tip).await?;
+        gate.vouch(tip)?;
         drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
+    let base = |read| Base::Replica(remote, tip, tip_file.map(|key| (key, read)));
+    let within = wal.as_mut().map(BootWal::reborrow);
     let Scan {
         through: _,
         bad,
         scanned,
-    } = scan(
-        staging,
-        Base::Replica(remote, tip),
-        wal.as_mut().map(BootWal::reborrow),
-    )
-    .await?;
+    } = scan(staging, base(LinkRead::Header), within).await?;
     let (lost, refused) = match bad {
         None => (None, None),
+        Some((_, Bad::Unlinked(fault))) => return Err(BootStep::Unread(fault)),
         Some((key, Bad::Unreadable)) if *suspect != Some(key) => {
             *suspect = Some(key);
             return Err(Fault::StagedLost.into());
         }
         Some((key, Bad::Unreadable)) => {
             let from = key.range().min();
-            gate.vouch(remote, tip).await?;
+            gate.vouch(tip)?;
             drop_staged_from(staging, from, unsent, Remember::Record).await?;
             (Some(from), None)
         }
         Some(refused @ (key, Bad::Unchained)) => {
-            if scan(staging, Base::Replica(remote, tip), wal).await?.bad != Some(refused) {
+            // The first pass may rest on a header alone, which no checksum covers. This one
+            // reads the whole file, as a refusal deletes what the replica may not hold.
+            let again = scan(staging, base(LinkRead::Whole), wal).await?.bad;
+            if let Some((_, Bad::Unlinked(fault))) = again {
+                return Err(BootStep::Unread(fault));
+            }
+            if again != Some(refused) {
                 return Err(Fault::LocalIo.into());
             }
             let from = key.range().min();
-            gate.vouch(remote, tip).await?;
-            drop_staged_from(staging, from, unsent, Remember::Record).await?;
+            gate.vouch(tip)?;
             // A read, not a listing: a listing may lag the replica's writes, and one that
             // leaves the key out would let new content take a transaction the replica holds.
+            // It comes before the drop, so that the record reaches a put of a killed process
+            // that landed after this boot's listing: once the copy is gone, nothing else says
+            // the file is this engine's (docs/decisions/D766.md).
             let held = crate::store::exists(remote, &key)
                 .await
                 .map_err(|err| R::fault(&err))?;
+            if held {
+                gate.vouch(Some(key.range().max()))?;
+            }
+            drop_staged_from(staging, from, unsent, Remember::Record).await?;
             if held && tip.map_or(Some(Txid::MIN), Txid::next) == Some(from) {
                 upload = UploadState::At(Some(from));
             }
@@ -361,7 +373,7 @@ pub(super) struct Judged {
 /// one reader opened after it, and no range past that committed end.
 pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
-    mut listed: Listed,
+    listed: Listed,
     suspect: &mut Option<FileKey>,
     unsent: &Unsent<'_>,
 ) -> Result<Judged, BootStep> {
@@ -370,17 +382,19 @@ pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>
     let len = env.wal.len().map_err(Fault::from_source)?;
     let committed = env.wal.committed().map_err(Fault::from_source)?;
     let mut reader = open_reader(env.wal)?;
-    let gate = listed.gate;
-    let inventory = std::mem::take(&mut listed.inventory);
     let wal = boot_wal_of(reader.as_mut(), committed.end());
     let stores = (env.staging, env.remote);
-    let staged = boot_staged(stores, listed, suspect, wal, unsent).await?;
+    let staged = boot_staged(stores, &listed, suspect, wal, unsent).await?;
     let booted = boot_recover(
         env,
         reader.as_mut(),
         (len, committed),
-        (staged.upload.confirmed(), &staged.scanned, &inventory),
-        gate,
+        (
+            staged.upload.confirmed(),
+            &staged.scanned,
+            &listed.inventory,
+        ),
+        listed.gate,
     )
     .await?;
     Ok(Judged { staged, booted })
@@ -411,24 +425,22 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let end = committed.end();
     let wal = boot_wal_of(reader.as_deref_mut(), end);
     let staged = NewestStagedFile::load_in(staging, wal, scanned).await?;
-    // The replica's newest level-0 file stands in for an empty staging
-    // directory (a fault reading it is the boot's), and is read for the WAL's
-    // word when it is above the local position (one that does not decode
-    // gets none).
+    // The replica's newest uploaded file stands in for an empty staging
+    // directory, and is read for the WAL's word when it is above the local
+    // position. A fault reading it is the boot's: nothing has read it before
+    // this, so a file that does not verify is a corrupt replica
+    // (docs/decisions/D766.md). None is read when the newest transaction is
+    // listed in a higher level only.
     let behind = confirmed.filter(|tip| staged.as_ref().map(NewestStagedFile::txid) < Some(*tip));
     let wanted = behind.filter(|tip| staged.is_none() || gate.above(*tip));
-    let tip_file = match wanted {
-        Some(tip) => {
+    let (tip_file, held) = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
+        Some(file) => {
             let wal = boot_wal_of(reader.as_deref_mut(), end);
-            let key = crate::upload::listed_tail(inventory, tip)
-                .map_or(FileKey::staged(tip), |info| info.key);
-            match NewestStagedFile::load_remote_in(remote, wal, key).await {
-                Ok(file) => file,
-                Err(Fault::RemoteCorrupt) if staged.is_some() => None,
-                Err(fault) => return Err(fault.into()),
-            }
+            let (view, whole) =
+                NewestStagedFile::load_remote_in(remote, wal, file.key, gate.fresh()).await?;
+            (view, whole.map(|bytes| (file.key, bytes)))
         }
-        None => None,
+        None => (None, None),
     };
     let view = wal_view(len, reader.as_deref(), committed);
     let vouched = tip_file.as_ref().is_some_and(|file| {
@@ -445,7 +457,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     } else {
         staged.or(tip_file)
     };
-    let page_size = prefix_page_size(newest_staged.as_ref(), confirmed, remote).await?;
+    let page_size =
+        prefix_page_size(newest_staged.as_ref(), confirmed, (remote, inventory)).await?;
     let now = view.header.map(|header| header.page_size());
     let judged = view.header.map(|header| header.salts());
     let refused = unvouched.filter(|tip| gate.refuses(*tip));
@@ -455,7 +468,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
             Some(page_size) => {
                 let stores = (staging, remote, inventory);
                 let read = (committed, page_size);
-                match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip).await?
+                match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip, held)
+                    .await?
                 {
                     ByCounter::Older | ByCounter::Missing => (Some(tip), None),
                     ByCounter::NotOlder => (None, Some(tip)),
@@ -522,7 +536,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
 async fn prefix_page_size<R: Role>(
     newest_staged: Option<&NewestStagedFile>,
     confirmed: Option<Txid>,
-    remote: &R,
+    (remote, inventory): (&R, &Inventory),
 ) -> Result<Option<PageSize>, Fault> {
     let staged = match newest_staged {
         Some(NewestStagedFile::Readable { page_size, .. }) => Some(*page_size),
@@ -530,7 +544,7 @@ async fn prefix_page_size<R: Role>(
     };
     let behind = confirmed > newest_staged.map(NewestStagedFile::txid);
     if confirmed.is_some() && (behind || staged.is_none()) {
-        return Ok(replica_page_size(remote).await?.or(staged));
+        return Ok(replica_page_size(remote, inventory).await?.or(staged));
     }
     Ok(staged)
 }
@@ -539,16 +553,17 @@ async fn prefix_page_size<R: Role>(
 /// replica corrupt.
 pub(super) const PAGE_SIZE_HEADERS: usize = 8;
 
-/// The page size in the header of the replica's newest file whose header decodes; `None`
-/// when the replica is empty. Every file of a prefix has one page size, so any header answers
-/// for all of them. A header that does not decode (a rotten object, or a read that returned
-/// other bytes) says nothing, so the next newest file is read; when none of the newest
-/// [`PAGE_SIZE_HEADERS`] decodes, the replica is corrupt as far as a boot can tell. Taking no
-/// answer for no constraint let a boot snapshot a new page size onto the prefix.
-async fn replica_page_size<R: Role>(remote: &R) -> Result<Option<PageSize>, Fault> {
-    let inventory = Inventory::load(remote)
-        .await
-        .map_err(|err| inventory_fault::<R>(&err))?;
+/// The page size in the header of the newest file of `inventory`, the boot's own listing of the
+/// replica, whose header decodes; `None` when the replica is empty. Every file of a prefix has
+/// one page size, so any header answers for all of them. A header that does not decode (a rotten
+/// object, or a read that returned other bytes) says nothing, so the next newest file is read;
+/// when none of the newest [`PAGE_SIZE_HEADERS`] decodes, the replica is corrupt as far as a boot
+/// can tell. Taking no answer for no constraint let a boot snapshot a new page size onto the
+/// prefix.
+async fn replica_page_size<R: Role>(
+    remote: &R,
+    inventory: &Inventory,
+) -> Result<Option<PageSize>, Fault> {
     let mut files: Vec<&FileInfo> = inventory.files().iter().collect();
     if files.is_empty() {
         return Ok(None);
@@ -643,7 +658,7 @@ impl Actor {
     /// before it drops staged files.
     fn boot_step(&mut self, step: BootStep, took: Duration, now: Timestamp) -> Tick {
         match step {
-            BootStep::Fault(fault) => self.boot_failed(fault, took, now),
+            BootStep::Fault(fault) | BootStep::Unread(fault) => self.boot_failed(fault, took, now),
             BootStep::Vouch(record) => self.want_takeover(self.boot_task(), record, now),
             BootStep::Refused(through) => {
                 self.kept.refused_through = Some(through);
@@ -737,6 +752,9 @@ impl Actor {
                 return self.or_local(env, tick, now).await;
             }
         };
+        if listed.inventory.newest() > listed.gate.local {
+            self.no_course_below();
+        }
         // A local course's attempts wait on the upload task, not the sync task.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);
@@ -759,7 +777,13 @@ impl Actor {
                 },
         } = match boot_judge(env, listed, suspect, &unsent).await {
             Ok(found) => found,
-            Err(step) => return self.boot_step(step, took(), now),
+            Err(step) => {
+                let tick = self.boot_step(step, took(), now);
+                if matches!(step, BootStep::Unread(_)) {
+                    return self.or_local(env, tick, now).await;
+                }
+                return tick;
+            }
         };
         // A refusal or a drop the sweep and the staged-file check already proved explains the
         // snapshot; only a verdict resting on the newest staged file's one read is doubted.

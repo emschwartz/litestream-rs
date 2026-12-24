@@ -7,8 +7,9 @@
 //! stages and checkpoints through the same outage.
 //!
 //! Once boot attempts have failed for [`super::lag::BOOT_UNDECIDED_BOUND`] without the listing
-//! answering (the moment the application's writes are released, `docs/decisions/D207.md`), the
-//! engine reads every staged file once and the WAL. When they agree ([`Agreed`]: every staged
+//! answering, or without the replica's newest file reading when a later staged file must follow it
+//! (the moment the application's writes are released, `docs/decisions/D207.md`), the engine
+//! reads every staged file once and the WAL. When they agree ([`Agreed`]: every staged
 //! file reads whole, each starts where the one before it ended, and the WAL continues from the
 //! newest), it takes the position they prove and runs the WAL side of a booted engine from
 //! it: sync steps stage files, checkpoints run on their proofs. It is still not booted:
@@ -20,15 +21,17 @@
 //!   a boot from nothing does and assigns a whole new engine with its own witness tokens, so
 //!   no token of this course outlives it.
 //! - A step that says the WAL no longer continues staging ends the course: only a boot
-//!   numbers a snapshot. So does a boot attempt that deleted staged files before it failed.
+//!   numbers a snapshot. So does a boot attempt that deleted staged files before it failed, or
+//!   whose listing shows the replica above staging.
 //!
 //! The try is made once per process ([`LocalTry`]): it reads every staged file.
 //!
 //! # Where the course's files are kept
 //!
-//! At level 0, as Go keeps them and as a booted engine does. A course stages with no listing,
-//! so when staging was behind the replica as the course began (its newest files deleted, an
-//! old copy of the directory put back), its files number transactions the replica already
+//! At level 0, as Go keeps them and as a booted engine does. No course begins, or goes on, once a
+//! listing has shown the replica above staging (`docs/decisions/D766.md`). One that runs with no
+//! listing cannot know: when staging was behind the replica as it began (its newest files deleted,
+//! an old copy of the directory put back), its files number transactions the replica already
 //! holds, with other content. That case is out of scope (`docs/decisions/D435.md`): the boot
 //! that lists the replica judges the files as it judges any staged files, finds replica files
 //! above its own staging that nothing vouches for, and stops for another writer, loudly
@@ -55,7 +58,8 @@ use crate::witness::{Base, scan};
 pub(super) enum LocalTry {
     /// Not judged yet.
     Open,
-    /// Staging and the WAL were judged once, whatever the answer.
+    /// Staging and the WAL were judged once, whatever the answer, or a listing showed the replica
+    /// above staging.
     Spent,
 }
 
@@ -194,7 +198,8 @@ impl Actor {
         }
     }
 
-    /// `tick`, the end of a boot attempt that failed before the replica's listing answered.
+    /// `tick`, the end of a boot attempt that failed before the replica's listing answered, or
+    /// because its newest file, which staging lacks, did not read.
     /// When such failures have lasted the bound, and this process has not tried before, the
     /// engine begins the local course if staging and the WAL agree: boot attempts move to
     /// the upload task with their run of failures, and the sync task starts clean.
@@ -275,6 +280,17 @@ impl Actor {
         match tick {
             Tick::Ran { event, .. } => self.ran(handed(event, Task::Upload, Task::Sync), now),
             other @ (Tick::Stopped(_) | Tick::Drained { .. } | Tick::DeadlineReached(_)) => other,
+        }
+    }
+
+    /// A listing showed that the replica is above staging: a course's files would give
+    /// transactions the replica holds other content, and a boot that read the replica's copy
+    /// torn would upload them over it. None begins in this process, and one that has begun ends
+    /// (docs/decisions/D766.md).
+    pub(super) fn no_course_below(&mut self) {
+        self.kept.local = LocalTry::Spent;
+        if matches!(self.engine.course, Course::Local(_)) {
+            self.leave_local();
         }
     }
 

@@ -481,8 +481,9 @@ impl Runner {
             }
             Hold::LyingReads => {
                 // The engine's reads lie too: a read that covers the header gets one byte of it
-                // flipped, so it fails decode, as a proxy's wrong body does. Two such reads of
-                // one sound object are what the engine takes as rot.
+                // flipped, so it fails decode, as a proxy's wrong body does, and one that starts
+                // past the header gets its first byte flipped. Two such reads of one sound object
+                // are what the engine takes as rot.
                 self.expect(StopCause::RemoteCorrupt);
                 Some(Placed::Remote(
                     (0..LYING_ENGINE_READS)

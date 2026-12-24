@@ -1,0 +1,11 @@
+# The engine stages from local state below a transaction the replica was seen to list: the new files
+# take ids the replica holds, and a boot that reads the replica's newest file badly puts one of them
+# over it (docs/decisions/D766.md).
+name = "course-below-a-listed-transaction"
+fix = "claude/boot-tail-reads"
+package = "lsr-core"
+tests = [
+    "no_course_begins_below_a_newest_file_that_does_not_read",
+    "a_course_ends_when_a_listing_shows_the_replica_above_it",
+]
+unaided_miss = "It needs staging put back from an older copy and the replica's newest file unreadable for 15 seconds while listings answer; the random faults hold no lying reads (docs/decisions/D748.md)."

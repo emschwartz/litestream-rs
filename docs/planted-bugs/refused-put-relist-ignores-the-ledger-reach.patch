@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
-index 661cfe5..4ebb66a 100644
+index 96d54a275..8677c3bfa 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -1167,13 +1167,13 @@ async fn taken<L: Role, S: Role>(
+@@ -1275,13 +1275,13 @@ async fn taken<L: Role, S: Role>(
      // The relist judges the refused key from a fresh listing and a byte compare, against what
      // the ledger takes as this engine's own, as the uploader's own listing is
      // (docs/decisions/D495.md).
@@ -15,6 +15,6 @@ index 661cfe5..4ebb66a 100644
          bound,
 -        (reach.vouched(), own_bound(reach)),
 +        (None, own_bound(reach)),
+         Uncopied::Verify,
      )
      .await?;
-     reach.listed(listed.state, inventory.newest());

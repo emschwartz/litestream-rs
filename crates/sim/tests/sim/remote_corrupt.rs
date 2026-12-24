@@ -1,10 +1,11 @@
 //! A short object the store kept stands on the replica, and the judges take the engine's report
-//! of it as true, not as a bug: maintenance's in the permanent-fault tail, and the upload task's
-//! in a drain when the local copy it would send again is gone.
+//! of it as true, not as a bug: maintenance's in the permanent-fault tail, and the boot's in a
+//! drain that cannot finish without the object. A drain that needs no more than its header does
+//! finish.
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Event, StoreError, StoreOp, Task};
+use lsr_core::{DegradedCause, Did, Event, FinalSnapshot, StopCause, StoreError, StoreOp, Task};
 use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
@@ -336,8 +337,65 @@ fn short_newest_file(lost: bool) -> Vec<Op> {
     ops
 }
 
-/// Nothing can repair the newest file, so uploads stay degraded and no drain ends. The run takes
-/// that as an end once the store's own record shows the damage and no local copy is left.
+/// What the run saw from the first drain its deadline cut on.
+fn after_a_cut_drain(seen: &[Seen]) -> impl Iterator<Item = &Seen> {
+    seen.iter()
+        .skip_while(|seen| !matches!(seen, Seen::Stop(StopCause::Shutdown)))
+}
+
+fn puts<'a>(seen: impl Iterator<Item = &'a Seen>) -> usize {
+    seen.filter(|seen| matches!(seen, Seen::Event(Event::Uploaded(Did::Put(_)))))
+        .count()
+}
+
+/// The files that went up between the first drain its deadline cut and the check of the replica
+/// that follows the last drain. That check comes before the end of the run commits anything of its
+/// own, so these are files the drains owed. A drain that ended at a report of the damage is not
+/// asked again and sends none.
+fn puts_when_asked_again(seen: &[Seen]) -> usize {
+    puts(after_a_cut_drain(seen).take_while(|seen| !matches!(seen, Seen::Oracle)))
+}
+
+/// The same history, then what an operator meets after the drain: a restore, a stop that ends with
+/// a level-9 snapshot, and a restore again. The files the drain sent stand above the short one, so
+/// the first restore of the latest state is refused, and it works from the snapshot on. The
+/// simulator fails any restore that gives other pages than were committed, and any refusal but one
+/// that names a file the store damaged, so what is left to count here is how many were refused.
+fn restores_from_the_next_snapshot_on(seed: u64, mut ops: Vec<Op>, opts: &Opts) {
+    ops.extend([
+        Op::Shutdown,
+        Op::Restore,
+        Op::ShutdownWithSnapshot,
+        Op::Restore,
+    ]);
+    let report = run_ops(Seed::new(seed), &ops, opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        puts_when_asked_again(&report.seen) > 0,
+        "the start after the cut drain sent nothing"
+    );
+    assert!(
+        matches!(report.final_snapshots[..], [FinalSnapshot::Written(_)]),
+        "{:?}",
+        report.final_snapshots
+    );
+    assert!(
+        report.reach.get("check.damaged") > 0,
+        "no restore stopped on the short file"
+    );
+    assert_eq!(
+        report.reach.get("check.latest").saturating_add(1),
+        report.reach.get("check.runs"),
+        "only the restore before the snapshot is refused the latest state"
+    );
+}
+
+/// Nothing can repair the newest file, and the running engine, which read it whole after its
+/// upload failed, sends nothing after it: the drain runs out of its 10 seconds with the later
+/// commits staged. The next start has their files to go on with and reads no more of the short
+/// one than its header, so it sends them and the drain asked again finishes. The short file is the
+/// first snapshot, which no merge reads, so nothing reports it after that
+/// (docs/decisions/D766.md). The latest state restores again from the next level-9 snapshot on.
+/// Before, no start went past the file, and the commits stayed on the local disk alone.
 #[test]
 fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
     let opts = Opts {
@@ -345,19 +403,106 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
         record: true,
         ..Opts::default()
     };
-    let mut behind = 0;
+    let mut sent = Vec::new();
     for seed in 1..=64 {
         let report = match run_ops(Seed::new(seed), &short_newest_file(true), &opts) {
             Ok(report) => report,
             Err(failure) => panic!("seed {seed}: {failure}"),
         };
-        if report.reach.get("drain.damaged_tip") > 0 {
-            behind += 1;
-            // What the excuse rests on: the store's own record of what it damaged.
-            assert!(!report.remote_damaged.is_empty(), "seed {seed}: no damage");
+        // No drain that was asked again still owed files behind the damage.
+        assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
+        let cut = report.cut_drains.iter().any(|cut| cut.staged > 0);
+        if cut && !report.remote_damaged.is_empty() && puts_when_asked_again(&report.seen) > 0 {
+            sent.push(seed);
         }
     }
-    assert!(behind > 0, "no drain waited behind the short file");
+    let seed = *(sent.first()).expect("no start sent the files above the short one");
+    restores_from_the_next_snapshot_on(seed, short_newest_file(true), &opts);
+}
+
+/// The staging directory goes with the local copy, so the next start has nothing but the short
+/// file to go on from. It reads that file whole and does not boot, now or later. The commit made
+/// since is in the WAL alone, and the drain gives up at its deadline and says so.
+///
+/// The simulator does not ask a drain again that reported the damage before its deadline. The
+/// clock runs to the next try of a start, so the stop's drain begins with one, and only a try that
+/// fails for another reason leaves that drain without the report: here the listing fails once as
+/// the stop begins, and by then the wait before the try after it is longer than the drain's 10
+/// seconds. So that drain is asked again. The new process reads the short file and does not boot
+/// either. The drain is asked again all the same, as nothing is staged: that process is idle at
+/// its second tick, while it waits to try again. The excuse for a damaged newest file
+/// (docs/decisions/D478.md) ends the wait one tick sooner; this scenario would pass without it.
+#[test]
+fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
+    let ops = [
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        // The boot, the sync, and the upload the store keeps short.
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Commit {
+            pages: 1,
+            grow: false,
+        },
+        // Starts that fail, each with twice the wait before the next.
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::Shutdown,
+    ];
+    let opts = Opts {
+        record: true,
+        ..Opts::default()
+    };
+    let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(!report.remote_damaged.is_empty(), "no damage on record");
+    let boots = (report.seen.iter())
+        .filter(|seen| matches!(seen, Seen::Event(Event::Booted { .. })))
+        .count();
+    assert_eq!(boots, 1, "a start went on from the short file");
+    assert!(
+        report.seen.iter().any(|seen| matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Sync,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )),
+        "no start reported the short file"
+    );
+    // The stop's drain, the same drain asked again, and the one that ends every run, which meets
+    // the damage itself. Without the one asked again there are two.
+    assert_eq!(report.cut_drains.len(), 3, "{:?}", report.cut_drains);
+    for cut in &report.cut_drains {
+        // The commit is in the WAL and nowhere else.
+        assert!(cut.unstaged && cut.in_wal && cut.staged == 0, "{cut:?}");
+        // The engine says how much it leaves there. The simulator holds that report to account by
+        // itself only in a run whose staging was not changed from outside.
+        assert!(
+            cut.unstaged_bytes > 0 && cut.reported.unsynced_wal_bytes >= Some(cut.unstaged_bytes),
+            "{cut:?}"
+        );
+    }
+    assert_eq!(puts(after_a_cut_drain(&report.seen)), 0);
 }
 
 /// The engine's own snapshot at the replica's next id is on its way when another writer puts
@@ -441,19 +586,20 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
     assert!(!report.remote_damaged.is_empty(), "no damage on record");
 }
 
-/// The store keeps the newest level-0 file 1 byte short, and before the engine sends it again a
-/// meta operation flips a byte of its staged copy and the WAL that could rebuild it is deleted.
-/// Neither copy verifies, so nothing the engine may do repairs the newest file: every boot reports
-/// `RemoteCorrupt`, as when the local copy is gone, and a drain asked again ends at that report
-/// (docs/decisions/D579.md). Before that excuse the drain waited for an end the engine never
-/// reaches and failed with "ticks to drain" (fresh seed 0x4f46d9c82ff823b1).
+/// The store keeps the newest level-0 file, transaction 3, 1 byte short, and before the engine
+/// sends it again a meta operation flips a byte of its staged copy and the WAL that could rebuild
+/// it is deleted. Neither copy verifies, so nothing the engine may do repairs that file, and the
+/// drain runs out of its 10 seconds with a later commit staged above it. The next start reads its
+/// own copy torn twice, drops the staged files from there on, and snapshots the database as
+/// transaction 4. The snapshot holds the later commit, it goes up, and the drain asked again
+/// finishes. Maintenance then reports the short file, and the latest state restores again from the
+/// next level-9 snapshot on.
 ///
-/// Two things put the run on the drain asked again, which is the only drain that consults the
-/// excuse. A drain that sees the engine degrade within its grace ends there; each failed try
-/// doubles the upload's wait, so after the ticks below the next try is further off than the
-/// drain's 10-second grace and the drain the run ends with is asked again. And a later commit is
-/// staged past the torn file: with nothing staged past the replica's newest file, the idle engine
-/// would end that drain whatever the judge thought of the torn copy.
+/// Before the start compared the two copies by their last bytes alone, it read the replica's
+/// whole and reported `RemoteCorrupt` on every try (docs/decisions/D579.md, D766).
+///
+/// Each failed try doubles the upload's wait, so after the ticks below the next try is further
+/// off than the drain's 10 seconds: that drain sees no failure to end on, and is asked again.
 #[test]
 fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
     let commit = || Op::Commit {
@@ -485,11 +631,26 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
         ..Opts::default()
     };
     let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
-    assert!(
-        report.reach.get("drain.damaged_tip_torn_copy") > 0,
-        "no drain waited behind the short file with its torn local copy"
-    );
     assert!(!report.remote_damaged.is_empty(), "no damage on record");
+    // No drain that was asked again needed the excuse for a torn local copy.
+    assert_eq!(report.reach.get("drain.damaged_tip_torn_copy"), 0);
+    assert!(report.cut_drains.iter().any(|cut| cut.staged > 0));
+    assert!(
+        puts_when_asked_again(&report.seen) > 0,
+        "the start after the cut drain sent nothing"
+    );
+    let reported = after_a_cut_drain(&report.seen).any(|seen| {
+        matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )
+    });
+    assert!(reported, "maintenance did not report the short file");
+    restores_from_the_next_snapshot_on(1, ops, &opts);
 }
 
 /// The same short file with its local copy still there is sent again, and the drain ends with

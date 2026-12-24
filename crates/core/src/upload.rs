@@ -20,7 +20,8 @@
 //! reports [`Did::Diverged`] for the actor to drop the staged files from it on
 //! and snapshot above it. A key with no staged counterpart (staging is dropped once a
 //! file is confirmed) must decode and verify as LTX naming that key, else the
-//! replica is corrupt. The read-back runs at boot and after an ambiguous commit
+//! replica is corrupt; a boot leaves it to its own later steps, which read what they need of
+//! it, once ([`Uncopied`]). The read-back runs at boot and after an ambiguous commit
 //! only. A listing is also
 //! never trusted to move the position backwards or past the local position: either
 //! is a persistent fault for the actor's configured response, not a guess.
@@ -47,7 +48,7 @@
 //! transaction plus one), so it is a [`WriteMode::New`] write: the bucket, not
 //! a listing, refuses a key that is taken, which a stale listing or another
 //! writer cannot hide. A refused commit reads the object back:
-//! - equal ends at the staged file's length (with an end-of-object probe) are
+//! - an object that ends where the staged file does, in the same bytes, is
 //!   this engine's own earlier commit whose answer was lost: confirmed, as
 //!   [`Did::AlreadyPut`];
 //! - a staged copy that does not verify on a read of its own is
@@ -338,7 +339,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         (UploadPlan::List, _) => {
             let ids = (reach.vouched(), own_bound(reach));
             let (listed, _, inventory) =
-                list_step(state, staging, remote, newest_staged, ids).await?;
+                list_step(state, staging, remote, newest_staged, ids, Uncopied::Verify).await?;
             reach.listed(listed.state, inventory.newest());
             Ok(Some(listed))
         }
@@ -442,6 +443,28 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
     }
 }
 
+/// What a listing makes of the replica's newest file when staging holds no copy of it that
+/// verifies, so there is nothing to compare it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uncopied {
+    /// It is read whole and must verify, else the replica is corrupt.
+    Verify,
+    /// It is confirmed unread. A boot's later steps read what they decide from: read here as
+    /// well, a file that can be the whole database was downloaded twice
+    /// (`docs/decisions/D766.md`).
+    Leave,
+}
+
+impl Uncopied {
+    async fn judge<S: Role>(self, remote: &S, key: &FileKey) -> Result<TailVerdict, Fault> {
+        match self {
+            Self::Verify => remote_decodes(remote, key).await?,
+            Self::Leave => {}
+        }
+        Ok(TailVerdict::Sound)
+    }
+}
+
 /// The uploader's listing of every level, what it showed of which levels 1 to 8 are
 /// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
 /// boot judges its staged copies against it, [`staged_replaced`]).
@@ -451,6 +474,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     remote: &S,
     newest_staged: Option<Txid>,
     (vouched, own): (Option<Txid>, Option<Txid>),
+    uncopied: Uncopied,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
@@ -470,7 +494,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
         Some(tail) if newest > confirmed => {
             let listed = listed_tail(&inventory, tail);
             let verdict = match listed {
-                Some(info) => judge_tail((staging, remote), info.key, info.size, own)
+                Some(info) => judge_tail((staging, remote), (info.key, info.size), own, uncopied)
                     .await
                     .map_err(|fault| fail(state, fault))?,
                 // The newest transaction is in a higher level only: nothing
@@ -619,8 +643,8 @@ fn diverged(confirmed: Txid) -> Uploaded {
 /// What a listing's read-back found at the replica's newest level-0 key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TailVerdict {
-    /// Equal to the staged file, or with no usable staged file, a verified
-    /// LTX file naming the key: confirmed.
+    /// Equal to the staged file, or with no usable staged file, what [`Uncopied`] takes:
+    /// confirmed.
     Sound,
     /// Not a whole LTX file naming the key, beside a staged file that is: the
     /// staged file is uploaded over it (nothing could have compacted it).
@@ -635,9 +659,9 @@ enum TailVerdict {
 /// be a whole replica scan.
 async fn judge_tail<L: Role, S: Role>(
     (staging, remote): (&L, &S),
-    key: FileKey,
-    size: u64,
+    (key, size): (FileKey, u64),
     own: Option<Txid>,
+    uncopied: Uncopied,
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
     let staged_key = FileKey::staged(tail);
@@ -648,15 +672,11 @@ async fn judge_tail<L: Role, S: Role>(
         .await
         .map_err(|err| L::fault(&err))?;
     let Some(staged) = page.files.first().filter(|staged| staged.key == staged_key) else {
-        return remote_decodes(remote, &key)
-            .await
-            .map(|()| TailVerdict::Sound);
+        return uncopied.judge(remote, &key).await;
     };
     // Equal ends at the listed size are the same file (D405): the body is not read, so a
-    // snapshot at the tip costs a restart a few hundred bytes, not the database.
-    if size == staged.size
-        && same_ends(staging, remote, (&staged_key, &key), size, Length::Listed).await?
-    {
+    // snapshot at the tip costs a restart one request of a few bytes, not the database.
+    if size == staged.size && same_ends(staging, remote, (&staged_key, &key), size).await? {
         return Ok(TailVerdict::Sound);
     }
     let Some(ours) = staged_verified(staging, &staged_key).await? else {
@@ -666,9 +686,7 @@ async fn judge_tail<L: Role, S: Role>(
         if Some(tail) > own {
             return Err(Fault::RemoteAheadOfLocal);
         }
-        return remote_decodes(remote, &key)
-            .await
-            .map(|()| TailVerdict::Sound);
+        return uncopied.judge(remote, &key).await;
     };
     let Some(theirs) = verified(remote, &key, CHUNK, S::fault).await? else {
         return Ok(TailVerdict::Replace);
@@ -746,19 +764,11 @@ async fn next_page(
     }
 }
 
-/// Whether the replica's object is known to be `size` bytes long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Length {
-    /// A listing showed it at that size.
-    Listed,
-    /// Nothing did: the tail is read one byte longer, and must end there.
-    Unlisted,
-}
-
-/// Whether the staged copy of `key` and the replica's object are the same file, judged by their
-/// ends (`docs/decisions/D405.md`): both `size` bytes long, with sound ends
-/// ([`crate::maintain::sound_ends`]) that are equal, header and tail, trailer and whole-file
-/// checksum among them. Copies that differ only in a body damaged behind equal ends pass (D272).
+/// Whether the staged file `staged_key` and the replica's object `remote_key` are the same file,
+/// judged by their ends (`docs/decisions/D405.md`): the staged copy, `size` bytes long, has sound
+/// ones ([`crate::maintain::sound_ends`]), and the replica's object ends at `size` in the same
+/// bytes, the checksum of the whole file, header included, among them. One request answers both
+/// (`docs/decisions/D766.md`). An object damaged only before those bytes passes (D272).
 ///
 /// # Errors
 /// Either store's fault when a read fails.
@@ -767,33 +777,20 @@ async fn same_ends<L: Role, S: Role>(
     remote: &S,
     (staged_key, remote_key): (&FileKey, &FileKey),
     size: u64,
-    length: Length,
 ) -> Result<bool, Fault> {
-    let Some(ours) = crate::maintain::sound_ends(staging, staged_key, size).await? else {
+    let Some((at, ours)) = crate::maintain::sound_ends(staging, staged_key, size).await? else {
         return Ok(false);
     };
-    let Some(theirs) = crate::maintain::sound_ends(remote, remote_key, size).await? else {
-        return Ok(false);
-    };
-    if ours != theirs {
-        return Ok(false);
-    }
-    if length == Length::Listed {
-        return Ok(true);
-    }
-    // Two bytes asked for from the last one: one comes back when the object ends at `size`.
-    let Some(at) = size.checked_sub(1) else {
-        return Ok(false);
-    };
-    let last = remote
+    let theirs = remote
         .read(remote_key, at, END_PROBE)
         .await
         .map_err(|err| S::fault(&err))?;
-    Ok(last.len() == 1)
+    Ok(theirs == ours)
 }
 
-/// The probe of [`same_ends`] for an unlisted object's end: its last byte and one past it.
-const END_PROBE: ReadLen = ReadLen::or_chunk(2);
+/// The read of [`same_ends`]: a file's last 25 bytes and one past them, which comes back only
+/// when the object goes on.
+const END_PROBE: ReadLen = ReadLen::or_chunk(26);
 
 /// Reads the replica's object through the LTX decoder. It must verify whole and
 /// name exactly `key`; anything else is a corrupt replica.
@@ -1250,15 +1247,9 @@ async fn taken<L: Role, S: Role>(
     };
     // Most often this process's own put, whose answer was lost: equal ends say so without
     // reading a body that may be the whole database (D405).
-    if same_ends(
-        staging,
-        remote,
-        (&staged_key, &dest),
-        file.size,
-        Length::Unlisted,
-    )
-    .await
-    .map_err(relist)?
+    if same_ends(staging, remote, (&staged_key, &dest), file.size)
+        .await
+        .map_err(relist)?
     {
         return Ok(Some(already));
     }
@@ -1291,6 +1282,7 @@ async fn taken<L: Role, S: Role>(
         remote,
         bound,
         (reach.vouched(), own_bound(reach)),
+        Uncopied::Verify,
     )
     .await?;
     reach.listed(listed.state, inventory.newest());

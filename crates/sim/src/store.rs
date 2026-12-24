@@ -85,8 +85,9 @@ pub enum FaultShape {
     /// only.
     CorruptPublish,
     /// The read returns its bytes with the lowest bit of the byte at object
-    /// offset `at` flipped when the range covers it; the stored bytes are
-    /// untouched. `StoreOp::Read` only.
+    /// offset `at` flipped, or of its first byte when it starts past `at` (a
+    /// boot compares a file by its last bytes alone); one that ends before
+    /// `at` is honest. The stored bytes are untouched. `StoreOp::Read` only.
     FlipByteOnRead {
         /// The object offset of the byte.
         at: u64,
@@ -768,8 +769,6 @@ const fn width_slot(kind: BatchKind) -> usize {
     }
 }
 
-/// Flips the byte at object offset `at` when `bytes`, read from `offset`,
-/// holds it; whether it did.
 /// An object held open behind [`Faults`]: each read is judged as a read by range is.
 #[derive(Debug)]
 struct FaultsOpened {
@@ -813,8 +812,10 @@ fn failed_read(state: &Mutex<FaultState>, key: FileKey) {
     lock(state).note_read(key, Saw::FailedRead);
 }
 
+/// Flips the byte at object offset `at` of `bytes`, read from `offset`, or the first of them when
+/// the read starts past `at`; whether it did, which a read that ends before `at` says no to.
 fn flip(bytes: &mut [u8], offset: u64, at: u64) -> bool {
-    let index = at.checked_sub(offset).and_then(|i| usize::try_from(i).ok());
+    let index = usize::try_from(at.saturating_sub(offset)).ok();
     match index.and_then(|i| bytes.get_mut(i)) {
         Some(byte) => {
             *byte ^= 1;

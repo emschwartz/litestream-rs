@@ -186,9 +186,8 @@ fn a_boot_whose_replica_reads_lie_never_writes_a_new_page_size() {
         drawn: true,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(seed, &ops, &opts) {
-        panic!("{failure}");
-    }
+    let report = run_ops(seed, &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(report.reach.get("hold.LyingReads.engine_reads_flipped") > 0);
 }
 
 /// Health tells the truth about a halt: an outage that keeps every upload from landing, held

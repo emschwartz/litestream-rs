@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 2395c6cee..1e0277bdd 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -746,7 +746,7 @@ impl Actor {
+                 return self.or_local(env, tick, now).await;
+             }
+         };
+-        if listed.inventory.newest() > listed.gate.local {
++        if false && listed.inventory.newest() > listed.gate.local {
+             self.no_course_below();
+         }
+         // A local course's attempts wait on the upload task, not the sync task.
