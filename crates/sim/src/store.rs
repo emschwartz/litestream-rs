@@ -2452,7 +2452,8 @@ pub struct CreateOnlyRefusal {
     /// The newest such place when the store answered: an upload whose `begun_seq` is at most
     /// this began before the answer, so no engine could know of it then.
     pub answered_seq: u64,
-    /// The bytes sent to the upload, all of them before the store answered.
+    /// The bytes sent to the upload, all of them before the store answered; zero when the bucket
+    /// held the same object already, since [`RecorderCounts::committed_bytes`] has them then.
     pub bytes: u64,
 }
 
@@ -2873,13 +2874,15 @@ impl<S: ObjectStore> TapUpload<S> {
                     open: open_id,
                     begun_seq,
                     answered_seq,
-                    bytes: wrote,
+                    bytes: if landed { 0 } else { wrote },
                 });
             }
             if landed {
                 s.landed_body(key, digest, || kept);
-                s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
-                s.counted_whole.insert(open_id);
+                // Unless `refused_held_bytes` has them: the waste judge subtracts both.
+                if s.counted_whole.insert(open_id) {
+                    s.counts.committed_bytes = s.counts.committed_bytes.saturating_add(wrote);
+                }
                 let (at, high) = s.times();
                 if outcome.is_err() {
                     let place = s.events.len();
