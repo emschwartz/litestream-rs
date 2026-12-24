@@ -5,7 +5,7 @@
 
 use std::io::ErrorKind;
 
-use lsr_core::{DegradedCause, Did, Event, StopCause, StoreError, StoreOp, Task};
+use lsr_core::{DegradedCause, Did, Event, FinalSnapshot, StopCause, StoreError, StoreOp, Task};
 use lsr_sim::generate::{MetaOp, WalOp};
 use lsr_sim::run::{Condition, Seen, run_ops};
 use lsr_sim::{AfterRestart, ClockLaw, EnvFault, FaultShape, Hold, Op, Opts, Seed, Target};
@@ -356,13 +356,46 @@ fn puts_when_asked_again(seen: &[Seen]) -> usize {
     puts(after_a_cut_drain(seen).take_while(|seen| !matches!(seen, Seen::Oracle)))
 }
 
+/// The same history, then what an operator meets after the drain: a restore, a stop that ends with
+/// a level-9 snapshot, and a restore again. The files the drain sent stand above the short one, so
+/// the first restore of the latest state is refused, and it works from the snapshot on. The
+/// simulator fails any restore that gives other pages than were committed, and any refusal but one
+/// that names a file the store damaged, so what is left to count here is how many were refused.
+fn restores_from_the_next_snapshot_on(seed: u64, mut ops: Vec<Op>, opts: &Opts) {
+    ops.extend([
+        Op::Shutdown,
+        Op::Restore,
+        Op::ShutdownWithSnapshot,
+        Op::Restore,
+    ]);
+    let report = run_ops(Seed::new(seed), &ops, opts).unwrap_or_else(|failure| panic!("{failure}"));
+    assert!(
+        puts_when_asked_again(&report.seen) > 0,
+        "the start after the cut drain sent nothing"
+    );
+    assert!(
+        matches!(report.final_snapshots[..], [FinalSnapshot::Written(_)]),
+        "{:?}",
+        report.final_snapshots
+    );
+    assert!(
+        report.reach.get("check.damaged") > 0,
+        "no restore stopped on the short file"
+    );
+    assert_eq!(
+        report.reach.get("check.latest").saturating_add(1),
+        report.reach.get("check.runs"),
+        "only the restore before the snapshot is refused the latest state"
+    );
+}
+
 /// Nothing can repair the newest file, and the running engine, which read it whole after its
 /// upload failed, sends nothing after it: the drain runs out of its 10 seconds with the later
 /// commits staged. The next start has their files to go on with and reads no more of the short
 /// one than its header, so it sends them and the drain asked again finishes. The short file is the
 /// first snapshot, which no merge reads, so nothing reports it after that
-/// (docs/decisions/D766.md). Before, no start went past the file, and the
-/// commits stayed on the local disk alone.
+/// (docs/decisions/D766.md). The latest state restores again from the next level-9 snapshot on.
+/// Before, no start went past the file, and the commits stayed on the local disk alone.
 #[test]
 fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
     let opts = Opts {
@@ -370,7 +403,7 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
         record: true,
         ..Opts::default()
     };
-    let mut sent = 0;
+    let mut sent = Vec::new();
     for seed in 1..=64 {
         let report = match run_ops(Seed::new(seed), &short_newest_file(true), &opts) {
             Ok(report) => report,
@@ -380,10 +413,11 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
         assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
         let cut = report.cut_drains.iter().any(|cut| cut.staged > 0);
         if cut && !report.remote_damaged.is_empty() && puts_when_asked_again(&report.seen) > 0 {
-            sent += 1;
+            sent.push(seed);
         }
     }
-    assert!(sent > 0, "no start sent the files above the short one");
+    let seed = *(sent.first()).expect("no start sent the files above the short one");
+    restores_from_the_next_snapshot_on(seed, short_newest_file(true), &opts);
 }
 
 /// The staging directory goes with the local copy, so the next start has nothing but the short
@@ -527,7 +561,8 @@ fn a_drain_ends_when_a_higher_file_holds_the_short_newest_file() {
 /// drain runs out of its 10 seconds with a later commit staged above it. The next start reads its
 /// own copy torn twice, drops the staged files from there on, and snapshots the database as
 /// transaction 4. The snapshot holds the later commit, it goes up, and the drain asked again
-/// finishes. Maintenance reports the short file until a level-9 snapshot covers it.
+/// finishes. Maintenance then reports the short file, and the latest state restores again from the
+/// next level-9 snapshot on.
 ///
 /// Before the start compared the two copies by their last bytes alone, it read the replica's
 /// whole and reported `RemoteCorrupt` on every try (docs/decisions/D579.md, D766).
@@ -584,6 +619,7 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
         )
     });
     assert!(reported, "maintenance did not report the short file");
+    restores_from_the_next_snapshot_on(1, ops, &opts);
 }
 
 /// The same short file with its local copy still there is sent again, and the drain ends with
