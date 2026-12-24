@@ -13,7 +13,9 @@
 //!   output's time (its last input's) is usually from the window before, so it
 //!   cannot say the window is closed. The time of this engine's last compaction
 //!   into each level that took every source file is kept instead
-//!   ([`MaintainState::drained_since`]).
+//!   ([`MaintainState::drained_since`]). For the snapshot it is the time the last
+//!   one this engine wrote began: a store clock behind the host's lists it
+//!   before its window.
 //! - The kept restore point. While a task of the actor is degraded, the newest
 //!   transaction the replica held when the degradation began is pinned: the
 //!   files of its restore chain are not deleted, and the rest of the replica
@@ -24,8 +26,8 @@
 //! for that reason; see `retain`.)
 //!
 //! None of it survives a restart. That is safe for backoff (one extra
-//! attempt) and for a closed window (one more compaction in the window the
-//! process starts in).
+//! attempt) and for a closed window (where the listing does not close it too,
+//! one more job in the window the process starts in).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -168,9 +170,12 @@ pub struct MaintainState {
     /// A snapshot built from level-0 files failed: until a restart, the first snapshot is read
     /// from the database, which does not depend on those files.
     seed_refused: bool,
-    /// By level, when this engine last compacted into it everything its sources held
-    /// ([`Self::drained_since`]).
+    /// By level, when this engine last compacted into it everything its sources held; in the
+    /// snapshot's slot, when the last snapshot it wrote began ([`Self::drained_since`]).
     drained: BTreeMap<Level, Timestamp>,
+    /// When the last snapshot job began. A snapshot closes the window it began in, not one a
+    /// long upload ends in: its pages are that old, and so is the header time Go's test reads.
+    snapshot_began: Option<Timestamp>,
 }
 
 impl MaintainState {
@@ -193,11 +198,13 @@ impl MaintainState {
         self.seed_refused
     }
 
-    /// Whether a compaction of this engine closed `level`'s window that began at `start`: one
-    /// that ran at or after `start` and took every source file the level had. Go compacts a
-    /// level once per window, at the window's start (`store.go`, `monitorCompactionLevel`).
-    /// The output's own time cannot say this: it is its last input's, which a compaction at
-    /// the start of a window finds in the window before (`docs/decisions/D242.md`).
+    /// Whether a job of this engine closed `level`'s window that began at `start`: a
+    /// compaction that ran at or after `start` and took every source file the level had, or,
+    /// for [`Level::SNAPSHOT`], a snapshot begun at or after it. Go compacts a level once per
+    /// window, at the window's start (`store.go`, `monitorCompactionLevel`). A listed time
+    /// cannot say this: a compaction's is its last input's, which a compaction at the start of
+    /// a window finds in the window before (`docs/decisions/D242.md`), and a store clock behind
+    /// the host's dates a snapshot before its window (`docs/decisions/D760.md`).
     #[must_use]
     pub(crate) fn drained_since(&self, level: Level, start: Timestamp) -> bool {
         self.drained.get(&level).is_some_and(|at| *at >= start)
@@ -206,6 +213,13 @@ impl MaintainState {
     /// Makes the first snapshot a read of the database.
     pub(crate) const fn refuse_seed(&mut self) {
         self.seed_refused = true;
+    }
+
+    /// Notes that `job` begins at `now`: a snapshot closes the window of that time.
+    pub(crate) const fn begins(&mut self, job: &Job, now: Timestamp) {
+        if let Job::Snapshot(_) = job {
+            self.snapshot_began = Some(now);
+        }
     }
 
     /// Notes how `job` ended at `now`.
@@ -219,11 +233,13 @@ impl MaintainState {
     }
 
     /// Notes how a snapshot job ended at `now`: `None` for a success, else
-    /// the fault it failed with.
+    /// the fault it failed with. A success closes the window the job began in.
     pub fn record_snapshot(&mut self, now: Timestamp, failed: Option<&Fault>) {
         match failed {
             None => {
                 self.retries.remove(&Level::SNAPSHOT);
+                let began = self.snapshot_began.take().unwrap_or(now);
+                self.drained.insert(Level::SNAPSHOT, began);
             }
             Some(fault) => {
                 let hint = if let Fault::StoreThrottled { retry_after } = fault {
