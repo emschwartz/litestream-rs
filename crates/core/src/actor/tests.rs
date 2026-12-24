@@ -2736,6 +2736,7 @@ mod tasks;
 mod vouch;
 mod wal_barrier;
 mod wal_truncated_mid_step;
+mod wall_clock;
 mod witness;
 mod work;
 mod writes_held;
