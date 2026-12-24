@@ -16,7 +16,7 @@ import subprocess
 # and every file under run/ give the verdict (the refusal judge in run/remote_s3.rs, the WAL
 # bound in run/tail.rs), so all of it counts; run/tests are scenarios.
 JUDGE = re.compile(
-    r"^crates/sim/src/(oracle|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
+    r"^crates/sim/src/(oracle|clock|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
     r"needless_snapshot|store|run(?!/tests))\b"
 )
 PLANT = re.compile(r"^docs/planted-bugs(/|\.md$)")
