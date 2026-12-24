@@ -4,6 +4,6 @@ name = "part-refusal-dropped-in-an-idle-tick"
 fix = "claude/refused-unreported-seed"
 package = "lsr-sim"
 tests = [
-    "run::tests::denied_waiting_part::a_refusal_met_at_a_poll_is_reported_in_that_tick",
+    "run::tests::denied_waiting_part::a_tick_that_met_a_refusal_at_its_own_question_is_judged_as_told",
 ]
 unaided = 300

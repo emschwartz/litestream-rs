@@ -140,10 +140,9 @@ fn an_idle_tick_that_polled_the_refused_part_owes_the_report() {
     ));
 }
 
-/// The live engine lands its own refused part when it asks, and reports the refusal in that tick:
-/// an engine that drops the answer ends the tick idle and fails there.
-#[test]
-fn a_refusal_met_at_a_poll_is_reported_in_that_tick() {
+/// A run whose live engine has just landed its own refused part by asking about it. The judge
+/// read that tick and passed it.
+fn refused_at_its_own_question() -> Runner {
     let mut runner = waiting_on_a_level_zero_part();
     let denied = HttpFault::Denied(HttpShape::UploadPart, DenialCode::NoSuchBucket);
     apply(&mut runner, &Op::HttpFault(denied));
@@ -160,6 +159,31 @@ fn a_refusal_met_at_a_poll_is_reported_in_that_tick() {
             break;
         }
     }
+    runner
+}
+
+/// The judge counts the engine's own question as telling it of the refusal, so a tick that ends
+/// idle after it fails. An engine that drops the answer fails here by the judge's word alone: this
+/// test asks nothing else about the report.
+#[test]
+fn a_tick_that_met_a_refusal_at_its_own_question_is_judged_as_told() {
+    let runner = refused_at_its_own_question();
+    let wire = runner.w.remote_raw.wire().expect("the replica on S3");
+    let paths = wire.fired_paths();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let s3 = runner.w.remote_s3.as_ref().expect("the replica on S3");
+    assert!(
+        s3.landing()
+            .expect("sent in parts")
+            .asked_since(&paths[0], 0),
+        "the engine's question was not recorded"
+    );
+}
+
+/// The engine reports the refusal in the tick that asked, and the history ends well.
+#[test]
+fn a_refusal_met_at_a_poll_is_reported_in_that_tick() {
+    let mut runner = refused_at_its_own_question();
     assert_eq!(
         runner.report.reach.get("http_fault.denial_reported"),
         1,
