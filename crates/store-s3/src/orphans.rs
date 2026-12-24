@@ -5,14 +5,18 @@
 //! next `begin_upload`, or by `S3Store::abort_orphans`; a killed process's are found at the
 //! next boot by listing the bucket's open uploads (`remove_scratch`). The list holds at most 64
 //! ids; a 65th pushes the oldest off, and the bucket's `AbortIncompleteMultipartUpload` rule is
-//! the backstop for what falls off. An id whose abort fails goes back, so an outage costs one
-//! request per attempt and never grows the list.
+//! the backstop for what falls off. An id whose abort fails for a reason that may pass goes back,
+//! so an outage costs one request per attempt and never grows the list. A refused one is
+//! forgotten: under a bucket policy with no `s3:AbortMultipartUpload` it would be asked again
+//! before every upload (`docs/s3-permissions.md`).
 
 use futures_util::FutureExt as _;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lsr_core::{FileKey, Level, StoreError, StoreOp, parse_file_name};
+use lsr_core::{
+    Class, FileKey, Level, StoreError, StoreOp, classify as retry_class, parse_file_name,
+};
 
 use crate::classify::{S3Code, invalid_data};
 use crate::config::{Prefix, Provider};
@@ -178,7 +182,8 @@ impl<T: Transport> Inner<T> {
     }
 
     /// Aborts every listed upload, oldest first, and returns how many are settled.
-    /// The first failure stops the pass and keeps that id and the rest listed.
+    /// The first failure stops the pass and keeps the rest listed, and that id with them when
+    /// a later try may succeed.
     pub(crate) async fn abort_orphans(&self) -> Result<usize, StoreError> {
         let start = self.now();
         let mut queue = self.orphans.take();
@@ -189,7 +194,10 @@ impl<T: Transport> Inner<T> {
                 Err(err) => Err(err),
             };
             if let Err(err) = outcome {
-                queue.push_front((key, id));
+                match retry_class(&err) {
+                    Class::Retry | Class::RetryAfter(_) => queue.push_front((key, id)),
+                    Class::Missing | Class::Permanent => {}
+                }
                 self.orphans.restore(queue);
                 return Err(err);
             }

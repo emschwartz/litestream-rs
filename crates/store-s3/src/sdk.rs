@@ -3,7 +3,7 @@
 //!
 //! The store keeps what the SDK does not decide for it: what a status or code means
 //! (`classify`), when a request is sent again (never here: the SDK's retries are off, and
-//! only a part of an upload is repeated, `multipart.rs`), the bounds on a request (the
+//! only the requests of a multipart upload are repeated, `multipart.rs`), the bounds on a request (the
 //! transport's, D235) and the replica's layout. The SDK is configured as Go's SDK is
 //! (litestream#1607): checksums only where an operation requires one, so no
 //! `x-amz-checksum-*` header and no aws-chunked body is ever sent; `Content-MD5` on a

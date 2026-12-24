@@ -1,8 +1,8 @@
 diff --git a/crates/store-s3/src/classify.rs b/crates/store-s3/src/classify.rs
-index 1d6979f3e..659f49e2a 100644
+index 6bb93d56e..e9144ff82 100644
 --- a/crates/store-s3/src/classify.rs
 +++ b/crates/store-s3/src/classify.rs
-@@ -155,9 +155,9 @@ impl S3Code {
+@@ -166,9 +166,9 @@ impl S3Code {
              | Self::AllAccessDisabled
              | Self::KmsKeyUnusable
              | Self::RequestTimeTooSkewed
@@ -14,8 +14,8 @@ index 1d6979f3e..659f49e2a 100644
 +            | Self::NoSuchKey
              | Self::NoSuchUpload
              | Self::SlowDown
-             | Self::InvalidObjectState
-@@ -422,9 +422,9 @@ pub fn classify_transport(op: StoreOp, err: &TransportError) -> StoreError {
+             | Self::RequestTimeout
+@@ -460,9 +460,9 @@ pub fn classify_transport(op: StoreOp, err: &TransportError) -> StoreError {
              op,
              kind: io::ErrorKind::ConnectionRefused,
          },
