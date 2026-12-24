@@ -10,7 +10,7 @@
 //! So the engine runs a tick that asks and ends idle, the part is then landed by hand between
 //! the judge's baseline and its judgement, and the judge is told such a tick again.
 
-use lsr_core::{Event, Next, Tick};
+use lsr_core::{Event, FileKey, Next, Tick};
 use lsr_store_s3::Shape;
 
 use super::denied_job_part::{apply, started};
@@ -37,10 +37,9 @@ fn last_tick_was_idle(runner: &Runner) -> bool {
         .is_some_and(|line| line.contains("event: Idle"))
 }
 
-/// The engine asks a level-0 upload about its part, is told to wait, and ends the tick idle. The
-/// part is refused after that. The tick owes no report; the upload's next poll gives it.
-#[test]
-fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() {
+/// A run whose engine asked a level-0 upload about its one part, was told to wait, and ended the
+/// tick idle.
+fn waiting_on_a_level_zero_part() -> Runner {
     let opts = Opts {
         remote_s3: true,
         // Small enough that every file goes in parts, and one part at a time.
@@ -77,11 +76,15 @@ fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() 
         "no idle tick with a level-0 part on its way: {:#?}",
         runner.report.trace
     );
+    runner
+}
 
+/// The part on its way is refused, in a tick the judge has begun to count.
+fn refuse_the_part(runner: &mut Runner) {
     runner.denials_baseline();
     let denied = HttpFault::Denied(HttpShape::UploadPart, DenialCode::NoSuchBucket);
-    apply(&mut runner, &Op::HttpFault(denied));
-    apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+    apply(runner, &Op::HttpFault(denied));
+    apply(runner, &Op::Parts(PartsOp::Land(0)));
     let wire = runner.w.remote_raw.wire().expect("the replica on S3");
     assert!(
         wire.fired_paths()
@@ -89,13 +92,22 @@ fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() 
             .is_some_and(|path| path.contains("/0000/")),
         "the refused part was not the level-0 file's"
     );
-    let idle = TickEnd::Done(Tick::Ran {
+}
+
+fn judge_an_idle_tick(runner: &mut Runner) -> Result<(), Violation> {
+    runner.judge_denials(&TickEnd::Done(Tick::Ran {
         event: Event::Idle,
         next: Next::Now,
-    });
-    runner
-        .judge_denials(&idle)
-        .unwrap_or_else(|violation| panic!("{violation}"));
+    }))
+}
+
+/// The engine asks a level-0 upload about its part, is told to wait, and ends the tick idle. The
+/// part is refused after that. The tick owes no report; the upload's next poll gives it.
+#[test]
+fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() {
+    let mut runner = waiting_on_a_level_zero_part();
+    refuse_the_part(&mut runner);
+    judge_an_idle_tick(&mut runner).unwrap_or_else(|violation| panic!("{violation}"));
 
     apply(&mut runner, &Op::Tick);
     assert_eq!(
@@ -108,4 +120,22 @@ fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() 
     runner
         .finish()
         .unwrap_or_else(|violation| panic!("{violation}"));
+}
+
+/// The twin: the engine asked that upload again after the refusal, so it was told of it, and
+/// ended the tick idle all the same. The tick owes the report (`docs/decisions/D780.md`).
+#[test]
+fn an_idle_tick_that_polled_the_refused_part_owes_the_report() {
+    let mut runner = waiting_on_a_level_zero_part();
+    refuse_the_part(&mut runner);
+    let sending = (runner.actor.replicated())
+        .and_then(lsr_ltx::Txid::next)
+        .map(FileKey::staged)
+        .expect("a level-0 file after the replica's newest");
+    let s3 = runner.w.remote_s3.as_ref().expect("the replica on S3");
+    s3.landing().expect("sent in parts").note_asked(&sending);
+    assert!(matches!(
+        judge_an_idle_tick(&mut runner),
+        Err(Violation::DenialMisreported { .. })
+    ));
 }

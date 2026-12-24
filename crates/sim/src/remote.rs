@@ -35,6 +35,7 @@
 //!   reached the bucket or was never sent, by the seed; and what the store remembered of
 //!   uploads to abort is gone, so the next boot has only the bucket's listing.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -140,6 +141,9 @@ struct Lands {
     /// The last question landed nothing with a part started.
     landed_none: AtomicBool,
     counts: Mutex<PartCounts>,
+    /// By the file an upload writes, how many provider faults had been met when the engine last
+    /// asked that upload about its parts: the answers it had by then.
+    asked: Mutex<BTreeMap<String, usize>>,
 }
 
 impl Lands {
@@ -176,6 +180,7 @@ impl Landing {
             by_hand: AtomicBool::new(false),
             landed_none: AtomicBool::new(false),
             counts: Mutex::new(PartCounts::default()),
+            asked: Mutex::new(BTreeMap::new()),
         });
         let pick = Arc::clone(&lands);
         // A store that waits for a part lands them one at a time, in the order the seed
@@ -257,6 +262,23 @@ impl Landing {
                 break;
             }
         }
+    }
+
+    /// Notes that the engine asks the upload of `key` about its parts, with every part that has
+    /// landed so far answered.
+    pub(crate) fn note_asked(&self, key: &FileKey) {
+        let met = self.wire.fired().len();
+        let mut asked = (self.lands.asked.lock()).unwrap_or_else(PoisonError::into_inner);
+        asked.insert(key.to_string(), met);
+    }
+
+    /// Whether the engine asked the upload of the file at `path` about its parts after the
+    /// provider fault at `fault`, counted from zero in the order they were met.
+    pub(crate) fn asked_since(&self, path: &str, fault: usize) -> bool {
+        (self.lands.asked.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(key, met)| path.ends_with(key.as_str()) && *met > fault)
     }
 
     fn answered(&self, flight: Result<Flight, &StoreError>) {
@@ -406,9 +428,9 @@ pub enum RemoteBackend {
 pub enum RemoteUpload {
     /// Through `MemStore`.
     Mem(<MemStore as ObjectStore>::Upload),
-    /// Through the S3 store, with its parts' lanes when the run sends in parts. Boxed: the
-    /// S3 upload is several times the size of the other.
-    S3(Box<(S3Upload<WireTransport>, Option<Landing>)>),
+    /// Through the S3 store, with its parts' lanes and the file it writes when the run sends in
+    /// parts. Boxed: the S3 upload is several times the size of the other.
+    S3(Box<(S3Upload<WireTransport>, Option<(Landing, FileKey)>)>),
 }
 
 /// The replica as the harness reads and edits it (module doc).
@@ -1212,7 +1234,10 @@ impl ObjectStore for RemoteBackend {
                 .store
                 .begin_sized_upload(key, created_at, mode, len)
                 .await
-                .map(|upload| RemoteUpload::S3(Box::new((upload, s.landing.clone())))),
+                .map(|upload| {
+                    let landing = s.landing.clone().map(|landing| (landing, *key));
+                    RemoteUpload::S3(Box::new((upload, landing)))
+                }),
         }
     }
 
@@ -1283,11 +1308,12 @@ impl Upload for RemoteUpload {
             Self::Mem(u) => u.flight(rest).await,
             Self::S3(u) => {
                 let (upload, landing) = &mut **u;
-                if let Some(landing) = landing {
+                if let Some((landing, key)) = landing {
                     landing.at_question();
+                    landing.note_asked(key);
                 }
                 let flight = upload.flight(rest).await;
-                if let Some(landing) = landing {
+                if let Some((landing, _)) = landing {
                     landing.answered(flight.as_ref().copied());
                 }
                 flight

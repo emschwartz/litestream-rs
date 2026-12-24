@@ -369,16 +369,23 @@ impl Runner {
             );
         // A part's request is sent while the upload goes on: its refusal reaches the engine when
         // the upload is next polled, which this tick has not done when it ended with the upload
-        // still sending or in another task's step. The refusal stays owed.
+        // still sending or in another task's step, or idle with the part answered after the
+        // upload's last poll (docs/decisions/D780.md). The refusal stays owed.
         if owed.parts_only
             && !failed
             && let TickEnd::Done(Tick::Ran { event, .. }) = ended
-            && polls_no_send(event, owed.part_paths.iter().all(|path| level_zero(path)))
+            && polls_no_send(
+                event,
+                owed.part_paths.iter().all(|path| level_zero(path)),
+                owed.unpolled,
+            )
         {
             self.report
                 .reach
                 .bump(if matches!(event, Event::Sending { .. }) {
                     "http_fault.denial_in_flight"
+                } else if matches!(event, Event::Idle) {
+                    "http_fault.denial_in_flight.idle"
                 } else {
                     "http_fault.denial_in_flight.other_step"
                 });
@@ -589,6 +596,15 @@ impl Runner {
             .filter(|(fault, _)| fault.on() == Shape::UploadPart && crate::remote::refuses(fault))
             .map(|(_, path)| CarriedPart { path: path.clone() })
             .collect();
+        let landing = self.w.remote_s3.as_ref().and_then(|s3| s3.landing());
+        let polled = (new.iter().zip(new_paths).enumerate())
+            .filter(|(_, (fault, _))| {
+                fault.on() == Shape::UploadPart && crate::remote::refuses(fault)
+            })
+            .any(|(at, (_, path))| {
+                let at = self.denials_seen.0.saturating_add(at);
+                landing.is_some_and(|landing| landing.asked_since(path, at))
+            });
         let refusals = denials.len().saturating_add(usize::from(deletes_refused));
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
@@ -620,6 +636,7 @@ impl Runner {
             parts_only,
             part_paths,
             refused_parts,
+            unpolled: !polled,
             sweep: swept,
             refusals,
             masked,
@@ -679,10 +696,12 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
 /// that the refusal has not yet reached the engine (docs/decisions/D340.md,
 /// docs/decisions/D457.md): the send is still going, or the tick's step was a sync, a checkpoint
 /// or a prune, which poll no upload, or maintenance while every part request of the tick was a
-/// level-0 file's (`level_zero_parts`), which only the upload step polls. A maintenance step
+/// level-0 file's (`level_zero_parts`), which only the upload step polls. An idle tick may have
+/// polled every upload, so it is excused only when none of the refused parts' uploads was
+/// polled after its part was answered (`unpolled`, docs/decisions/D780.md). A maintenance step
 /// polls its own job's parts, and the upload step its own: neither is excused here. What an
 /// upload step leaves of a job's parts is [`owed_past_upload_step`]'s to say.
-const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
+const fn polls_no_send(event: &Event, level_zero_parts: bool, unpolled: bool) -> bool {
     match event {
         Event::Sending { .. }
         | Event::Synced { .. }
@@ -691,6 +710,7 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::CheckpointHeldBack { .. }
         | Event::WritesHeld { .. } => true,
         Event::Maintained { .. } => level_zero_parts,
+        Event::Idle => unpolled,
         Event::Degraded { task, .. } => match task {
             Task::Sync | Task::Checkpoint | Task::Prune => true,
             Task::Maintenance => level_zero_parts,
@@ -699,7 +719,6 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         Event::Booted { .. }
         | Event::CounterUncompared { .. }
         | Event::Uploaded(_)
-        | Event::Idle
         | Event::Retrying { .. }
         | Event::Resnapshot(_)
         | Event::Clamped(_)
@@ -1056,6 +1075,9 @@ struct Owed {
     part_paths: Vec<String>,
     /// The refused part requests, each with the file it belonged to.
     refused_parts: Vec<CarriedPart>,
+    /// The engine asked none of those parts' uploads about its parts after the part was
+    /// answered, so it has seen none of the refusals.
+    unpolled: bool,
 }
 
 /// A part refusal carried to a later tick: what it refused, and the request path of the file
@@ -1385,7 +1407,7 @@ mod tests {
             );
         }
         // `polls_no_send` still excuses no upload step by itself.
-        assert!(!polls_no_send(&Event::Uploaded(listed), false));
+        assert!(!polls_no_send(&Event::Uploaded(listed), false, true));
     }
 
     fn degraded(cause: DegradedCause, retries: u32) -> Degraded {
