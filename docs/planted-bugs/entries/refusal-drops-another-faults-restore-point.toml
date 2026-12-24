@@ -1,6 +1,0 @@
-# A create-only refusal that takes the place of another fault's report lets that fault's restore point go before any upload has succeeded.
-name = "refusal-drops-another-faults-restore-point"
-fix = "claude/unguarded-store-pin"
-package = "lsr-core"
-tests = ["a_refusal_after_another_fault_leaves_that_faults_restore_point_kept"]
-unaided_miss = "The loss shows only when retention deletes that restore point's files in the few ticks between the refusal and the next successful upload, and the swarm does not judge which restore point is kept."
