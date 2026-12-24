@@ -94,9 +94,10 @@ impl Actor {
         let FinalSnapshot::Asked { tries } = self.kept.final_snapshot else {
             return None;
         };
-        // A proof kept from the step before is at the file the drain has uploaded since.
+        // A proof kept from the step before is at the file the drain has uploaded since, unless
+        // that file was lost first: its replacement takes the same id, at another position.
         let kept = self.engine.snapshot_proof.take();
-        let stepped = match kept.filter(|proof| Some(proof.position().txid()) == self.staged()) {
+        let stepped = match kept.filter(|proof| self.position() == Some(*proof.position())) {
             Some(proof) => Ok(Stepped::Synced {
                 files: 0,
                 proof: Some(proof),
