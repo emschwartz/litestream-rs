@@ -74,10 +74,10 @@ pub struct Degraded {
     pub retries: u32,
 }
 
-/// Whether the cause is one a task's success does not end: a database page that did not match
-/// (until a frame rewrites it), or a store that cannot make create-only writes (until the
-/// process restarts, D79): every later success is a replacing write.
-const fn outlasts_success(cause: DegradedCause) -> bool {
+/// Whether the cause is one a task's success does not end: a store that cannot make create-only
+/// writes (until the process restarts, D79). It says how every later write is made, not that the
+/// replica may be wrong, so it keeps no restore point (`docs/decisions/D779.md`).
+pub(super) const fn outlasts_success(cause: DegradedCause) -> bool {
     match cause {
         DegradedCause::ConditionalWritesUnsupported => true,
         DegradedCause::StoreDenied
@@ -106,6 +106,9 @@ pub(super) struct Retry {
     /// The degraded state counts its own failures: a maintenance job whose
     /// level keeps the wait clears `attempts` on every failure.
     degraded: Option<Degraded>,
+    /// Whether a cause that a success ends has degraded the task since its last success.
+    /// `degraded` names the newest cause alone, which may be one that keeps no restore point.
+    holds_restore_point: bool,
 }
 
 impl Retry {
@@ -155,6 +158,7 @@ impl Retry {
     /// Marks the task degraded by `cause`; returns when the degradation began,
     /// which a later failure of the same run keeps.
     pub(super) fn degrade(&mut self, cause: DegradedCause, now: Timestamp) -> Timestamp {
+        self.holds_restore_point |= !outlasts_success(cause);
         let since = self.degraded.map_or(now, |was| was.since);
         let counted = self.degraded.map_or(1, |was| was.retries.saturating_add(1));
         self.degraded = Some(Degraded {
@@ -231,6 +235,7 @@ impl Retry {
         {
             *self = Self {
                 degraded: Some(was),
+                holds_restore_point: true,
                 ..Self::default()
             };
             return;
@@ -293,10 +298,11 @@ impl Tasks {
         *self.get_mut(to) = std::mem::take(self.get_mut(from));
     }
 
-    pub(super) fn any_degraded(&self) -> bool {
+    /// Whether retention keeps a restore point for a task that has not recovered.
+    pub(super) fn hold_restore_point(&self) -> bool {
         Task::ALL
             .iter()
-            .any(|task| self.get(*task).degraded().is_some())
+            .any(|task| self.get(*task).holds_restore_point)
     }
 
     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).

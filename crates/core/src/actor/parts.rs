@@ -82,7 +82,8 @@ impl Stop {
 /// The restore point retention keeps while a task is degraded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskRestorePoint {
-    /// No task is degraded, or none has been since the last release.
+    /// No task holds one, or none has since the last release (a store without create-only
+    /// writes degrades a task and holds none, `docs/decisions/D779.md`).
     Free,
     /// The newest transaction the replica held when the first task degraded
     /// (`None`: it held nothing).

@@ -45,6 +45,35 @@ fn a_success_keeps_only_a_missing_create_only_write_and_counts_it_from_one() {
     }
 }
 
+/// A restore point is kept from a fault that a success ends until that success, whatever cause
+/// is reported in between, and never for a store without create-only writes alone.
+#[test]
+fn only_a_cause_that_a_success_ends_holds_a_restore_point() {
+    let mut retry = Retry::default();
+    assert!(!retry.holds_restore_point);
+    retry.degrade(DegradedCause::ConditionalWritesUnsupported, ts(1));
+    assert!(!retry.holds_restore_point);
+    retry.degrade(DegradedCause::StoreDenied, ts(2));
+    assert!(retry.holds_restore_point);
+    retry.degrade(DegradedCause::ConditionalWritesUnsupported, ts(3));
+    assert!(retry.holds_restore_point, "no success came between");
+    retry.succeed();
+    assert!(!retry.holds_restore_point);
+    assert!(retry.degraded().is_some(), "the cause stands");
+}
+
+/// A regression outlasts a success, and so does the restore point kept for it: a listing that
+/// shows the replica whole ends both.
+#[test]
+fn a_regression_holds_its_restore_point_until_a_listing_ends_it() {
+    let mut retry = Retry::default();
+    retry.degrade(DegradedCause::RemoteRegressed, ts(1));
+    retry.succeed();
+    assert!(retry.holds_restore_point);
+    retry.listing_confirms();
+    assert!(!retry.holds_restore_point);
+}
+
 /// A maintenance job whose level keeps its own wait clears the task's wait
 /// and count, so the other levels run, and leaves its degraded state.
 #[test]

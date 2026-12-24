@@ -54,7 +54,7 @@ A level is merged when its window has passed and the level below holds files abo
 
 A snapshot is a level-9 file holding every page. One is taken on the schedule, and whenever the replicator cannot prove the WAL continues from what it last replicated: a first sync, a deleted or restarted WAL, a `VACUUM`, a database that went backwards. Each snapshot records its cause.
 
-Deletes are a separate job. By default a level-0 file is deleted 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept.
+Deletes are a separate job. By default a level-0 file is deleted 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept. A store without create-only writes is reported as degraded for as long as the process runs, and keeps none.
 
 ## Restore
 
