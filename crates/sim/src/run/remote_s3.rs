@@ -1300,6 +1300,18 @@ mod tests {
         assert!(!says_nothing_of_requests(DegradedCause::StoreRefused));
     }
 
+    /// An upload step polls only the upload task's send, so a maintenance job's part refused
+    /// while such a step listed the replica has not reached the engine: the tick owes no report
+    /// of it, as `docs/decisions/D752.md` has it for a step that published.
+    #[test]
+    fn a_listing_upload_step_does_not_poll_a_maintenance_part() {
+        let listed = Event::Uploaded(lsr_core::Did::Listed { newest: None });
+        // Not every part request of the tick was a level-0 file's: a maintenance job sent one.
+        assert!(polls_no_send(&listed, false));
+        // The step's own level-0 parts are still judged in the tick.
+        assert!(!polls_no_send(&listed, true));
+    }
+
     fn degraded(cause: DegradedCause, retries: u32) -> Degraded {
         Degraded {
             cause,
