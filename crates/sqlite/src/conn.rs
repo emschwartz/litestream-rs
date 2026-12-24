@@ -258,6 +258,15 @@ impl Sqlite {
         })
     }
 
+    /// Ends the read transaction, if one is held, so that SQLite can restart the WAL. For a
+    /// replicator that replicates nothing more; a later read takes it again, in a new epoch.
+    ///
+    /// # Errors
+    /// The ROLLBACK's.
+    pub fn end_read(&self) -> Result<(), SourceError> {
+        self.lock().end_read()
+    }
+
     /// The write-ahead log's path, for tests that copy or inspect it.
     #[must_use]
     pub fn wal_path(&self) -> PathBuf {

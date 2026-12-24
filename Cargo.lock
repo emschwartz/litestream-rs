@@ -1706,6 +1706,7 @@ dependencies = [
  "lsr-core",
  "lsr-ltx",
  "lsr-wal",
+ "rustix",
  "tempfile",
 ]
 

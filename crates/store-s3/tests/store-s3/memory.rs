@@ -674,10 +674,23 @@ fn a_restore_through_a_window_of_spans_holds_the_window() {
     );
 }
 
+/// Blocks of [`heap::LARGE_BLOCK`] or more that a ranged read may allocate on the calling
+/// thread. That thread polls `range_body`, and the body it sizes once is one such block. The
+/// client's read buffer belongs to its connection task, on a runtime worker, and the pieces
+/// handed over are at most 16 KiB, so neither is in this count; the other two are slack. A body
+/// grown from empty by such pieces doubles its capacity, so it is a block at every size from
+/// under 512 KiB to 12 MiB or more: at least six.
+const RANGED_READ_BLOCKS: usize = 3;
+
 /// A ranged read of 12 MiB (a compaction's replica reads are a mebibyte; the largest a
-/// `ReadLen` allows is 16): the response body is held once, at its length. A body copied out of
-/// the response, or read into a buffer grown from empty (16 MiB of capacity and an 8 MiB block
-/// beside it while it grows), is over the bound.
+/// `ReadLen` allows is 16): the response body is held once, at its length, in a buffer
+/// allocated once.
+///
+/// Two gates, because the counting allocator takes a `realloc` as its change in size, never as
+/// the old block and the new together. The bytes catch a body copied out of the response. They
+/// miss some bodies grown from empty, whose peak is then only the last capacity: anywhere from
+/// 12 MiB to 24 MiB by the sizes of the first pieces the client hands over (8 KiB and then
+/// 16 KiB pieces end at exactly 12 MiB). The count of large blocks catches that at any sizes.
 #[test]
 fn a_ranged_read_through_the_real_client_holds_its_body_once() {
     let fake = fake();
@@ -690,9 +703,25 @@ fn a_ranged_read_through_the_real_client_holds_its_body_once() {
     );
     let store = store_on(serve(&fake), PartSize::MIN.get().try_into().unwrap(), 5);
     let want = lsr_core::ReadLen::new(u32::try_from(len).unwrap()).unwrap();
-    let (read, peak) = process_peak_of(|| block_on(store.read(&key, 0, want)));
+    let ((read, peak), large) =
+        large_allocs_of(|| process_peak_of(|| block_on(store.read(&key, 0, want))));
     assert_eq!(read.unwrap().len(), len);
-    eprintln!("ranged read of {} KiB: {} KiB", len >> 10, peak.extra >> 10);
+    eprintln!(
+        "ranged read of {} KiB: {} KiB, {large} large blocks",
+        len >> 10,
+        peak.extra >> 10
+    );
+    assert!(
+        large >= 1,
+        "the gate saw no large block: the body is no longer allocated on the calling thread"
+    );
+    // Before the bytes, so that a grown buffer fails for this reason at every piece size.
+    assert!(
+        large <= RANGED_READ_BLOCKS,
+        "a read of {len} bytes allocated {large} blocks of {} KiB or more: the body is \
+         allocated once, at its length",
+        heap::LARGE_BLOCK >> 10
+    );
     assert!(
         peak.extra <= len + RESTORE_MARGIN,
         "a read of {len} bytes held {}",

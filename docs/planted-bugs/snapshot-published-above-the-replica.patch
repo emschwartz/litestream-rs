@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/snapshot.rs b/crates/core/src/snapshot.rs
+index 64ef2e994..73f3d6f1b 100644
+--- a/crates/core/src/snapshot.rs
++++ b/crates/core/src/snapshot.rs
+@@ -235,7 +235,7 @@ impl Snapshotting {
+     /// transaction. Published then, it would be the replica's newest file: a boot after a crash
+     /// takes everything up to that end for uploaded, and never sends the staged files below it.
+     pub(crate) fn held(&self, confirmed: Option<Txid>) -> bool {
+-        self.whole() && confirmed < Some(self.key.range().max())
++        self.whole() && confirmed.is_none()
+     }
+ 
+     /// Hands the replica the next `budget` bytes of the file, never more, and commits it

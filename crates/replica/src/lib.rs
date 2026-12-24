@@ -73,7 +73,8 @@
 //!
 //! [`restore`], [`verify`] and [`restore_if_missing`] are free functions over the same
 //! `Arc<dyn DynStore>`, never methods on the replicator: restoring over a live database must
-//! not look easy.
+//! not look easy. A restore retries a failed store request as `lsr restore` does
+//! (`docs/decisions/D764.md`); [`verify`] and [`trust_local`] send each request once.
 //!
 //! A scheduled verify (`Config::verify_interval`, off by default as in Go) restores the
 //! transaction the replica holds and compares it with the live database at that transaction.
@@ -192,11 +193,13 @@ pub use replicator::{Ready, Replicator, StartOptions, StopFuture};
 pub use restore::{
     IfMissing, Restore, record_trust, restore, restore_if_missing, trust_local, verify,
 };
+#[doc(hidden)]
+pub use restore::{RESTORE_LISTING_BUDGET, retried_for_restore};
 #[cfg(feature = "testing")]
 pub use runtime::FakeClockHandle;
 pub use runtime::{CALLER_SLICE, Park, Runtime};
 #[doc(hidden)]
-pub use runtime::{OsEntropy, lock};
+pub use runtime::{OsEntropy, ThreadSleeper, lock};
 pub use store::{BoxFuture, DynStore, DynUpload};
 
 pub use lsr_core::{

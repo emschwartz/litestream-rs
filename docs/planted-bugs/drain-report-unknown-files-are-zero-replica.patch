@@ -1,12 +1,10 @@
 --- a/crates/replica/src/thread.rs
 +++ b/crates/replica/src/thread.rs
-@@ -975,7 +975,8 @@
-         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-         let staged = self
-             .tokio
--            .block_on(staged_past(&self.staging, confirmed, |_| ()));
-+            .block_on(staged_past(&self.staging, confirmed, |_| ()))
-+            .or(Some(0));
+@@ -1006,6 +1006,7 @@ impl Worker {
+             self.shared.staged_listings.fetch_add(1, Ordering::Relaxed);
+             self.tokio
+                 .block_on(staged_past(&self.staging, confirmed, |_| ()))
++                .or(Some(0))
+         });
          Unfinished {
              unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
-             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),

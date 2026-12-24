@@ -205,6 +205,35 @@ fn bytes_refused_for_a_key_the_recorder_never_saw_land_stay_wasted() {
     assert_eq!(log.counts().refused_held_bytes, 0);
 }
 
+/// A snapshot's writer may still read the database until its upload holds the whole file, and
+/// not after: a commit that waits is no reason for a WAL that grows. A level-0 upload never is.
+#[test]
+fn a_snapshot_is_part_way_until_its_upload_holds_the_whole_file() {
+    let recorder = Recorder::new(MemStore::new());
+    let log = recorder.log();
+    let bytes = ltx(1, 3, 1, 7, None);
+    let begin = |level| {
+        block_on(recorder.begin_upload(
+            &fkey(level, 1, 3),
+            Timestamp::from_unix_millis(5),
+            WriteMode::Replace,
+        ))
+        .unwrap()
+    };
+    let _level_zero = begin(0);
+    assert!(!log.snapshot_part_way());
+    let mut snapshot = begin(9);
+    assert!(log.snapshot_part_way());
+    let (last, before) = bytes.split_last().unwrap();
+    for byte in before {
+        block_on(snapshot.write(&[*byte])).unwrap();
+        assert!(log.snapshot_part_way());
+    }
+    block_on(snapshot.write(&[*last])).unwrap();
+    assert!(!log.snapshot_part_way());
+    assert_eq!(log.open_written().len(), 2, "its commit is still to come");
+}
+
 /// One size-mismatch level-0 upload through `faults`: the bytes sent and what
 /// the commit acknowledged.
 fn short_write(faults: &Faults<MemStore>, mode: WriteMode) -> (Vec<u8>, FileInfo) {

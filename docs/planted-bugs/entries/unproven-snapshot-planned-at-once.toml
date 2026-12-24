@@ -1,0 +1,9 @@
+# A snapshot whose own sync step gave no proof is planned again at maintenance's next turn, and
+# each plan is a listing of the whole replica (docs/decisions/D757.md).
+name = "unproven-snapshot-planned-at-once"
+fix = "claude/snapshot-under-writes"
+package = "lsr-core"
+tests = [
+    "actor::tests::steady::a_snapshot_whose_steps_prove_nothing_is_not_planned_at_every_turn",
+]
+unaided_miss = "Not measured. It costs listings and changes no restored page; only the named test counts them."
