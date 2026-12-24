@@ -329,6 +329,37 @@ fn part_way(rig: &mut Rig, actor: &mut Actor) {
     panic!("the snapshot never began");
 }
 
+/// A snapshot closes the window it began in: one begun before midnight and finished after it
+/// leaves the new day to that day's snapshot.
+#[test]
+fn a_snapshot_that_ends_in_the_next_window_leaves_that_window_open() {
+    const MIDNIGHT: i64 = 86_400_000;
+    let (mut rig, mut actor) = before_a_long_snapshot();
+    // The levels' merges, sliced too, come first.
+    for _ in 0..500 {
+        rig.tick(&mut actor, MIDNIGHT - 1);
+        if actor.engine.slicing().is_some_and(Sliced::reads_database) {
+            break;
+        }
+    }
+    assert!(actor.engine.slicing().is_some_and(Sliced::reads_database));
+    for _ in 0..500 {
+        if newest(&rig, Level::SNAPSHOT).is_some() {
+            break;
+        }
+        rig.tick(&mut actor, MIDNIGHT + 1);
+    }
+    let began = newest(&rig, Level::SNAPSHOT).expect("the snapshot was never written");
+    rig.wal
+        .append_tx(&[(pg(PAGES), vec![0x42; PS.bytes()])], nz(PAGES));
+    rig.follow(&mut actor, MIDNIGHT + 60_000, 200);
+    let next = Rig::files(&rig.remote, Level::SNAPSHOT)
+        .into_iter()
+        .find(|file| file.key.range().max().get() > began)
+        .expect("no snapshot for the new day");
+    assert!(next.listed_at().at() < ts(2 * MIDNIGHT), "{next:?}");
+}
+
 /// No checkpoint of the engine's runs under a snapshot part-way, however much it is owed: it
 /// would end the read transaction the snapshot reads under. It runs once the snapshot is
 /// published.

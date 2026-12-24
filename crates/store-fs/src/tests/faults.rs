@@ -1,6 +1,9 @@
-//! Each filesystem call the store tolerates one error kind from (a file already gone, a
-//! directory already made, a hard link the filesystem cannot make), failed with that kind and
-//! with one it must not tolerate: the first is absorbed, the second reaches the caller.
+//! Each filesystem call the store tolerates an error from (a file already gone, a directory
+//! already made, a hard link the filesystem cannot make), failed with that error and with one
+//! it must not tolerate: the first is absorbed, the second reaches the caller. The errors are
+//! the errno the kernel answers with, since more than one errno shares an `io::ErrorKind`.
+
+use rustix::io::Errno;
 
 use super::*;
 
@@ -16,17 +19,17 @@ enum Op {
     CreateNew,
 }
 
-/// The real filesystem, with every call of `op` failing with `kind`.
+/// The real filesystem, with every call of `op` failing with `errno`.
 #[derive(Clone, Copy, Debug)]
 struct Faulty {
     op: Op,
-    kind: io::ErrorKind,
+    errno: Errno,
 }
 
 impl Faulty {
     fn check(self, op: Op) -> io::Result<()> {
         if self.op == op {
-            return Err(self.kind.into());
+            return Err(self.errno.into());
         }
         Ok(())
     }
@@ -83,7 +86,7 @@ impl Fs for Faulty {
     }
 }
 
-const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
+const DENIED: Errno = Errno::ACCESS;
 
 /// Commits `key` through a store on the real filesystem.
 fn put(root: &Path, key: FileKey) {
@@ -98,9 +101,9 @@ fn put(root: &Path, key: FileKey) {
     });
 }
 
-/// A store on `root` whose `op` fails with `kind`.
-fn faulty(root: &Path, op: Op, kind: io::ErrorKind) -> FsStore<Faulty> {
-    FsStore::with_fs(root, Faulty { op, kind })
+/// A store on `root` whose `op` fails with `errno`.
+fn faulty(root: &Path, op: Op, errno: Errno) -> FsStore<Faulty> {
+    FsStore::with_fs(root, Faulty { op, errno })
 }
 
 /// Starts an upload of `key` on `store`, leaving its scratch file.
@@ -114,12 +117,12 @@ fn a_missing_directory_already_made_is_fine_and_a_refused_one_is_not() {
     let path = dir.path().join("a/b");
     let made = Faulty {
         op: Op::CreateDir,
-        kind: io::ErrorKind::AlreadyExists,
+        errno: Errno::EXIST,
     };
     create_dirs_durably(&made, &path, &mut |_| Ok(())).unwrap();
     let denied = Faulty {
         op: Op::CreateDir,
-        kind: DENIED,
+        errno: DENIED,
     };
     create_dirs_durably(&denied, &path, &mut |_| Ok(())).unwrap_err();
 }
@@ -129,17 +132,11 @@ fn a_listing_absorbs_only_a_gone_level_or_a_gone_file() {
     let dir = tempfile::tempdir().unwrap();
     put(dir.path(), key(0, 1, 1));
     let list =
-        |op, kind| block_on(faulty(dir.path(), op, kind).list(Level::ZERO, None, PageLimit::MAX));
-    assert_eq!(
-        list(Op::ReadDir, io::ErrorKind::NotFound).unwrap().files,
-        vec![]
-    );
+        |op, errno| block_on(faulty(dir.path(), op, errno).list(Level::ZERO, None, PageLimit::MAX));
+    assert_eq!(list(Op::ReadDir, Errno::NOENT).unwrap().files, vec![]);
     list(Op::ReadDir, DENIED).unwrap_err();
     // A file deleted between the directory read and its stat is gone, not an error.
-    assert_eq!(
-        list(Op::Metadata, io::ErrorKind::NotFound).unwrap().files,
-        vec![]
-    );
+    assert_eq!(list(Op::Metadata, Errno::NOENT).unwrap().files, vec![]);
     list(Op::Metadata, DENIED).unwrap_err();
 }
 
@@ -147,7 +144,7 @@ fn a_listing_absorbs_only_a_gone_level_or_a_gone_file() {
 fn a_taken_scratch_name_is_skipped_and_a_refused_one_ends_the_upload() {
     let dir = tempfile::tempdir().unwrap();
     let taken = begun(
-        &faulty(dir.path(), Op::CreateNew, io::ErrorKind::AlreadyExists),
+        &faulty(dir.path(), Op::CreateNew, Errno::EXIST),
         key(0, 1, 1),
     );
     assert!(
@@ -166,32 +163,34 @@ fn removing_scratch_absorbs_only_what_is_already_gone() {
     let dir = tempfile::tempdir().unwrap();
     // The level directory is made and the dropped upload leaves its scratch file behind.
     drop(begun(&faulty(dir.path(), Op::HardLink, DENIED), key(0, 1, 1)).unwrap());
-    let remove = |op, kind| block_on(faulty(dir.path(), op, kind).remove_scratch());
+    let remove = |op, errno| block_on(faulty(dir.path(), op, errno).remove_scratch());
     remove(Op::ReadDir, DENIED).unwrap_err();
-    assert_eq!(remove(Op::RemoveFile, io::ErrorKind::NotFound), Ok(0));
+    assert_eq!(remove(Op::RemoveFile, Errno::NOENT), Ok(0));
     remove(Op::RemoveFile, DENIED).unwrap_err();
 }
 
 #[test]
 fn a_delete_absorbs_only_a_file_or_directory_already_gone() {
-    for (op, kind, ok) in [
-        (Op::RemoveFile, io::ErrorKind::NotFound, true),
+    for (op, errno, ok) in [
+        (Op::RemoveFile, Errno::NOENT, true),
         (Op::RemoveFile, DENIED, false),
-        (Op::SyncDir, io::ErrorKind::NotFound, true),
+        (Op::SyncDir, Errno::NOENT, true),
         (Op::SyncDir, DENIED, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), key(0, 1, 1));
-        let got = block_on(faulty(dir.path(), op, kind).delete(&[key(0, 1, 1)]));
-        assert_eq!(got.is_ok(), ok, "{op:?} {kind:?}: {got:?}");
+        let got = block_on(faulty(dir.path(), op, errno).delete(&[key(0, 1, 1)]));
+        assert_eq!(got.is_ok(), ok, "{op:?} {errno:?}: {got:?}");
     }
 }
 
+/// A create-only commit publishes by rename only where `link` says the filesystem has no hard
+/// links, whichever errno says it. A taken name is refused first.
 #[test]
 fn a_create_only_commit_tells_a_taken_key_from_a_filesystem_without_links() {
-    let commit = |kind| {
+    let commit = |errno| {
         let dir = tempfile::tempdir().unwrap();
-        let store = faulty(dir.path(), Op::HardLink, kind);
+        let store = faulty(dir.path(), Op::HardLink, errno);
         let result = block_on(async {
             let mut up = begun(&store, key(0, 1, 1)).unwrap();
             up.write(b"data").await.unwrap();
@@ -200,30 +199,36 @@ fn a_create_only_commit_tells_a_taken_key_from_a_filesystem_without_links() {
         let published = fs::read(store.file_path(&key(0, 1, 1))).ok();
         (result, published)
     };
-    let (taken, _) = commit(io::ErrorKind::AlreadyExists);
+    let (taken, _) = commit(Errno::EXIST);
     assert!(
         matches!(taken, Err(StoreError::AlreadyExists { .. })),
         "{taken:?}"
     );
-    // Without hard links the commit falls back to a rename, which still publishes.
-    let (renamed, published) = commit(io::ErrorKind::Unsupported);
-    assert!(renamed.is_ok(), "{renamed:?}");
-    assert_eq!(published.as_deref(), Some(&b"data"[..]));
-    let (denied, published) = commit(DENIED);
-    assert!(
-        matches!(denied, Err(ref err) if !matches!(err, StoreError::AlreadyExists { .. })),
-        "{denied:?}"
-    );
-    assert_eq!(published, None);
+    // Linux answers EPERM for a filesystem with no link operation (exFAT, vfat, many FUSE
+    // and network mounts), macOS ENOTSUP; some drivers answer the other two.
+    for errno in [Errno::PERM, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+        let (renamed, published) = commit(errno);
+        assert!(renamed.is_ok(), "{errno:?}: {renamed:?}");
+        assert_eq!(published.as_deref(), Some(&b"data"[..]), "{errno:?}");
+    }
+    // A directory this process may not write, and faults that say nothing about links.
+    for errno in [DENIED, Errno::IO, Errno::NOSPC] {
+        let (failed, published) = commit(errno);
+        assert!(
+            matches!(failed, Err(ref err) if !matches!(err, StoreError::AlreadyExists { .. })),
+            "{errno:?}: {failed:?}"
+        );
+        assert_eq!(published, None, "{errno:?}");
+    }
 }
 
 #[test]
 fn an_abort_absorbs_only_a_scratch_file_already_gone() {
-    let abort = |kind| {
+    let abort = |errno| {
         let dir = tempfile::tempdir().unwrap();
-        let store = faulty(dir.path(), Op::RemoveFile, kind);
+        let store = faulty(dir.path(), Op::RemoveFile, errno);
         block_on(begun(&store, key(0, 1, 1)).unwrap().abort())
     };
-    assert_eq!(abort(io::ErrorKind::NotFound), Ok(()));
+    assert_eq!(abort(Errno::NOENT), Ok(()));
     abort(DENIED).unwrap_err();
 }

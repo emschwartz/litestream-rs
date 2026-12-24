@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
-index 1468b8e78..a11948e9d 100644
+index 52448dd1d..3802c35f2 100644
 --- a/crates/core/src/maintain/short.rs
 +++ b/crates/core/src/maintain/short.rs
-@@ -424,7 +424,6 @@ impl Remembered {
+@@ -425,7 +425,6 @@ impl Remembered {
          self.snapshot
-             .is_some_and(|info| created_after(&info, start))
+             .is_some_and(|newest| snapshot_closed(state, &newest, start))
              .then_some(next)
 -            .or_else(|| state.backing_off_until(Level::SNAPSHOT, now))
      }

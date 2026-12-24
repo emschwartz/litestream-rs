@@ -754,3 +754,22 @@ fn a_failed_write_of_a_files_last_run_is_reported_as_a_page_write() {
         "{err}"
     );
 }
+
+/// The second directory has a name no file system takes: the first, already made, goes again.
+#[test]
+fn a_directory_that_cannot_be_made_leaves_none_of_the_path_behind() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("new").join("x".repeat(300)).join("db");
+    create_parents(&target).unwrap_err();
+    assert_eq!(names(&dir), BTreeSet::new());
+}
+
+/// A directory that is there by the time it is made, as `new/..` is once `new` is, is taken
+/// as it is, as Go's `MkdirAll` takes it, and is not this restore's to remove.
+#[test]
+fn a_directory_that_is_already_there_when_made_is_taken_as_it_is() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("new/../new/db");
+    let created = create_parents(&target).unwrap();
+    assert_eq!(created, [dir.path().join("new")]);
+}

@@ -885,7 +885,8 @@ fn a_ready_snapshot_goes_before_any_delete() {
     let mut files = ladder();
     files.push(file(0, 31, 31, created_at_of(31)));
     files.push(file(1, 31, 31, created_at_of(31)));
-    let now = at(created_at_of(31));
+    // The day after the newest snapshot's window.
+    let now = at(created_at_of(36));
     let got = due(&inv(files), now, &one_level(), None);
     assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
 }

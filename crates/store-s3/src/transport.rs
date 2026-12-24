@@ -427,7 +427,7 @@ pub trait Transport: Send + Sync + 'static {
         Box::pin(async move { self.send(request.into_buffered().await?).await })
     }
 
-    /// Waits `wait`, between a part's attempts (`multipart.rs`). The default waits for
+    /// Waits `wait`, between the attempts of a multipart upload's request (`multipart.rs`). The default waits for
     /// nothing, so the in-memory and fault-injecting transports stay deterministic and a test
     /// records the waits instead; the socket client sleeps on its runtime's timer.
     fn pause(&self, wait: Duration) -> BoxFuture<'_, ()> {

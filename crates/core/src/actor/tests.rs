@@ -2723,6 +2723,7 @@ mod second_writer;
 mod sliced;
 mod sliced_compaction;
 mod sliced_snapshot;
+mod snapshot_window;
 mod stamp;
 mod sync_forced;
 mod tasks;

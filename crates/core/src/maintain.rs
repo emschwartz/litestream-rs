@@ -82,7 +82,11 @@
 //! delete and reports no hold, and the wait is the schedule's alone.
 //!
 //! The snapshot is written by the actor's loop, which owns the database position;
-//! [`SnapshotJob`] only says when. Compaction never deletes its inputs, so a
+//! [`SnapshotJob`] only says when: at once on a replica with none, else once a window
+//! when the position is past the newest one. Unlike a level's, its window counts a
+//! file listed at the start as inside it, and this engine's memory of the snapshot it
+//! last wrote closes the window too, which a store clock behind the host's cannot undo
+//! (`docs/decisions/D760.md`). Compaction never deletes its inputs, so a
 //! crash at any point leaves a replica that restores: the inputs are still
 //! there and the output is either visible or absent. Deletion is a separate
 //! [`DeleteJob`], built by retention.
@@ -878,7 +882,7 @@ fn plan_snapshot(
         return Step::Idle;
     }
     let (start, next) = next_window(now, config.snapshot_interval());
-    if created_after(snap, start) {
+    if snapshot_closed(state, snap, start) {
         return Step::Wait(next);
     }
     Step::Run(Job::Snapshot(SnapshotJob {
@@ -898,6 +902,15 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
     run.first().filter(|first| is_snapshot_start(first))?;
     let inputs = CompactionInputs::new(run).ok()?;
     (Some(inputs.range().max()) >= inventory.newest()).then_some(inputs)
+}
+
+/// Whether the snapshot window that began at `start` is closed: this engine wrote a snapshot
+/// that began in it ([`MaintainState::drained_since`]), or the newest one is listed inside it.
+/// The start is inside: S3 lists whole seconds, so a snapshot begun in a window's first second
+/// is listed at the start itself. A level's window is Go's strict test ([`created_after`]),
+/// where a second compaction takes only what the first left.
+fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Timestamp) -> bool {
+    state.drained_since(Level::SNAPSHOT, start) || newest.listed_at().at() >= start
 }
 
 /// Whether the listing dates the file after `start`.

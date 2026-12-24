@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index 5d0c50ab1..53a69ddea 100644
+index f0778c191..26d51f682 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -874,11 +874,8 @@ fn plan_snapshot(
+@@ -878,11 +878,8 @@ fn plan_snapshot(
          }));
      };
      let after = snap.key.range().max();
@@ -10,21 +10,21 @@ index 5d0c50ab1..53a69ddea 100644
 -        return Step::Idle;
 -    }
      let (start, next) = next_window(now, config.snapshot_interval());
--    if created_after(snap, start) {
-+    if created_after(snap, start) && pos > after {
+-    if snapshot_closed(state, snap, start) {
++    if snapshot_closed(state, snap, start) && pos > after {
          return Step::Wait(next);
      }
      Step::Run(Job::Snapshot(SnapshotJob {
 diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
-index 1468b8e78..88824ad7d 100644
+index 52448dd1d..ac0109346 100644
 --- a/crates/core/src/maintain/short.rs
 +++ b/crates/core/src/maintain/short.rs
-@@ -422,7 +422,7 @@ impl Remembered {
+@@ -423,7 +423,7 @@ impl Remembered {
      ) -> Option<Timestamp> {
          let (start, next) = next_window(now, config.snapshot_interval());
          self.snapshot
--            .is_some_and(|info| created_after(&info, start))
-+            .is_some_and(|info| created_after(&info, start) && info.key.range().max() < lsr_ltx::Txid::MIN)
+-            .is_some_and(|newest| snapshot_closed(state, &newest, start))
++            .is_some_and(|newest| snapshot_closed(state, &newest, start) && newest.key.range().max() < lsr_ltx::Txid::MIN)
              .then_some(next)
              .or_else(|| state.backing_off_until(Level::SNAPSHOT, now))
      }

@@ -5,7 +5,7 @@
 //! does not answer yet open a store that asks again with each request, logged and reported
 //! by health, as Go's SDK fetches them per request); with
 //! `-restore-if-db-not-exists` (or the key) and no file, restore the newest state,
-//! a replica with no files being Go's "no backup found, starting fresh"; then
+//! once, a replica with no files being Go's "no backup found, starting fresh"; then
 //! `Replicator::start`, which returns once the read transaction pins the
 //! WAL; the log sink goes in with it, before the thread runs, so no boot line is lost. A
 //! database that fails any of these is logged and left out; the others keep
@@ -299,13 +299,16 @@ impl Daemon {
         slot
     }
 
-    /// Starts one database if its file exists; `first` logs the wait the first time.
+    /// Starts one database if its file exists; the `first` attempt restores a missing one that
+    /// asks for it, and logs the wait.
     fn try_start(&self, slot: &Slot, first: bool) -> Result<Entry, Failure> {
         let path = slot.plan.path();
         let Some(store) = &slot.store else {
             return Ok(Entry::Failed);
         };
-        if slot.restore && !exists(path) {
+        // On the first attempt only, as Go restores once before it builds the databases: a
+        // replica that answered empty is not asked again while the database waits.
+        if first && slot.restore && !exists(path) {
             self.restore(path, store, slot.plan.config())?;
         }
         if !exists(path) {
@@ -856,6 +859,45 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A replica that answered empty is not asked again while its database waits to be made:
+    /// Go restores once, before it builds the databases.
+    #[test]
+    fn a_waiting_database_is_restored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = Lines::default();
+        let text = format!(
+            "dbs:\n  - path: {root}/app.db\n    restore-if-db-not-exists: true\n    replica:\n      \
+             path: {root}/replica\n",
+            root = dir.path().display()
+        );
+        let loaded = GoConfig::parse(&text, Expand::Off, &ProcessEnv).unwrap();
+        let plan = lsr_config::plan(&loaded.config, &ProcessEnv).unwrap();
+        let log = Arc::new(Logger::to(
+            lsr_config::LogLevel::Info,
+            lsr_config::LogFormat::Text,
+            Runtime::system().clock,
+            Box::new(lines.clone()),
+        ));
+        let daemon = Daemon::start(
+            &plan,
+            false,
+            log,
+            Started::default(),
+            Board::default(),
+            Mode::Serving,
+            IfReplicationStops::Report,
+        );
+        // The first restore is done: any listing from here on is a retry's.
+        let store = lsr_core::MemStore::new();
+        lock(&daemon.slots).first_mut().unwrap().store = Some(Arc::new(store.clone()));
+        for _ in 0..3 {
+            assert!(daemon.retry_waiting(), "no file yet: still waiting");
+        }
+        assert_eq!(store.list_calls(), 0, "a retry listed the replica");
+        let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.matches("no backup found").count(), 1, "{out}");
     }
 
     /// An S3 replica logs the most memory one buffered upload may hold, so a large part size
