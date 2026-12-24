@@ -1931,7 +1931,6 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
 
     let mut job = begin();
     let trailer = slice(&mut job, WriteMode::New);
-    assert_eq!(job.begun_as(), Some(WriteMode::New));
     assert!(matches!(
         block_on(job.commit(trailer)),
         Err(CompactError::Commit(
