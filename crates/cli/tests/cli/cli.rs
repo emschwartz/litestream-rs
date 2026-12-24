@@ -439,60 +439,45 @@ fn verify_json_agrees_with_the_library_report() {
 }
 
 #[test]
-fn files_json_agrees_with_the_inventory_and_text_lists_the_same() {
+fn ltx_level_all_lists_every_file_the_inventory_holds() {
     for (fixture, manifest) in fixtures() {
         let staged = stage(&fixture, &manifest).expect("stage");
         let replica = staged.replica();
+        let url = format!("file://{}", replica.display());
         let label = format!("{} {}", manifest.go_version, manifest.scenario);
         let inventory = block_on(Inventory::load(&FsStore::new(&replica))).expect("load");
-        let run = lsr(&["files", "--replica", path_str(&replica), "--json"]);
+        let run = lsr(&["ltx", "-level", "all", "-json", &url]);
         assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{label}");
         let doc: Value = serde_json::from_str(&run.stdout).expect("JSON");
-        let files = doc["files"].as_array().expect("files");
+        let files = doc.as_array().expect("a list");
         assert_eq!(files.len(), manifest.files.len(), "{label}");
         assert_eq!(files.len(), inventory.files().len(), "{label}");
         for (got, want) in files.iter().zip(inventory.files()) {
-            let name = format!("ltx/{}/{}", want.key.level(), want.key.file_name());
-            assert_eq!(got["key"], json!(name), "{label}");
+            let range = want.key.range();
             assert_eq!(got["level"], json!(want.key.level().get()), "{label}");
-            assert_eq!(
-                got["min"],
-                json!(want.key.range().min().to_string()),
-                "{label}"
-            );
-            assert_eq!(
-                got["max"],
-                json!(want.key.range().max().to_string()),
-                "{label}"
-            );
+            assert_eq!(got["min_txid"], json!(range.min().to_string()), "{label}");
+            assert_eq!(got["max_txid"], json!(range.max().to_string()), "{label}");
             assert_eq!(got["size"], json!(want.size), "{label}");
-            assert_eq!(
-                got["created_at_ms"],
-                json!(want.created_at().unwrap().at().unix_millis()),
-                "{label}"
-            );
-            assert_eq!(
-                got["created_at"],
-                json!(want.created_at().unwrap().at().to_string()),
-                "{label}"
-            );
+            // Go's time format stops at the second.
+            let created_at = want.created_at().unwrap().at().to_string();
+            let seconds = created_at
+                .split_once('.')
+                .map_or_else(|| created_at.clone(), |(whole, _)| format!("{whole}Z"));
+            assert_eq!(got["timestamp"], json!(seconds), "{label}");
         }
-        let text = lsr(&["files", "--replica", path_str(&replica)]);
+        let text = lsr(&["ltx", "-level", "all", &url]);
         assert_eq!(text.code, 0, "{label}");
-        assert_eq!(text.stdout.lines().count(), files.len(), "{label}");
-        let first = inventory.files().first().expect("a file");
-        assert!(
-            text.stdout.starts_with(&format!(
-                "ltx/{}/{} {} {}\n",
-                first.key.level(),
-                first.key.file_name(),
-                first.size,
-                first.created_at().unwrap().at()
-            )),
-            "{label}:\n{}",
-            text.stdout
-        );
+        assert_eq!(text.stdout.lines().count(), files.len() + 1, "{label}");
     }
+}
+
+/// `files` was removed for `ltx -level all` (`docs/decisions/D767.md`).
+#[test]
+fn lsr_files_exits_64_and_names_ltx_level_all() {
+    let run = lsr(&["files", "--replica", "r"]);
+    assert_eq!((run.code, run.stdout.as_str()), (64, ""));
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+    assert!(run.stderr.contains("lsr ltx -level all"), "{}", run.stderr);
 }
 
 #[test]
@@ -538,17 +523,23 @@ fn an_argument_that_is_not_utf8_is_a_usage_error() {
     assert!(run.stderr.contains("UTF-8"), "{}", run.stderr);
 }
 
-/// `verify` and `files` read a replica's contents, so a path with no `ltx/` is a wrong
-/// path, never an empty replica (a restore treats it as Go does; see
-/// `if_replica_exists_skips_a_path_without_ltx_as_go_does`).
+/// `verify` reads a replica's contents, so a path with no `ltx/` is a wrong path, never an
+/// empty replica. `ltx` lists it as empty, as Go does, and so does a restore
+/// (`if_replica_exists_skips_a_path_without_ltx_as_go_does`).
 #[test]
-fn verify_and_files_refuse_a_directory_without_ltx() {
+fn a_directory_without_ltx_is_refused_by_verify_and_empty_to_ltx() {
     let dir = tempfile::tempdir().expect("tempdir");
-    for command in ["verify", "files"] {
-        let run = lsr(&[command, "--replica", path_str(dir.path())]);
-        assert_eq!((run.code, run.stdout.as_str()), (3, ""), "{command}");
-        assert!(run.stderr.contains("not a file replica"), "{}", run.stderr);
-    }
+    let run = lsr(&["verify", "--replica", path_str(dir.path())]);
+    assert_eq!((run.code, run.stdout.as_str()), (3, ""));
+    assert!(run.stderr.contains("not a file replica"), "{}", run.stderr);
+    let url = format!("file://{}", dir.path().display());
+    let listed = lsr(&["ltx", "-level", "all", "-json", &url]);
+    assert_eq!(
+        (listed.code, listed.stdout.as_str()),
+        (0, "[]\n"),
+        "{}",
+        listed.stderr
+    );
 }
 
 #[test]
@@ -558,7 +549,6 @@ fn help_and_version_print_to_stdout_and_exit_0() {
     for word in [
         "restore",
         "verify",
-        "files",
         "--replica",
         "--clear-journal-files",
         "--integrity-check",
