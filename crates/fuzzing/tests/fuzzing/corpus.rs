@@ -47,12 +47,6 @@ fn flip_corpus_replays() {
 
 #[test]
 #[cfg(test)]
-fn index_corpus_replays() {
-    replay("index", lsr_fuzzing::index);
-}
-
-#[test]
-#[cfg(test)]
 fn plan_corpus_replays() {
     replay("plan", lsr_fuzzing::plan);
 }

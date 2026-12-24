@@ -97,13 +97,13 @@ fn go_int(text: &str) -> bool {
         && u64::from_str_radix(&clean, radix).is_ok_and(|magnitude| magnitude <= limit)
 }
 
-/// Go's `-follow-interval` (`time.ParseDuration`).
+/// Go's duration flags (`time.ParseDuration`).
 fn go_duration(text: &str) -> bool {
     lsr_config::GoDuration::parse(text).is_ok()
 }
 
 /// The flags `restore` defines: Go's, then `lsr`'s.
-pub(super) const DEFINED: [Def; 21] = [
+pub(super) const DEFINED: [Def; 22] = [
     goflag::value("config"),
     goflag::boolean("no-expand-env"),
     goflag::value("o"),
@@ -121,6 +121,9 @@ pub(super) const DEFINED: [Def; 21] = [
     goflag::boolean("json"),
     goflag::boolean("f"),
     goflag::checked("follow-interval", |v| {
+        go_duration(v).then_some(()).ok_or("parse error")
+    }),
+    goflag::checked("follow-lock-timeout", |v| {
         go_duration(v).then_some(()).ok_or("parse error")
     }),
     goflag::value("integrity-check"),
@@ -236,6 +239,11 @@ pub(super) const HELP: &[FlagRow] = &[
         help: "accepted for Go's -f, which is not built yet (#435); -f itself is refused",
     },
     FlagRow {
+        name: "-follow-lock-timeout",
+        value: Some("<duration>"),
+        help: "accepted for Go's -f, as -follow-interval is; must be positive, as in Go",
+    },
+    FlagRow {
         name: "--json",
         value: None,
         help: "print one JSON object instead of text",
@@ -251,6 +259,12 @@ pub fn parse(args: &[String]) -> Result<Inspect<Box<RestoreArgs>>, UsageError> {
         return Ok(Inspect::Help);
     };
     let from = from(&set)?;
+    // Go refuses this with or without -f, as soon as it has its argument (`restore.go:60`).
+    if let Some(text) = set.value("follow-lock-timeout")
+        && lsr_config::GoDuration::parse(&text).is_ok_and(|wait| wait.nanos() <= 0)
+    {
+        return Err(UsageError::GoFollowLockTimeout);
+    }
     if set.boolean("f")? {
         return Err(UsageError::FollowNotBuilt);
     }

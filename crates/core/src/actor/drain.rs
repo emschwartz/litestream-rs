@@ -103,6 +103,9 @@ pub(super) struct Facts {
 pub(super) struct Progress {
     /// The WAL's committed end is the synced position.
     pub wal_synced: bool,
+    /// A step of the drain reached the committed end it read: everything committed when the
+    /// drain began is staged, whatever has been committed since.
+    pub stop_staged: bool,
     /// A snapshot is owed.
     pub snapshot_pending: bool,
     /// The last step stopped at the cap with more committed.
@@ -113,12 +116,14 @@ pub(super) struct Progress {
     pub stage: Stage,
 }
 
-/// Whether a drain has finished: everything committed is staged and everything staged is on
-/// the replica. A failed staging write that may have left a file is unfinished work too: the
-/// report counts it (`report`).
+/// Whether a drain has finished: everything committed when it began is staged, or the WAL has
+/// nothing past the synced position; no snapshot is owed; and everything staged is on the
+/// replica. A failed staging write that may have left a file is unfinished work too: the report
+/// counts it (`report`).
 pub(super) const fn finished(progress: Progress) -> bool {
     let Progress {
         wal_synced,
+        stop_staged,
         snapshot_pending,
         more_wal,
         uploads_idle,
@@ -128,7 +133,7 @@ pub(super) const fn finished(progress: Progress) -> bool {
         Stage::Settled => true,
         Stage::MayHaveLanded => false,
     };
-    wal_synced && !snapshot_pending && !more_wal && uploads_idle && staged
+    (stop_staged || (wal_synced && !more_wal)) && !snapshot_pending && uploads_idle && staged
 }
 
 /// What is not on the replica.
@@ -349,10 +354,11 @@ mod tests {
         #[test]
         fn a_finished_drain_leaves_no_staged_file(
             world in worlds(),
-            (wal_synced, snapshot_pending, more_wal) in any::<(bool, bool, bool)>(),
+            (wal_synced, stop_staged, snapshot_pending, more_wal) in any::<(bool, bool, bool, bool)>(),
         ) {
             let done = finished(Progress {
                 wal_synced,
+                stop_staged,
                 snapshot_pending,
                 more_wal,
                 uploads_idle: world.on_disk.is_empty(),
@@ -361,6 +367,21 @@ mod tests {
             if done {
                 prop_assert_eq!(world.files_on_disk(), 0, "{:?}", world);
             }
+        }
+
+        /// A drain whose commits up to its start are staged and sent has finished, however far the
+        /// WAL has moved since: an application that keeps committing cannot hold it.
+        #[test]
+        fn commits_made_during_a_drain_do_not_hold_it((wal_synced, more_wal) in any::<(bool, bool)>()) {
+            let done = finished(Progress {
+                wal_synced,
+                stop_staged: true,
+                snapshot_pending: false,
+                more_wal,
+                uploads_idle: true,
+                stage: Stage::Settled,
+            });
+            prop_assert!(done);
         }
 
         /// A report that cannot count says so: without a boot and a listing there is no number.

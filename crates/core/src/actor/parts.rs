@@ -33,7 +33,7 @@ use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
 use crate::known::Known;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
-use crate::position::{Position, WalFileLen};
+use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
@@ -527,6 +527,12 @@ pub(super) struct Engine {
     /// WAL until it is whole, and one counted apart from the other would take the turn the
     /// other left.
     pub(super) slices_ahead: u32,
+    /// A step of the drain reached the committed end it read, so everything committed when the
+    /// drain began is staged (`super::drain::finished`).
+    pub(super) stop_staged: bool,
+    /// The proof the final snapshot's step took when it staged a file: the snapshot is written
+    /// from it once that file is uploaded (`super::once`).
+    pub(super) snapshot_proof: Option<SyncedThrough>,
     /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
     pub(super) sliced: Option<SlicedJob>,
 }
@@ -647,6 +653,8 @@ impl Engine {
             sync_due: None,
             syncs_ahead: 0,
             slices_ahead: 0,
+            stop_staged: false,
+            snapshot_proof: None,
             sliced: None,
         }
     }

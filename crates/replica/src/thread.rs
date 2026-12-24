@@ -560,6 +560,9 @@ impl Worker {
         self.seen.counters.ticks = self.seen.counters.ticks.saturating_add(1);
         if let Tick::Ran { event, .. } = &tick {
             self.count(event);
+            if ends_one_try(event) {
+                self.end_one_try(now);
+            }
             if matches!(
                 event,
                 EngineEvent::Synced { .. } | EngineEvent::Checkpointed { .. }
@@ -591,6 +594,15 @@ impl Worker {
             Tick::Drained { txid } => Turn::Done(StopOutcome::Drained { txid }),
             Tick::DeadlineReached(left) => Turn::Done(StopOutcome::DeadlineReached(left)),
             Tick::Stopped(cause) => self.stopped(cause),
+        }
+    }
+
+    /// A stop under a shutdown grace of zero is one try, as Go's shutdown sync timeout of
+    /// zero is (`db.go:1438`): once it has failed, the next tick meets a deadline that is now.
+    fn end_one_try(&mut self, now: Timestamp) {
+        if self.stop.is_some() && self.config.shutdown_grace.is_zero() {
+            self.stop = Some(now);
+            self.actor.begin_shutdown(now);
         }
     }
 
@@ -764,6 +776,7 @@ impl Worker {
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
+        self.end_one_try(now);
         self.observe(now);
         self.park_until(Some(until), false)
     }
@@ -795,6 +808,7 @@ impl Worker {
             Reopen::Replaced => DegradedCause::WalUnlinked,
         };
         let until = self.schedule_rebuild(cause, now);
+        self.end_one_try(now);
         let replaced = match reopen {
             Reopen::Replaced => true,
             Reopen::Failed => false,
@@ -1057,6 +1071,18 @@ impl Worker {
             EnginePhase::Stopped(cause) => Phase::Stopped(cause),
         }
     }
+}
+
+/// Whether `event` ends a one-try stop: a task is degraded, so its failure has persisted (eight
+/// in a row) or waiting will not fix it.
+fn ends_one_try(event: &EngineEvent) -> bool {
+    // A store without create-only writes degrades on its first refusal, and the replacing write
+    // follows at once: nothing has persisted.
+    matches!(
+        event,
+        EngineEvent::Degraded { cause, .. }
+            if !matches!(cause, DegradedCause::ConditionalWritesUnsupported)
+    )
 }
 
 /// Hands `event` to `sink`, if there is one; a panic in it is counted in `panics`, never fatal.

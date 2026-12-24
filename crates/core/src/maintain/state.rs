@@ -289,9 +289,8 @@ impl MaintainState {
         }
     }
 
-    /// Counts a failure at `level` and waits the later of its doubling
-    /// backoff and the store's `retry_after`: never shorter than either. The
-    /// count, not the last wait, drives the doubling.
+    /// Counts a failure at `level` and waits as [`backoff_wait`] says for the store's
+    /// `retry_after`. The count, not the last wait, drives the doubling.
     /// A hold over a damaged input stays: a failure of another kind before the merge reached the
     /// input says nothing of it, and the next merge reads it again (`docs/decisions/D458.md`).
     fn fail(&mut self, level: Level, now: Timestamp, retry_after: Option<Duration>) {
