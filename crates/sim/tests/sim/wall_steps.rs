@@ -6,7 +6,7 @@
 
 use lsr_core::Level;
 use lsr_sim::run::run_ops;
-use lsr_sim::{Op, Opts, RecorderEvent, Seed};
+use lsr_sim::{Op, Opts, RecorderEvent, RunReport, Seed};
 
 const HOUR: i64 = 3_600_000;
 /// Level 1's window.
@@ -21,14 +21,16 @@ fn windows(n: usize) -> impl Iterator<Item = Op> {
     std::iter::repeat_n([commit, Op::Settle, Op::ClockJump(WINDOW)], n).flatten()
 }
 
-/// The level and the wall-clock time of every file the replica took, in order.
-fn puts(ops: &[Op]) -> Vec<(Level, i64)> {
+fn run(ops: &[Op]) -> RunReport {
     let opts = Opts {
         record: true,
         ..Opts::default()
     };
-    let report =
-        run_ops(Seed::new(1), ops, &opts).unwrap_or_else(|failure| panic!("{}", failure.violation));
+    run_ops(Seed::new(1), ops, &opts).unwrap_or_else(|failure| panic!("{}", failure.violation))
+}
+
+/// The level and the wall-clock time of every file the replica took, in order.
+fn puts(report: &RunReport) -> Vec<(Level, i64)> {
     report
         .remote_events
         .iter()
@@ -46,7 +48,7 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(48 * HOUR));
     ops.extend(windows(10));
-    let puts = puts(&ops);
+    let puts = puts(&run(&ops));
     let one = Level::new(1).expect("a level");
     let began = puts.first().expect("a first file").1;
     // The three windows before the step and the ten after it.
@@ -58,18 +60,20 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
     assert!(compacted >= 8, "{compacted} level-1 files in ten windows");
 }
 
-/// The wall clock steps back an hour. Commits still go up, and until it passes the time it had
-/// read no level is compacted again and no second snapshot is taken: the pause a running Go
-/// makes too. The run's judges see to it that nothing is deleted early, and that the files left
-/// waiting are compacted once the clock has passed.
+/// The wall clock steps back two days, more than the closing checks take to run, so the clock is
+/// still behind at the last. Commits still go up, and until it passes the time it had read no level
+/// is compacted again and no second snapshot is taken: the pause a running Go
+/// makes too. The run's judges see to it that nothing is deleted early and, once the engine has
+/// booted again, that the files left waiting are compacted when the clock has passed.
 #[test]
 fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
     let mut ops: Vec<Op> = windows(3).collect();
-    ops.push(Op::WallStep(-HOUR));
+    ops.push(Op::WallStep(-48 * HOUR));
     ops.extend(windows(5));
+    let report = run(&ops);
     let mut latest = i64::MIN;
     let mut paused = Vec::new();
-    for (level, at) in puts(&ops) {
+    for (level, at) in puts(&report) {
         latest = latest.max(at);
         if at < latest.saturating_sub(HOUR / 2) {
             paused.push(level);
@@ -80,4 +84,31 @@ fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
         paused.iter().all(|level| *level == Level::ZERO),
         "a window closed before the step was opened again: {paused:?}"
     );
+    assert_eq!(
+        report.reach.get("later_windows.judged_behind"),
+        1,
+        "the closing check waited for the clock set back"
+    );
+}
+
+/// The wall clock steps back an hour, and the process runs on until the clock has passed the time it had read: it
+/// compacts level 1 again in window after window. The run's own check cannot say so, because it
+/// boots the engine first, and a new process remembers no closed window.
+#[test]
+fn compaction_goes_on_in_the_same_process_once_the_clock_has_passed() {
+    let mut ops: Vec<Op> = windows(3).collect();
+    ops.push(Op::WallStep(-HOUR));
+    ops.extend(windows(5));
+    ops.push(Op::ClockJump(HOUR));
+    ops.extend(windows(6));
+    let puts = puts(&run(&ops));
+    let one = Level::new(1).expect("a level");
+    let began = puts.first().expect("a first file").1;
+    // Eight windows had passed when the hour was made up, and six more follow.
+    let after = |at: i64| (8 * WINDOW..14 * WINDOW).contains(&at.saturating_sub(began));
+    let compacted = puts
+        .iter()
+        .filter(|(level, at)| *level == one && after(*at))
+        .count();
+    assert!(compacted >= 4, "{compacted} level-1 files in six windows");
 }

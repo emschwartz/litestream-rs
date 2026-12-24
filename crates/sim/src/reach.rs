@@ -235,6 +235,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
     ),
     (
+        "later_windows.judged_behind",
+        "runs whose end-of-run compaction check waited longer because the clock still read below its latest time (docs/decisions/D778.md): a drawn step back is at most a minute and the healthy tail before the check lasts over six; the scenario `wall_steps::a_wall_clock_set_back_pauses_compaction_and_snapshots` floors it",
+    ),
+    (
         "liveness.clean_attempt_create_only_refused",
         "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
     ),

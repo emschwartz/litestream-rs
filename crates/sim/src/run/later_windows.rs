@@ -46,9 +46,10 @@ impl Runner {
             return Ok(());
         }
         // One second past the longest interval, after what the clock was set back by: every window
-        // a waiting file fell in has closed. Until the clock passes the latest time it has read
-        // the engine compacts nothing it took for done, as a running Go does
-        // (docs/decisions/D778.md).
+        // a waiting file fell in has closed. The engine booted since, so what holds a window
+        // closed until the clock passes that time again is the time its newest file is listed
+        // with, as in Go (docs/decisions/D778.md). That a process compacts again after a step
+        // without a restart is for the scenarios (`tests/sim/wall_steps.rs`).
         let now = self.now();
         let behind = self.w.high.at_least(now).saturating_duration_since(now);
         let past = self
@@ -77,6 +78,9 @@ impl Runner {
             }
         }
         self.report.reach.bump("later_windows.judged");
+        if !behind.is_zero() {
+            self.report.reach.bump("later_windows.judged_behind");
+        }
         Ok(())
     }
 }
