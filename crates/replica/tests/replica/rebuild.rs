@@ -126,7 +126,8 @@ fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     )
     .unwrap();
     moved_until(&replicator, &clock, (POLL, 240), caught_up);
-    // The clock time from the panic numbered `seen` to the next, in seconds.
+    // The fake clock's time from the panic numbered `seen` to the next, in seconds. Only the
+    // test moves that clock, one poll interval at a time and only while the thread is parked.
     let next_panic = |seen: u64| {
         let from = clock.now();
         moved_until(&replicator, &clock, (POLL, 400), |h| {
@@ -137,8 +138,10 @@ fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     faulty.upload_panics.store(7, Ordering::SeqCst);
     site.commit(1);
     next_panic(0);
-    for (seen, want) in (1..).zip([10, 20, 40, 80, 160, 300]) {
+    for (seen, want) in (1..).zip([10_u64, 20, 40, 80, 160, 300]) {
         let waited = next_panic(seen);
+        // The boot comes when the wait ends and the upload that panics in a later tick, which
+        // may park until a poll or two on: up to 3 steps of the clock past the wait.
         assert!(
             (want..=want.saturating_add(3)).contains(&waited),
             "the wait after panic {seen} was {waited} s, not {want}"

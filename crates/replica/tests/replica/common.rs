@@ -290,9 +290,9 @@ impl Faulty {
         }
     }
 
-    fn maybe_panic(&self) {
-        let armed = self
-            .panics
+    /// Panics while `left` counts down.
+    fn maybe_panic(left: &AtomicU32) {
+        let armed = left
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if armed {
@@ -318,7 +318,7 @@ impl ObjectStore for Faulty {
         self.listing.store(true, Ordering::SeqCst);
         drop(self.stall_lists.lock());
         self.gate(StoreOp::List)?;
-        self.maybe_panic();
+        Self::maybe_panic(&self.panics);
         self.inner.list(level, after, limit).await
     }
 
@@ -349,13 +349,7 @@ impl ObjectStore for Faulty {
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
         self.gate(StoreOp::Upload)?;
-        if self
-            .upload_panics
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            panic!("an injected panic at the start of an upload");
-        }
+        Self::maybe_panic(&self.upload_panics);
         if self.no_create_only.load(Ordering::SeqCst) && mode == WriteMode::New {
             return Err(StoreError::CreateOnlyUnsupported {
                 op: StoreOp::Upload,
