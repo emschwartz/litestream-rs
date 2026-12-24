@@ -26,9 +26,10 @@
 //!   wrote correct ones, so a mismatch is corruption.
 //! - Every LZ4 block, compressed in either encoding, must end in a token that
 //!   holds only literals and whose match-length nibble is zero
-//!   ([`FrameError::BlockEnd`]). No decoder reads that nibble, but every
-//!   compressor this crate reads (Go's `pierrec/lz4`, `lz4_flex`) writes zero,
-//!   so a nonzero nibble is corruption the page bytes would never show.
+//!   ([`FrameError::BlockEnd`]). Go's `pierrec/lz4` decoder refuses any other
+//!   block and `lz4_flex` ignores the nibble, so without this check lsr would
+//!   accept, and upload as it is, a file no Go release can restore. Every
+//!   compressor this crate reads writes zero.
 //!
 //! What remains is aliasing: an LZ4 block is one of many encodings of its page,
 //! and a changed offset or match length can copy equal bytes from elsewhere

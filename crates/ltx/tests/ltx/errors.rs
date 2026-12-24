@@ -786,7 +786,7 @@ fn frame_block_end() {
         .pages,
         [(1, data.clone())]
     );
-    // The last token's match-length nibble, which no decoder reads.
+    // The last token's match-length nibble, which lz4_flex ignores and Go refuses.
     let nibble = literal_block(&data, 1);
     assert_eq!(
         frame_err(&block_frame_raw(1, &nibble, &data)),
