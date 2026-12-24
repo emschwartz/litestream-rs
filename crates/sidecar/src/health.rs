@@ -226,11 +226,12 @@ pub(crate) const fn stall_name(stall: Stall) -> &'static str {
 }
 
 /// A stop cause's name: the degraded cause it stopped on, or `shutdown` for a drain's end.
+/// The names are in `/healthz` and `/metrics`, so they match [`cause_name`]'s.
 #[must_use]
 pub(crate) const fn stop_name(cause: StopCause) -> &'static str {
-    match DegradedCause::of(cause) {
-        Some(cause) => cause_name(cause),
-        None => "shutdown",
+    match cause {
+        StopCause::OtherWriter => cause_name(DegradedCause::OtherWriter),
+        StopCause::Shutdown => "shutdown",
     }
 }
 
@@ -317,12 +318,13 @@ fn running_json(o: &mut Object, health: &Health) {
     match health.phase {
         Phase::Stopped(cause) => {
             o.text("stop_cause", stop_name(cause));
-            let detail =
-                DegradedCause::of(cause).map(|cause| cause_detail(cause, health.denial.as_ref()));
-            o.text(
-                "stop_detail",
-                &detail.unwrap_or_else(|| format!("{cause:?}")),
-            );
+            let detail = match cause {
+                StopCause::OtherWriter => {
+                    cause_detail(DegradedCause::OtherWriter, health.denial.as_ref())
+                }
+                StopCause::Shutdown => format!("{cause:?}"),
+            };
+            o.text("stop_detail", &detail);
         }
         Phase::Booting | Phase::Running | Phase::Draining | Phase::Gone(_) => {
             o.raw("stop_cause", Value::Null);

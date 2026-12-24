@@ -6,7 +6,7 @@ use lsr_sim::Op;
 use lsr_sim::run::Seen;
 use lsr_sim::scenario::{
     self, FaultKind, Scenario, app_scenarios, clock_scenarios, fault_reason, fault_scenarios,
-    names_fault, persistent_of, run_scenario, seal_scenarios, stop_of, window_scenarios,
+    names_fault, persistent_of, run_scenario, seal_scenarios, window_scenarios,
 };
 
 fn run(make: fn() -> Scenario) {
@@ -48,7 +48,7 @@ fn every_fault_has_a_scenario_or_a_reason() {
 fn persistent_scenarios() -> Vec<(FaultKind, fn() -> Scenario)> {
     FaultKind::ALL
         .into_iter()
-        .filter(|kind| stop_of(*kind).is_some())
+        .filter(|kind| persistent_of(*kind).is_some() || *kind == FaultKind::ShutdownDeadline)
         .flat_map(|kind| fault_scenarios(kind).iter().map(move |make| (kind, *make)))
         .collect()
 }
