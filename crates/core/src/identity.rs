@@ -19,9 +19,9 @@
 //! reads, no request), then through at most [`COUNTER_FILES`] files of the replica's restore
 //! chain, each at most [`COUNTER_FILE_BYTES`] long and read whole and verified before its page
 //! is used. A file too long, a file that does not verify, or a walk that ends without the page is
-//! no evidence. The replica's newest level-0 file is the exception: this can be the boot's first
-//! whole read of it, so one that does not verify fails the boot, as it does when recovery reads it
-//! (`docs/decisions/D766.md`).
+//! no evidence. The replica's newest file at level 0, or its first snapshot when that is the
+//! newest, is the exception: this can be the boot's first whole read of it, so one that does not
+//! verify fails the boot, as it does when recovery reads it (`docs/decisions/D766.md`).
 
 pub(crate) mod counter;
 #[cfg(test)]
@@ -162,8 +162,8 @@ enum Holds {
 /// [`COUNTER_FILE_BYTES`].
 ///
 /// # Errors
-/// A store's fault, or [`Fault::RemoteCorrupt`] when the replica's newest level-0 file does not
-/// verify.
+/// A store's fault, or [`Fault::RemoteCorrupt`] when the replica's newest file at level 0 (or its
+/// first snapshot, when that is the newest) does not verify.
 async fn newest_page<L: Role, R: Role>(
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
