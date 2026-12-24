@@ -27,13 +27,15 @@ struct Overwritten {
 }
 
 /// `commits` commits are replicated, an outside hand deletes the newest `deleted` staged files,
-/// and the next starts read the replica torn.
+/// the next start finds the store down, and then its reads lie. Every file holds both pages of a two-page database, so
+/// the course's file is as long as the replica's, which then reads torn on the short read of its
+/// last bytes too (docs/decisions/D766.md).
 fn overwritten(seed: u64, commits: usize, deleted: usize) -> Overwritten {
-    let mut ops = Vec::new();
+    let mut ops = vec![Op::Shrink { pages: 6 }, Op::UntilPublished];
     for _ in 0..commits {
         ops.extend([
             Op::Commit {
-                pages: 1,
+                pages: 2,
                 grow: false,
             },
             Op::Shutdown,
@@ -43,6 +45,10 @@ fn overwritten(seed: u64, commits: usize, deleted: usize) -> Overwritten {
         Op::StagingDamage(MetaOp::DeleteNewest),
         deleted,
     ));
+    ops.push(Op::Hold {
+        hold: Hold::StoreDownAll,
+        ticks: 40,
+    });
     let mut runner = Runner::configured(Seed::new(seed), &Opts::default());
     for op in &ops {
         runner

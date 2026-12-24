@@ -125,8 +125,6 @@ fn a_restore_whose_reads_return_other_bytes_fails_and_never_publishes() {
     assert!(report.reach.get("hold.LyingReads.refused") > 0);
 }
 
-/// The boot has no staged copy, so it reads the replica's newest file from its header, the byte
-/// the hold damages. A boot that holds a copy reads only the file's last bytes.
 #[test]
 fn an_engine_booting_through_lying_reads_leaves_the_replica_restorable() {
     let mut ops = under(Hold::LyingReads);
@@ -134,7 +132,7 @@ fn an_engine_booting_through_lying_reads_leaves_the_replica_restorable() {
         .iter()
         .position(|op| matches!(op, Op::Hold { .. }))
         .unwrap();
-    ops.insert(at, Op::EnvFault(lsr_sim::EnvFault::WipeStaging));
+    ops.insert(at, Op::Restart);
     let report = match run_ops(Seed::new(7), &ops, &Opts::default()) {
         Ok(report) => report,
         Err(failure) => panic!("{failure}"),
