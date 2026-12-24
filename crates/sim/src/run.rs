@@ -386,7 +386,6 @@ pub fn actor_config() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: SHUTDOWN_GRACE,
     }
 }
 

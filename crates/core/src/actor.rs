@@ -229,10 +229,6 @@ pub struct ActorConfig {
     /// The first retry wait; each further failure doubles it, up to
     /// [`crate::MAX_BACKOFF`] (Go's sync interval, `replica.go:440-457`).
     pub retry_interval: Duration,
-    /// How long a drain may take when the caller has no deadline of its own
-    /// ([`Actor::shutdown_deadline`]); [`Actor::begin_shutdown`] takes the
-    /// deadline itself.
-    pub shutdown_grace: Duration,
 }
 
 /// What a maintenance tick did.
@@ -852,13 +848,6 @@ impl Actor {
         self.engine
             .course
             .snapshot_for(SnapshotCause::OperatorRequested, true);
-    }
-
-    /// The deadline of a drain begun at `now` by a caller with none of its
-    /// own: `now` plus the configured shutdown grace.
-    #[must_use]
-    pub fn shutdown_deadline(&self, now: Timestamp) -> Timestamp {
-        now.saturating_add(self.kept.cfg.shutdown_grace)
     }
 
     /// Starts a drain that must finish by `deadline`. A drain already begun

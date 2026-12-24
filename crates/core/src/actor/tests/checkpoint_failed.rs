@@ -92,7 +92,7 @@ fn a_file_a_failed_checkpoint_staged_is_uploaded() {
 fn a_drain_after_a_failed_checkpoint_waits_for_the_file_it_staged() {
     for (name, case) in cases() {
         let (mut rig, mut actor) = case();
-        actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 2)));
+        actor.begin_shutdown(drain_deadline(ts(T0 + 2)));
         let seen = rig.follow(&mut actor, T0 + 2, 50);
         let (staged, replicated) = newest(&rig);
         assert_eq!(replicated, staged, "{name}: {seen:?}");
