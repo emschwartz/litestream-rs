@@ -23,8 +23,8 @@ const fn refuses(fault: HttpFault) -> bool {
 use lsr_store_s3::{Fault, Shape};
 
 use lsr_core::{
-    CorruptCause, Degraded, DegradedCause, Event, Fault as EngineFault, Stall, StopCause,
-    StoreError, Task, Tick, Waits,
+    CorruptCause, Degraded, DegradedCause, Did, Event, Fault as EngineFault, FileKey, Stall,
+    StopCause, StoreError, Task, Tick, Waits,
 };
 
 use crate::failstop::{Fired, fired};
@@ -364,24 +364,22 @@ impl Runner {
         // saw is that every refused part of the tick belonged to another file than the one
         // published. That holds for the upload task's own sends: a maintenance job's upload goes
         // on past a level-0 publish, so its refused parts stay owed (docs/decisions/D752.md).
+        // No upload step polls a job's upload, whether or not it published, so those parts stay
+        // owed past one that did not too (docs/decisions/D768.md).
         if owed.parts_only
             && !failed
             && let TickEnd::Done(Tick::Ran {
-                event: Event::Uploaded(lsr_core::Did::Put(info)),
+                event: Event::Uploaded(did),
                 ..
             }) = ended
-            && !owed.refused_parts.is_empty()
-            && owed.refused_parts.iter().all(|part| !part.names(&info.key))
+            && let Some(live) = owed_past_upload_step(did, &owed.refused_parts)
         {
-            let live: Vec<CarriedPart> = owed
-                .refused_parts
-                .into_iter()
-                .filter(|part| part.owner() == Task::Maintenance)
-                .collect();
-            self.report.reach.bump(if live.is_empty() {
-                "http_fault.denial_ended_upload"
-            } else {
-                "http_fault.denial_in_flight.past_publish"
+            self.report.reach.bump(match did {
+                Did::Put(_) if live.is_empty() => "http_fault.denial_ended_upload",
+                Did::Put(_) => "http_fault.denial_in_flight.past_publish",
+                Did::Nothing | Did::Listed { .. } | Did::AlreadyPut(_) | Did::Diverged { .. } => {
+                    "http_fault.denial_in_flight.other_step"
+                }
             });
             self.denial_in_flight.extend(live);
             return Ok(());
@@ -649,7 +647,8 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
 /// docs/decisions/D457.md): the send is still going, or the tick's step was a sync, a checkpoint
 /// or a prune, which poll no upload, or maintenance while every part request of the tick was a
 /// level-0 file's (`level_zero_parts`), which only the upload step polls. A maintenance step
-/// polls its own job's parts, and the upload step its own: those ticks are judged in the tick.
+/// polls its own job's parts, and the upload step its own: neither is excused here. What an
+/// upload step leaves of a job's parts is [`owed_past_upload_step`]'s to say.
 const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
     match event {
         Event::Sending { .. }
@@ -675,6 +674,28 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::Replaced { .. }
         | Event::CorruptInput { .. } => false,
     }
+}
+
+/// What stays owed of a tick's refused parts when its upload step, ended on `did`, reported
+/// none of them: the maintenance jobs' parts. `None` when the tick owes the report, since one
+/// of them is of a send the step may have polled (docs/decisions/D768.md).
+fn owed_past_upload_step(did: &Did, refused: &[CarriedPart]) -> Option<Vec<CarriedPart>> {
+    // The upload task sends level-0 files, and the initial base straight to level 9.
+    let base = FileKey::snapshot(lsr_ltx::Txid::MIN);
+    let unreported = |part: &CarriedPart| match did {
+        // A publish of another file ended the send before its answer mattered.
+        Did::Put(info) => !part.names(&info.key),
+        Did::Nothing | Did::Listed { .. } | Did::AlreadyPut(_) | Did::Diverged { .. } => {
+            part.owner() == Task::Maintenance && !part.names(&base)
+        }
+    };
+    if refused.is_empty() || !refused.iter().all(unreported) {
+        return None;
+    }
+    let jobs = refused
+        .iter()
+        .filter(|part| part.owner() == Task::Maintenance);
+    Some(jobs.cloned().collect())
 }
 
 /// Whether a request path names a level-0 file (`<db>/0000/<range>.ltx`): the upload task's,
@@ -1017,7 +1038,8 @@ pub(super) struct CarriedPart {
 }
 
 impl CarriedPart {
-    /// The task whose step polls this part's upload.
+    /// The task whose step polls this part's upload, as its level says it. The upload task's
+    /// initial base goes to level 9 and so reads as a job's here.
     fn owner(&self) -> Task {
         if level_zero(&self.path) {
             Task::Upload
@@ -1300,16 +1322,41 @@ mod tests {
         assert!(!says_nothing_of_requests(DegradedCause::StoreRefused));
     }
 
-    /// An upload step polls only the upload task's send, so a maintenance job's part refused
-    /// while such a step listed the replica has not reached the engine: the tick owes no report
-    /// of it, as `docs/decisions/D752.md` has it for a step that published.
+    /// An upload step that published nothing polled no maintenance job's upload, so a job's
+    /// part refused while it ran has not reached the engine and stays owed
+    /// (docs/decisions/D768.md).
     #[test]
-    fn a_listing_upload_step_does_not_poll_a_maintenance_part() {
-        let listed = Event::Uploaded(lsr_core::Did::Listed { newest: None });
-        // Not every part request of the tick was a level-0 file's: a maintenance job sent one.
-        assert!(polls_no_send(&listed, false));
-        // The step's own level-0 parts are still judged in the tick.
-        assert!(!polls_no_send(&listed, true));
+    fn a_maintenance_part_is_owed_past_an_upload_step_that_published_nothing() {
+        let compaction = part("/sim/db/0001/0000000000000008-0000000000000008.ltx");
+        for did in [Did::Listed { newest: None }, Did::Nothing] {
+            assert_eq!(
+                owed_past_upload_step(&did, std::slice::from_ref(&compaction)),
+                Some(vec![compaction.clone()])
+            );
+        }
+    }
+
+    /// The checker can fail: an upload step that polls a refused part's upload and reports
+    /// nothing is judged in its tick, also beside a job's part. It polls its level-0 send, and
+    /// its send of the initial base, which goes to level 9 and whose path reads as a job's.
+    #[test]
+    fn an_upload_step_owes_the_report_of_a_part_it_polls() {
+        let compaction = part("/sim/db/0001/0000000000000008-0000000000000008.ltx");
+        let staged = part("/sim/db/0000/0000000000000009-0000000000000009.ltx");
+        let base = part("/sim/db/0009/0000000000000001-0000000000000001.ltx");
+        let listed = Did::Listed { newest: None };
+        for polled in [staged, base] {
+            assert_eq!(
+                owed_past_upload_step(&listed, std::slice::from_ref(&polled)),
+                None
+            );
+            assert_eq!(
+                owed_past_upload_step(&listed, &[compaction.clone(), polled]),
+                None
+            );
+        }
+        // `polls_no_send` still excuses no upload step by itself.
+        assert!(!polls_no_send(&Event::Uploaded(listed), false));
     }
 
     fn degraded(cause: DegradedCause, retries: u32) -> Degraded {
