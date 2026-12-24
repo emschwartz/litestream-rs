@@ -70,6 +70,7 @@ fn the_refused_create_only_write_publishes_nothing() {
         "{seen:?}"
     );
     assert_eq!(newest_on_replica(&rig), Some(1));
+    assert_eq!(actor.kept_restore_point(), None);
 }
 
 /// The switch lasts one process: a new one asks the store again, and is told again.
@@ -161,44 +162,12 @@ fn another_fault_keeps_a_restore_point_until_its_own_success() {
         Some(DegradedCause::ConditionalWritesUnsupported)
     );
     assert_eq!(actor.kept_restore_point(), None);
-}
-
-/// A create-only refusal that takes the place of another fault's report, before any upload
-/// succeeded, does not let that fault's restore point go: the next successful upload does.
-#[test]
-fn a_refusal_after_another_fault_leaves_that_faults_restore_point_kept() {
-    let mut rig = Rig::new();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    rig.remote.inner.refuse_create_only();
-    rig.remote.inner.inject_failure(
-        StoreOp::Upload,
-        StoreError::Denied {
-            op: StoreOp::Upload,
-            denial: crate::store::Denial::said("denied"),
-        },
-    );
-    rig.commit(2);
-    let (at, ()) = tick_until(&mut rig, &mut actor, T0 + 1, "a denial", |tick| {
-        degraded_by(tick, DegradedCause::StoreDenied).then_some(())
-    });
-    assert_eq!(actor.kept_restore_point(), Txid::new(1));
-    let (_, at) = refused(&mut rig, &mut actor, at);
-    // The replacing upload fails once, so a tick passes with the refusal reported and no success.
-    fail_uploads(&rig, 1);
-    let tick = rig.tick(&mut actor, at);
-    assert!(
-        matches!(event(&tick), Some(Event::Retrying { .. })),
-        "{tick:?}"
-    );
-    assert_eq!(
-        cause(&actor),
-        Some(DegradedCause::ConditionalWritesUnsupported)
-    );
-    assert_eq!(actor.kept_restore_point(), Txid::new(1));
-    rig.settle(&mut actor, at + 60_000);
-    assert_eq!(newest_on_replica(&rig), Some(2));
-    rig.tick(&mut actor, at + 60_000);
+    // The same for a fault of another task, beside the standing cause on the upload task.
+    actor.fault(Task::Maintenance, Fault::StoreDenied, ts(T0 + 180_000));
+    rig.tick(&mut actor, T0 + 180_000);
+    assert_eq!(actor.kept_restore_point(), Txid::new(3));
+    actor.kept.tasks.get_mut(Task::Maintenance).succeed();
+    rig.tick(&mut actor, T0 + 180_000);
     assert_eq!(actor.kept_restore_point(), None);
 }
 
