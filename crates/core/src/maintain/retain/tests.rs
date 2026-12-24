@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 use lsr_ltx::{Timestamp, Txid};
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 
 use super::*;
 use crate::inventory::Inventory;
@@ -734,31 +736,63 @@ fn a_file_with_a_zero_created_at_is_never_aged_as_from_1970() {
     assert!(deleted.contains(&key(0, 25, 25)), "{deleted:?}");
 }
 
-#[test]
-fn snapshots_whose_created_at_run_backwards_hold_with_a_text_about_stored_times() {
+/// The ladder with the snapshots at 10 and 20 listed at the given times, as a copy that did
+/// not keep the order leaves them.
+fn ladder_with_snapshots_listed_at(ten: i64, twenty: i64) -> Vec<FileInfo> {
     let mut files = ladder();
-    files.retain(|f| f.key != key(9, 1, 20));
-    files.push(file(9, 1, 20, created_at_of(5)));
-    let hold = held(files);
-    assert_eq!(
-        hold,
-        RetentionHold::SnapshotCreatedAtBackwards {
-            earlier: key(9, 1, 10),
-            later: key(9, 1, 20)
-        }
-    );
-    assert!(
-        hold.to_string()
-            .contains("stored times no longer follow the headers")
-    );
+    files.retain(|f| f.key != key(9, 1, 10) && f.key != key(9, 1, 20));
+    files.extend([file(9, 1, 10, ten), file(9, 1, 20, twenty)]);
+    files
 }
 
+/// Two old snapshots listed in the wrong order go as they do in the right one, and the newest
+/// state still restores: the order of the times holds nothing.
 #[test]
-fn equal_snapshot_created_at_are_not_backwards() {
-    let mut files = ladder();
-    files.retain(|f| f.key != key(9, 1, 20));
-    files.push(file(9, 1, 20, created_at_of(10)));
-    assert!(matches!(run(files), Retention::Delete(_)));
+fn old_snapshots_listed_out_of_order_are_deleted_as_usual() {
+    let files = ladder_with_snapshots_listed_at(created_at_of(20), created_at_of(10));
+    let gone = keys(&run(files.clone()));
+    assert_eq!(gone, expected_ladder_deletes());
+    let rest = plan(&without(&inv(files), &gone), KeyTarget::Latest);
+    assert!(restores(&rest, txid(30)), "{rest:?}");
+}
+
+/// An old snapshot after one listed inside the retention period stays with it: only the
+/// snapshots before the first one inside the period go.
+#[test]
+fn an_old_snapshot_after_a_young_one_stays_until_the_young_one_ages_out() {
+    let files = ladder_with_snapshots_listed_at(created_at_of(30), created_at_of(20));
+    let covered: Vec<FileKey> = (25..=29).map(|n| key(0, n, n)).collect();
+    assert_eq!(keys(&run(files)), covered);
+}
+
+/// Restores to an instant after retention ran over snapshots listed out of order, both when it
+/// deleted them and when a young one kept an old one. Transaction `n` was committed at
+/// `created_at_of(n)`, so an answer is right only when it ends at the last one before the
+/// instant; every other instant is refused, never answered with an older state.
+#[test]
+fn a_restore_to_an_instant_after_out_of_order_retention_is_exact_or_refused() {
+    let listed = [
+        (created_at_of(20), created_at_of(10)),
+        (created_at_of(30), created_at_of(20)),
+    ];
+    for (ten, twenty) in listed {
+        let mut files = ladder_with_snapshots_listed_at(ten, twenty);
+        files.extend((31..=33).map(|n| file(0, n, n, created_at_of(n))));
+        let gone = keys(&run(files.clone()));
+        let after = without(&inv(files), &gone);
+        let mut served = BTreeSet::new();
+        for n in 1..=33 {
+            for (instant, newest) in [(created_at_of(n), n - 1), (created_at_of(n) + 1, n)] {
+                let target = RestoreTarget::AsOf(at(instant));
+                let outcome = crate::plan::plan_reference(&after, target);
+                if let Some(chain) = outcome.chain() {
+                    assert_eq!(chain.reaches().get(), newest, "instant {instant}");
+                    served.insert(newest);
+                }
+            }
+        }
+        assert_eq!(served, BTreeSet::from([30, 31, 32, 33]), "after {gone:?}");
+    }
 }
 
 /// Resets the test hook when dropped, so a failing assertion cannot leak it.
@@ -1889,6 +1923,103 @@ fn retention_r_prime_jobs_are_restore_safe() {
     }
     println!("deleted {deleted_total} keys");
     assert!(deleted_total > 1000);
+}
+
+/// A writer's listing with its listed times dealt out to its files in any order, as a copy
+/// that wrote the files in another order leaves them.
+fn listing_with_times_in_any_order() -> impl Strategy<Value = Vec<FileInfo>> {
+    (1..=u64::MAX).prop_flat_map(|seed| {
+        let files = gen_listing(&mut Xs(seed), Shape::Writer);
+        let times: Vec<ListedTime> = files.iter().map(|f| f.listed).collect();
+        Just(times).prop_shuffle().prop_map(move |times| {
+            files
+                .iter()
+                .zip(times)
+                .map(|(f, listed)| FileInfo { listed, ..*f })
+                .collect::<Vec<FileInfo>>()
+        })
+    })
+}
+
+/// A listing, which of the instants in [`anchors`] it is, and which of [`configs`] applies.
+fn any_order_case() -> impl Strategy<Value = (Vec<FileInfo>, prop::sample::Index, usize)> {
+    (
+        listing_with_times_in_any_order(),
+        any::<prop::sample::Index>(),
+        0usize..4,
+    )
+}
+
+/// What retention keeps, stated without the order of the listed times: the newest snapshot,
+/// every snapshot listed inside the retention period, and every file that a restore from the
+/// first kept snapshot up reads. Returns whether it deleted a snapshot from a listing whose
+/// snapshot times run backwards somewhere.
+fn check_kept_in_any_order(
+    (files, instant, which): (Vec<FileInfo>, prop::sample::Index, usize),
+) -> bool {
+    let cfg = &configs()[which];
+    let now = *instant.get(&anchors(&files, cfg));
+    let cutoff = now.min(newest_created_at(&files)) - millis(cfg.snapshot_retention());
+    let before = inv(files);
+    let gone = match retention(&before, at(now), cfg, None) {
+        Retention::Delete(job) => job.keys().to_vec(),
+        Retention::Wait { .. } => Vec::new(),
+        Retention::Held(hold) => panic!("the order of the times held every delete: {hold}"),
+    };
+    let after = without(&before, &gone);
+    let snaps = before.level(Level::SNAPSHOT);
+    let kept = after.level(Level::SNAPSHOT);
+    assert_eq!(kept.last(), snaps.last(), "the newest snapshot: {gone:?}");
+    for snap in snaps {
+        let listed = snap.created_at().unwrap().at().unix_millis();
+        assert!(
+            listed < cutoff || kept.contains(snap),
+            "{} is inside the period: {gone:?}",
+            snap.key
+        );
+    }
+    let first_kept = kept.first().unwrap().key.range().max();
+    for raw in first_kept.get()..=before.newest().unwrap().get() {
+        let t = Txid::new(raw).unwrap();
+        if restores(&plan(&before, KeyTarget::Txid(t)), t) {
+            let now_plan = plan(&after, KeyTarget::Txid(t));
+            assert!(
+                restores(&now_plan, t) || inside_a_kept_file(&after, t),
+                "{t} no longer restores after {gone:?}: {now_plan:?}"
+            );
+        }
+    }
+    let times: Vec<i64> = snaps
+        .iter()
+        .map(|s| s.created_at().unwrap().at().unix_millis())
+        .collect();
+    kept.len() < snaps.len() && !times.is_sorted()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    #[test]
+    fn retention_keeps_what_it_promises_whatever_order_the_times_are_listed_in(
+        case in any_order_case(),
+    ) {
+        check_kept_in_any_order(case);
+    }
+}
+
+/// The property above is not empty: its cases include deletes of snapshots whose times run
+/// backwards. Drawn from the same strategy with proptest's fixed generator, so the count does
+/// not change from run to run.
+#[test]
+fn the_cases_listed_in_any_order_include_snapshot_deletes() {
+    let mut runner = TestRunner::deterministic();
+    let deleted = (0..400)
+        .filter(|_| {
+            let case = any_order_case().new_tree(&mut runner).unwrap().current();
+            check_kept_in_any_order(case)
+        })
+        .count();
+    assert!(deleted > 10, "only {deleted} of 400 deleted a snapshot");
 }
 
 // The clock from the lasts and snapshot starts.
