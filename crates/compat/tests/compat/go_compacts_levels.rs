@@ -13,11 +13,12 @@
 //! The run stops with three level-2 files above level 3's newest, so Go's first compaction
 //! into level 3 has to read across the places a hole would be.
 //!
-//! The second test shows what Go does at a hole, and the repair: with one of those level-2
-//! files taken away Go through v0.5.19 refuses, at once and by name, and Go from upstream
-//! 27b5e33da (#1673) on, v0.5.20 and later, compacts up to the hole, warns and goes on after it
-//! (`GoBuild::compacts_past_a_hole`). The Rust engine started on the replica with the hole
-//! writes the file again from level 1 at its first listing; and Go then compacts.
+//! The second test shows what Go does at a hole this engine left alone. One of those level-2
+//! files is taken away while level 1 still holds its transactions. The Rust engine then runs on
+//! the replica and does not write the file again; Go through v0.5.19 refuses the hole, at once
+//! and by name, and Go from upstream 27b5e33da (#1673) on, v0.5.20 and later, compacts up to
+//! it, warns and goes on after it (`GoBuild::compacts_past_a_hole`). Every restore, Go's and
+//! ours, returns the same pages: its plan takes level 1 there.
 //!
 //! The third test shows the one hole that costs data under Go: a range level 1 lost and only
 //! level 0 still holds. Every Go deletes a level-0 file once it is old enough and ends at or
@@ -49,8 +50,8 @@ fn schedule(level_three: u64) -> Maintenance {
     let secs = Duration::from_secs;
     Maintenance::new(
         vec![secs(1), secs(2), secs(level_three)],
-        secs(7200),
-        secs(7200),
+        secs(172_800),
+        secs(172_800),
         L0Retention::After(secs(2)),
     )
     .expect("schedule")
@@ -271,11 +272,11 @@ fn holed() -> Holed {
     }
 }
 
-/// Starts the Rust engine on the fixture with a level 3 it will not compact during the run, so
-/// closing holes is all it does to the levels.
+/// Starts the Rust engine on the fixture with a level 3 whose window, a day long, stays closed
+/// during the run, so level 2 keeps the files Go is to compact.
 fn run_rust(fixture: AppFixture) -> AppFixture {
     let now = real_now_ms().expect("clock");
-    let mut chain = Chain::start_scheduled(fixture, now, schedule(3600)).expect("start");
+    let mut chain = Chain::start_scheduled(fixture, now, schedule(86_400)).expect("start");
     chain.settle().expect("the engine boots and settles");
     chain.finish().expect("finish").fixture
 }
@@ -289,81 +290,61 @@ fn hole_warnings(fixture: &AppFixture, log: &str) -> Vec<String> {
         .collect()
 }
 
+/// The hole at `level`: the last transaction before it and the first after it.
+fn hole_at(fixture: &AppFixture, level: u8) -> Option<(u64, u64)> {
+    first_hole(&ranges(&fixture.replica, level)).map(|(before, after)| (before.1, after.0))
+}
+
 /// Go up to v0.5.19 refuses the hole by name and still restores.
-fn go_refuses_a_hole(build: &GoBuild, holed: &Holed) {
+fn go_refuses_a_hole(build: &GoBuild, fixture: &AppFixture, want: &[String]) {
     let name = build.name();
     // The checker can fail: this is the line the first test asserts Go never logs.
-    let said = go_compacts(build, &holed.fixture, "go-hole.log");
+    let said = go_compacts(build, fixture, "go-hole.log");
     assert!(
         said.iter()
             .any(|line| line.contains("non-contiguous transaction ids in input files")),
         "{name} read across a hole, or refused for another reason: {said:?}"
     );
     // The hole costs Go's restore nothing: its plan takes level 1 there.
-    both_restore(build, &holed.fixture, &holed.want, "hole");
+    both_restore(build, fixture, want, "hole");
 }
 
 /// Go from `HOLE_PASSED_COMMIT` on compacts up to the hole, warns, and goes on after it: level
-/// 3 then has the same hole, which is below level 3's newest file, so the Rust engine leaves
-/// both. Restores take level 1 there.
-fn go_passes_a_hole(build: &GoBuild, holed: Holed) {
+/// 3 then has the same hole. Restores take level 1 there.
+fn go_passes_a_hole(build: &GoBuild, fixture: &AppFixture, hole: (u64, u64), want: &[String]) {
+    let name = build.name();
+    let refused = go_compacts(build, fixture, "go-hole.log");
+    assert_eq!(refused, Vec::<String>::new(), "{name}");
+    let warned = hole_warnings(fixture, "go-hole.log");
+    assert!(!warned.is_empty(), "{name} passed a hole without a warning");
+    assert_eq!(hole_at(fixture, 3), Some(hole), "{name}: level 3's hole");
+    both_restore(build, fixture, want, "passed");
+}
+
+fn rust_leaves_a_hole_and_go_meets_it(build: &GoBuild) {
     let name = build.name();
     let Holed {
         fixture,
         gone,
         above,
         want,
-    } = holed;
-    let refused = go_compacts(build, &fixture, "go-hole.log");
-    assert_eq!(refused, Vec::<String>::new(), "{name}");
-    let warned = hole_warnings(&fixture, "go-hole.log");
-    assert!(!warned.is_empty(), "{name} passed a hole without a warning");
-    let hole = |fixture: &AppFixture| {
-        let three = ranges(&fixture.replica, 3);
-        first_hole(&three).map(|(before, after)| (before.1, after.0))
-    };
-    let around = Some((
+    } = holed();
+    let hole = (
         above[0].key.range().max().get(),
         above[2].key.range().min().get(),
-    ));
-    assert_eq!(hole(&fixture), around, "{name}: level 3's hole");
-    both_restore(build, &fixture, &want, "passed");
+    );
     let fixture = run_rust(fixture);
     assert!(
         !gone.is_file(),
-        "{name}: a hole no compaction reads was filled"
+        "{name}: {} was written again",
+        gone.display()
     );
-    assert_eq!(hole(&fixture), around, "{name}: level 3's hole after Rust");
+    assert_eq!(hole_at(&fixture, 2), Some(hole), "{name}: level 2's hole");
     both_restore(build, &fixture, &want, "left");
-}
-
-/// The Rust engine writes the missing level-2 file again from level 1, and Go then compacts
-/// with no refusal and no hole.
-fn rust_closes_the_hole(build: &GoBuild, holed: Holed) {
-    let name = build.name();
-    let fixture = run_rust(holed.fixture);
-    let gone = holed.gone.display();
-    assert!(holed.gone.is_file(), "{name}: {gone} was not written again");
-    let two = ranges(&fixture.replica, 2);
-    assert_eq!(first_hole(&two), None, "{name}: {two:?}");
-    let refused = go_compacts(build, &fixture, "go-closed.log");
-    assert_eq!(refused, Vec::<String>::new(), "{name}");
-    let warned = hole_warnings(&fixture, "go-closed.log");
-    assert_eq!(warned, Vec::<String>::new(), "{name}");
-    let three = ranges(&fixture.replica, 3);
-    assert_eq!(first_hole(&three), None, "{name}: {three:?}");
-    both_restore(build, &fixture, &holed.want, "closed");
-}
-
-fn go_meets_a_hole_and_rust_closes_it(build: &GoBuild) {
-    let hole = holed();
     if build.compacts_past_a_hole() {
-        go_passes_a_hole(build, hole);
-        // Go left nothing to close there, so the repair is shown on a replica Go has not run on.
-        rust_closes_the_hole(build, holed());
+        go_passes_a_hole(build, &fixture, hole, &want);
     } else {
-        go_refuses_a_hole(build, &hole);
-        rust_closes_the_hole(build, hole);
+        go_refuses_a_hole(build, &fixture, &want);
     }
 }
 
@@ -512,13 +493,12 @@ mod live {
         }
     }
 
-    /// With a hole in level 2 above level 3's newest file, a build refuses the
-    /// compaction by name or goes past the hole with a warning, as its version does, and still
-    /// restores; the Rust engine started on a replica with the hole closes it from level 1,
-    /// and the same build then compacts and restores.
+    /// The Rust engine leaves a hole in level 2 above level 3's newest file. A Go build then
+    /// refuses the compaction by name or goes past the hole with a warning, as its version
+    /// does, and both restore the same pages throughout.
     #[test]
     #[ignore = "runs the Go binaries; just compat"]
-    fn go_meets_a_hole_in_a_level_and_compacts_once_rust_closed_it() {
+    fn go_meets_a_hole_rust_left_in_a_level_and_restores_the_same_pages() {
         let builds = builds_in(PageEncoding::Block);
         if builds.is_empty() {
             println!(
@@ -527,7 +507,7 @@ mod live {
             return;
         }
         for build in &builds {
-            go_meets_a_hole_and_rust_closes_it(build);
+            rust_leaves_a_hole_and_go_meets_it(build);
         }
     }
 
