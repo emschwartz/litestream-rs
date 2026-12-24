@@ -1,0 +1,9 @@
+# A finished compaction is remembered at the timers' time as if it were the wall clock's. After the
+# wall clock steps back an hour the timers read an hour ahead, so once the pause is over the first
+# compaction closes its level's windows for another hour, and so does each one after it.
+name = "compaction-remembered-on-the-timers-clock"
+fix = "claude/timers-monotonic"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["wall_steps::compaction_goes_on_in_the_same_process_once_the_clock_has_passed"]
+unaided_miss = "The histories never step the wall clock alone (docs/decisions/D778.md). A drawn jump back is at most a minute and leaves the windows closed that much longer, and the check that asks whether levels go on compacting starts the engine again first, which forgets what this plant remembers wrongly."
