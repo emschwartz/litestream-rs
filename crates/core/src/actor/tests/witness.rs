@@ -322,6 +322,34 @@ fn the_takeover_before_a_refused_copy_drop_covers_a_torn_looking_tail() {
     );
 }
 
+/// A killed process's put of staged file 3 lands once the next boot has listed the replica, and
+/// that boot refuses its copy of 3. The takeover record is kept through 3 before the copy goes, so
+/// a crash before the snapshot is staged does not leave the boot after it to take the file for
+/// another writer's.
+#[test]
+fn a_put_that_lands_after_the_boots_listing_is_the_engines_own_once_its_copy_is_refused() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
+    let key = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(3).unwrap()));
+    rig.remote.hidden.lock().unwrap().push(key);
+    misplace_staged_tail(&rig);
+    rig.wal.force_restart();
+    rig.commit(4);
+    // The boot drops the copy, and the process dies with the snapshot unstaged.
+    rig.staging.refuse_uploads.store(true, Ordering::SeqCst);
+    rig.settle(&mut Actor::new(cfg()), T0 + 2);
+    assert_eq!(staged(&rig), vec![2]);
+
+    rig.staging.refuse_uploads.store(false, Ordering::SeqCst);
+    rig.remote.hidden.lock().unwrap().clear();
+    let mut next = Actor::new(cfg());
+    next.remember_takeover(rig.takeover.expect("a takeover was kept before the drop"));
+    let seen = rig.settle(&mut next, T0 + 3);
+    no_stop(&seen);
+    assert_eq!(restored(&rig), 4);
+}
+
 /// Every staged file's bytes, by transaction.
 fn staged_bytes(rig: &Rig) -> Vec<(u64, Vec<u8>)> {
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();

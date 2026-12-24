@@ -324,12 +324,18 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             }
             let from = key.range().min();
             gate.vouch(tip)?;
-            drop_staged_from(staging, from, unsent, Remember::Record).await?;
             // A read, not a listing: a listing may lag the replica's writes, and one that
             // leaves the key out would let new content take a transaction the replica holds.
+            // It comes before the drop, so that the record reaches a put of a killed process
+            // that landed after this boot's listing: once the copy is gone, nothing else says
+            // the file is this engine's (docs/decisions/D766.md).
             let held = crate::store::exists(remote, &key)
                 .await
                 .map_err(|err| R::fault(&err))?;
+            if held {
+                gate.vouch(Some(key.range().max()))?;
+            }
+            drop_staged_from(staging, from, unsent, Remember::Record).await?;
             if held && tip.map_or(Some(Txid::MIN), Txid::next) == Some(from) {
                 upload = UploadState::At(Some(from));
             }
