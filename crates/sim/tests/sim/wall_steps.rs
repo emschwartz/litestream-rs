@@ -91,9 +91,9 @@ fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
     );
 }
 
-/// The wall clock steps back an hour, and the process runs on until the clock has passed the time it had read: it
-/// compacts level 1 again in window after window. The run's own check cannot say so, because it
-/// boots the engine first, and a new process remembers no closed window.
+/// The wall clock steps back an hour, and the process runs on until the clock has passed the time
+/// it had read: it compacts level 1 again in window after window. The run's own check cannot say
+/// so, because it boots the engine first, and a new process remembers no closed window.
 #[test]
 fn compaction_goes_on_in_the_same_process_once_the_clock_has_passed() {
     let mut ops: Vec<Op> = windows(3).collect();
