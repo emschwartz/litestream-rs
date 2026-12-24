@@ -160,7 +160,6 @@ enum Call {
     Passive,
     PassiveWaiting,
     Truncate,
-    Full,
     Backlog,
     RenewRead,
     BumpSeq,
@@ -229,7 +228,6 @@ impl Checkpointer for RealCk {
             CheckpointMode::Passive => Call::Passive,
             CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
-            CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,
         };
         self.record(call, Some(run));
@@ -296,7 +294,6 @@ impl Checkpointer for ModelCk {
             CheckpointMode::Passive => Call::Passive,
             CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
-            CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,
         };
         let event = self.next(call);
@@ -435,7 +432,7 @@ impl<S: WalSource, P: PageSource, C: Checkpointer> Engine<S, P, C> {
             &self.staging,
             &lsr_core::CheckpointConfig::default(),
             None,
-            &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
+            &mut || Timestamp::from_unix_millis(self.now),
         ))
         .expect("checkpoint");
         let did = format!("{:?} {:?}", done.outcome, done.staged.files());

@@ -72,7 +72,6 @@ impl CallTotals {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CheckpointTotals {
     passive: CallTotals,
-    full: CallTotals,
     truncate: CallTotals,
 }
 
@@ -88,7 +87,6 @@ impl CheckpointTotals {
             CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
                 self.passive
             }
-            CheckpointMode::Full => self.full,
             CheckpointMode::Truncate => self.truncate,
         }
     }
@@ -98,7 +96,6 @@ impl CheckpointTotals {
             CheckpointMode::Passive | CheckpointMode::PassiveWaiting | CheckpointMode::Backlog => {
                 &mut self.passive
             }
-            CheckpointMode::Full => &mut self.full,
             CheckpointMode::Truncate => &mut self.truncate,
         }
     }
@@ -168,7 +165,6 @@ impl WorkCounts {
         disk_full: false,
         checkpoints: CheckpointTotals {
             passive: CallTotals::ZERO,
-            full: CallTotals::ZERO,
             truncate: CallTotals::ZERO,
         },
     };
@@ -214,11 +210,7 @@ impl WorkCounts {
     }
 
     pub(crate) fn add_checkpoints(&mut self, tick: CheckpointTotals) {
-        for mode in [
-            CheckpointMode::Passive,
-            CheckpointMode::Full,
-            CheckpointMode::Truncate,
-        ] {
+        for mode in [CheckpointMode::Passive, CheckpointMode::Truncate] {
             self.checkpoints.get_mut(mode).add(tick.get(mode));
         }
     }

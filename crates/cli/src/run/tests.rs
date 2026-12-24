@@ -370,8 +370,8 @@ fn dry_run_over_s3_plans_what_the_restore_applies() {
     assert!(read_total > 0, "an as-of target read created-at times");
 }
 
-/// A publish that failed says whether the database is at the output: before the link it
-/// is not there; after it, it is there (complete and verified) but may not be durable.
+/// A publish that failed says whether the database is at the output: before the rename
+/// it is not there; after it, it is there (complete and verified) but may not be durable.
 #[test]
 fn a_publish_failure_says_whether_the_database_is_visible() {
     let output = Path::new("/restore/app.db");
@@ -379,7 +379,15 @@ fn a_publish_failure_says_whether_the_database_is_visible() {
         (
             lsr_replica::local::PublishError::NotVisible {
                 target: output.to_owned(),
-                step: lsr_replica::local::PublishStep::Link,
+                step: lsr_replica::local::PublishStep::Rename,
+                source: std::io::Error::other("disk full"),
+            },
+            false,
+        ),
+        (
+            lsr_replica::local::PublishError::JournalsRemoved {
+                target: output.to_owned(),
+                step: lsr_replica::local::PublishStep::Rename,
                 source: std::io::Error::other("disk full"),
             },
             false,

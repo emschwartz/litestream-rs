@@ -215,7 +215,7 @@ impl Rig {
             &self.staging,
             &lsr_core::CheckpointConfig::default(),
             None,
-            &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
+            &mut || Timestamp::from_unix_millis(self.now),
         ))
         .expect("checkpoint");
         self.position = Some(done.staged.position());
@@ -507,7 +507,7 @@ fn the_barrier_waits_for_no_one() {
 pub(crate) fn step_after_recovery(
     recovered: lsr_core::Recovered,
     position: Option<&lsr_core::Position>,
-) -> Result<Step, lsr_core::StopCause> {
+) -> Result<Step, lsr_core::DegradedCause> {
     match recovered {
         lsr_core::Recovered::Continue(position) => Ok(Step::Incremental(position)),
         lsr_core::Recovered::WalRestarted(position) => Ok(Step::NewGeneration(position)),
@@ -516,6 +516,6 @@ pub(crate) fn step_after_recovery(
             prev_timestamp: position.map(lsr_core::Position::timestamp),
             cause,
         }),
-        lsr_core::Recovered::Stop(cause) => Err(cause),
+        lsr_core::Recovered::Fail(cause) => Err(cause),
     }
 }

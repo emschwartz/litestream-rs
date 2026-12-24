@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use lsr_ltx::{Timestamp, Txid};
 
 use super::Actor;
-use crate::fault::{DegradedCause, StopCause};
+use crate::fault::{DegradedCause, MAX_BACKOFF, StopCause};
 use crate::inventory::EmptyLevels;
 #[cfg(any(test, feature = "testing"))]
 use crate::maintain::RetentionMode;
@@ -70,7 +70,8 @@ impl Task {
 pub struct Degraded {
     /// The newest failure's cause.
     pub cause: DegradedCause,
-    /// When the task first failed this way without a success between.
+    /// When the task first failed this way without a success between; for `Bug`, the first
+    /// since the engine last ran [`MAX_BACKOFF`] without one.
     pub since: Timestamp,
     /// Failures in a row, the first included.
     pub retries: u32,
@@ -256,6 +257,13 @@ pub(super) struct Tasks {
     upload: Retry,
     prune: Retry,
     maintain: Retry,
+    /// The bugs met since the engine last ran [`MAX_BACKOFF`] without one: what degrades the
+    /// sync task when nothing else does, and the count that doubles the wait before a rebuild.
+    /// Apart from the tasks' own, which a success or another cause replaces
+    /// (`docs/decisions/D771.md`).
+    bug: Option<Degraded>,
+    /// When `bug` ends if no other comes: [`MAX_BACKOFF`] after the last boot.
+    clean_at: Option<Timestamp>,
 }
 
 impl Tasks {
@@ -295,16 +303,49 @@ impl Tasks {
         *self.get_mut(to) = std::mem::take(self.get_mut(from));
     }
 
+    pub(super) fn degraded(&self, task: Task) -> Option<Degraded> {
+        let bug = self.bug.filter(|_| task == Task::Sync);
+        self.get(task).degraded().or(bug)
+    }
+
     pub(super) fn any_degraded(&self) -> bool {
-        Task::ALL
-            .iter()
-            .any(|task| self.get(*task).degraded().is_some())
+        Task::ALL.iter().any(|task| self.degraded(*task).is_some())
+    }
+
+    /// Counts a bug met at `now`, which takes the sync task's degradation from any other.
+    pub(super) fn bug(&mut self, now: Timestamp) -> Degraded {
+        let (since, met) = self.bug.map_or((now, 0), |was| (was.since, was.retries));
+        let bug = Degraded {
+            cause: DegradedCause::Bug,
+            since,
+            retries: met.saturating_add(1),
+        };
+        self.bug = Some(bug);
+        self.clean_at = None;
+        self.sync.degraded = None;
+        bug
+    }
+
+    /// A stop does not sit out a bug's wait.
+    pub(super) const fn release_bug_wait(&mut self) {
+        if self.bug.is_some() {
+            self.sync.probe();
+        }
+    }
+
+    /// Starts the clean run that ends a bug's degradation: a boot succeeded.
+    pub(super) fn booted(&mut self, now: Timestamp) {
+        self.clean_at = self.bug.map(|_| now.saturating_add(MAX_BACKOFF));
     }
 
     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).
     pub(super) fn expire(&mut self, now: Timestamp) {
         for task in Task::ALL {
             self.get_mut(task).expire(now);
+        }
+        if self.clean_at.is_some_and(|at| now >= at) {
+            self.bug = None;
+            self.clean_at = None;
         }
     }
 }

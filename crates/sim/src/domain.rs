@@ -18,15 +18,15 @@
 //! The tables are matches with no wildcard arm, so a new operation or error variant breaks the
 //! build here until someone decides its cells. Histories draw from the table only when the run's
 //! mix sets [`crate::Weights::error_domain`], drawn last in the swarm mix, so every recorded
-//! history keeps its draws. [`expected_stop`] and [`source_stop`] say which stop each drawn
-//! error legitimately causes, for the runner's expected-stop bookkeeping; they are written here,
+//! history keeps its draws. [`expected_stop`] and [`source_stop`] say which persistent cause each drawn
+//! error legitimately causes, for the runner's expected-cause bookkeeping; they are written here,
 //! not taken from the engine's fault policy, so the check does not share the engine's beliefs.
 
 use std::io::ErrorKind;
 use std::time::Duration;
 
 use lsr_core::{
-    CorruptCause, Denial, Entropy, SeededEntropy, SourceError, SourceOp, StopCause, StoreError,
+    CorruptCause, DegradedCause, Denial, Entropy, SeededEntropy, SourceError, SourceOp, StoreError,
     StoreOp,
 };
 use lsr_ltx::{PageNo, PageSize};
@@ -407,13 +407,13 @@ pub fn possible_store(target: Target, op: StoreOp, err: StoreError) -> StoreErro
     }
 }
 
-/// The stop a source error legitimately causes, if any: written
-/// from the engine's contract (BEHAVIOR's stop conditions), not taken from its policy.
+/// The persistent cause a source error legitimately causes, if any: written
+/// from the engine's contract (BEHAVIOR's degraded states), not taken from its policy.
 #[must_use]
-pub const fn source_stop(err: SourceError) -> Option<StopCause> {
+pub const fn source_stop(err: SourceError) -> Option<DegradedCause> {
     match err {
-        SourceError::FsyncFailed => Some(StopCause::WalSyncFailed),
-        SourceError::Unlinked => Some(StopCause::WalUnlinked),
+        SourceError::FsyncFailed => Some(DegradedCause::WalSyncFailed),
+        SourceError::Unlinked => Some(DegradedCause::WalUnlinked),
         SourceError::Io(_)
         | SourceError::DiskFull
         | SourceError::Busy
@@ -689,18 +689,18 @@ pub const fn refused_before_acting(err: &StoreError) -> bool {
     }
 }
 
-/// The stop a store error on `target` legitimately causes, if any. The staging store's errors
+/// The persistent cause a store error on `target` legitimately causes, if any. The staging store's errors
 /// all retry: an operator can fix the directory without a restart.
 #[must_use]
-pub const fn store_stop(target: Target, err: &StoreError) -> Option<StopCause> {
+pub const fn store_stop(target: Target, err: &StoreError) -> Option<DegradedCause> {
     match (target, store_class(err)) {
-        (Target::Remote, StoreClass::Denied) => Some(StopCause::StoreDenied),
-        (Target::Remote, StoreClass::Refused) => Some(StopCause::StoreRefused),
+        (Target::Remote, StoreClass::Denied) => Some(DegradedCause::StoreDenied),
+        (Target::Remote, StoreClass::Refused) => Some(DegradedCause::StoreRefused),
         // A refusal is drawn by no run ([`ROOT_IS_LAYOUT`]).
         (Target::Remote, StoreClass::RootRefused) => None,
-        (Target::Remote, StoreClass::Corrupt) => Some(StopCause::RemoteCorrupt),
+        (Target::Remote, StoreClass::Corrupt) => Some(DegradedCause::RemoteCorrupt),
         (Target::Remote, StoreClass::CreateOnlyUnsupported) => {
-            Some(StopCause::ConditionalWritesUnsupported)
+            Some(DegradedCause::ConditionalWritesUnsupported)
         }
         (
             Target::Remote,
