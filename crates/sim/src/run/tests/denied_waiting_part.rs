@@ -1,0 +1,111 @@
+//! A part of a level-0 upload refused after the tick's last poll of that upload, in a tick that
+//! then ends idle.
+//!
+//! The upload step asks the upload about its parts, is told one is still on its way, and gives the
+//! tick to the other work. The part is answered after that: in a run, when a maintenance job
+//! asks about its own parts, since the store's lanes are shared. With no other work left the tick
+//! ends `Idle`, and the engine has not seen the refusal.
+//!
+//! A scenario can land a part only between ticks, where the judge charges its refusal to no tick.
+//! So the engine runs a tick that asks and ends idle, the part is then landed by hand between
+//! the judge's baseline and its judgement, and the judge is told such a tick again.
+
+use lsr_core::{Event, Next, Tick};
+use lsr_store_s3::Shape;
+
+use super::denied_job_part::{apply, started};
+use super::*;
+use crate::generate::{DenialCode, HttpFault, HttpShape, PartsOp};
+use crate::remote::Parts;
+
+/// Whether the newest multipart upload the replica was asked to create is a level-0 file's.
+fn newest_upload_is_level_zero(runner: &Runner) -> bool {
+    let wire = runner.w.remote_raw.wire().expect("the replica on S3");
+    wire.requests_from(0)
+        .iter()
+        .rfind(|request| request.shape == Some(Shape::CreateMultipart))
+        .is_some_and(|request| request.path.contains("/0000/"))
+}
+
+/// Whether the last tick ended with nothing done.
+fn last_tick_was_idle(runner: &Runner) -> bool {
+    runner
+        .report
+        .trace
+        .iter()
+        .rfind(|line| line.contains("tick: "))
+        .is_some_and(|line| line.contains("event: Idle"))
+}
+
+/// The engine asks a level-0 upload about its part, is told to wait, and ends the tick idle. The
+/// part is refused after that. The tick owes no report; the upload's next poll gives it.
+#[test]
+fn a_part_refused_after_its_last_poll_of_an_idle_tick_is_reported_at_the_next() {
+    let opts = Opts {
+        remote_s3: true,
+        // Small enough that every file goes in parts, and one part at a time.
+        remote_parts: Parts::new(64, 1),
+        trace: true,
+        ..Opts::default()
+    };
+    let mut runner = Runner::configured(Seed::new(1), &opts);
+    let commit = Op::Commit {
+        pages: 3,
+        grow: true,
+    };
+    // The first file goes to level 9; the next is a level-0 one. From then parts land by hand.
+    for op in [&Op::Shutdown, &commit, &Op::Shutdown] {
+        apply(&mut runner, op);
+    }
+    apply(&mut runner, &Op::Parts(PartsOp::ByHand));
+    apply(&mut runner, &commit);
+    let mut waits = false;
+    for _ in 0..400 {
+        apply(&mut runner, &Op::Tick);
+        let level_zero = started(&runner) == 1 && newest_upload_is_level_zero(&runner);
+        waits = level_zero && last_tick_was_idle(&runner);
+        if waits {
+            break;
+        }
+        // Every part of another upload lands.
+        if !level_zero && started(&runner) > 0 {
+            apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+        }
+    }
+    assert!(
+        waits,
+        "no idle tick with a level-0 part on its way: {:#?}",
+        runner.report.trace
+    );
+
+    runner.denials_baseline();
+    let denied = HttpFault::Denied(HttpShape::UploadPart, DenialCode::NoSuchBucket);
+    apply(&mut runner, &Op::HttpFault(denied));
+    apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+    let wire = runner.w.remote_raw.wire().expect("the replica on S3");
+    assert!(
+        wire.fired_paths()
+            .last()
+            .is_some_and(|path| path.contains("/0000/")),
+        "the refused part was not the level-0 file's"
+    );
+    let idle = TickEnd::Done(Tick::Ran {
+        event: Event::Idle,
+        next: Next::Now,
+    });
+    runner
+        .judge_denials(&idle)
+        .unwrap_or_else(|violation| panic!("{violation}"));
+
+    apply(&mut runner, &Op::Tick);
+    assert_eq!(
+        runner.report.reach.get("http_fault.denial_reported_later"),
+        1,
+        "{:#?}",
+        runner.report.trace
+    );
+    apply(&mut runner, &Op::Parts(PartsOp::BySeed));
+    runner
+        .finish()
+        .unwrap_or_else(|violation| panic!("{violation}"));
+}
