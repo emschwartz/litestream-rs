@@ -997,10 +997,10 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     let result = match mode {
         CheckpointMode::Passive => protocol.checkpoint(false).await,
         CheckpointMode::Truncate => protocol.checkpoint(true).await,
-        // The policy decides PASSIVE or TRUNCATE; nothing runs FULL, and only the protocol itself
-        // copies a backlog or asks for the waiting PASSIVE ahead of its TRUNCATE.
-        CheckpointMode::Full | CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
-            Err(BugSite::FullCheckpointInProtocol.hit())
+        // The policy decides PASSIVE or TRUNCATE; only the protocol itself copies a backlog or
+        // asks for the waiting PASSIVE ahead of its TRUNCATE.
+        CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
+            Err(BugSite::ProtocolOnlyCheckpoint.hit())
         }
     };
     let staged = protocol.staged;
