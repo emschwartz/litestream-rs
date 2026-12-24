@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 93712b477..3b8003f0c 100644
+--- a/crates/core/src/actor/boot.rs
++++ b/crates/core/src/actor/boot.rs
+@@ -770,7 +770,7 @@ impl Actor {
+             Ok(found) => found,
+             Err(step) => {
+                 let tick = self.boot_step(step, took(), now);
+-                if matches!(step, BootStep::Unread(_)) {
++                if false && matches!(step, BootStep::Unread(_)) {
+                     return self.or_local(env, tick, now).await;
+                 }
+                 return tick;

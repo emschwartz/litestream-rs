@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 143825550..439b0d971 100644
+index 93712b477..81ce435c0 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -2931,7 +2931,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
-     .await?;
+@@ -302,7 +302,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
      let (lost, refused) = match bad {
          None => (None, None),
+         Some((_, Bad::Unlinked(fault))) => return Err(BootStep::Unread(fault)),
 -        Some((key, Bad::Unreadable)) if *suspect != Some(key) => {
 +        Some((key, Bad::Unreadable)) if false && *suspect != Some(key) => {
              *suspect = Some(key);
