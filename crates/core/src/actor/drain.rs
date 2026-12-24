@@ -103,6 +103,8 @@ pub(super) struct Facts {
 pub(super) struct Progress {
     /// The WAL's committed end is the synced position.
     pub wal_synced: bool,
+    /// Everything committed when the drain began is staged.
+    pub stop_staged: bool,
     /// A snapshot is owed.
     pub snapshot_pending: bool,
     /// The last step stopped at the cap with more committed.
@@ -119,6 +121,7 @@ pub(super) struct Progress {
 pub(super) const fn finished(progress: Progress) -> bool {
     let Progress {
         wal_synced,
+        stop_staged: _,
         snapshot_pending,
         more_wal,
         uploads_idle,
@@ -349,10 +352,11 @@ mod tests {
         #[test]
         fn a_finished_drain_leaves_no_staged_file(
             world in worlds(),
-            (wal_synced, snapshot_pending, more_wal) in any::<(bool, bool, bool)>(),
+            (wal_synced, stop_staged, snapshot_pending, more_wal) in any::<(bool, bool, bool, bool)>(),
         ) {
             let done = finished(Progress {
                 wal_synced,
+                stop_staged,
                 snapshot_pending,
                 more_wal,
                 uploads_idle: world.on_disk.is_empty(),
@@ -361,6 +365,21 @@ mod tests {
             if done {
                 prop_assert_eq!(world.files_on_disk(), 0, "{:?}", world);
             }
+        }
+
+        /// A drain whose commits up to its start are staged and sent has finished, however far the
+        /// WAL has moved since: an application that keeps committing cannot hold it.
+        #[test]
+        fn commits_made_during_a_drain_do_not_hold_it((wal_synced, more_wal) in any::<(bool, bool)>()) {
+            let done = finished(Progress {
+                wal_synced,
+                stop_staged: true,
+                snapshot_pending: false,
+                more_wal,
+                uploads_idle: true,
+                stage: Stage::Settled,
+            });
+            prop_assert!(done);
         }
 
         /// A report that cannot count says so: without a boot and a listing there is no number.

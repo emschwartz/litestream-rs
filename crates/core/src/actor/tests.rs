@@ -2699,6 +2699,7 @@ fn a_crash_between_the_drop_and_the_snapshot_boots_clean() {
 mod blocked_truncate;
 mod boot_reads_newest_once;
 mod boot_truncated;
+mod busy_drain;
 mod checkpoint_failed;
 mod create_only;
 mod degraded;

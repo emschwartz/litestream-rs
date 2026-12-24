@@ -174,6 +174,7 @@ impl Actor {
             wal_synced: wal
                 .committed()
                 .is_ok_and(|committed| !self.wal_moved(committed)),
+            stop_staged: false,
             snapshot_pending: self.pending().is_some(),
             more_wal: self.more_wal(),
             uploads_idle: self.uploads_idle(),
