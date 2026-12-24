@@ -34,7 +34,6 @@ use crate::fault::Fault;
 use crate::fault::role::Role;
 use crate::layout::FileKey;
 use crate::ltx_read::{LtxRead, ReadFault};
-use crate::store::ObjectStore;
 
 impl NewestStagedFile {
     /// The replica's level-0 file for `newest`, for tests.
@@ -42,7 +41,7 @@ impl NewestStagedFile {
     /// # Errors
     /// As [`Self::load_remote_in`].
     #[cfg(test)]
-    pub(crate) async fn load_remote<S: ObjectStore, R: Read + Seek>(
+    pub(crate) async fn load_remote<S: crate::store::ObjectStore, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,
         newest: lsr_ltx::Txid,
