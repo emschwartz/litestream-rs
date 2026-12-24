@@ -163,27 +163,33 @@ fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     )
     .unwrap();
     moved_until(&replicator, &clock, (POLL, 240), caught_up);
-    // The fake clock's time from the panic numbered `seen` to the next, in seconds. Only the
-    // test moves that clock, one poll interval at a time and only while the thread is parked.
+    // The report of the first tick that saw more than `seen` panics is stamped with that tick's
+    // own time: a reading of the clock taken here can be a step later.
     let next_panic = |seen: u64| {
-        let from = clock.now();
         moved_until(&replicator, &clock, (POLL, 400), |h| {
             h.counters.panics > seen
-        });
-        clock.now().saturating_duration_since(from).as_secs()
+        })
+        .reported_at
+    };
+    // The fresh engine boots when `want` seconds are up and not before: a second short of it the
+    // thread only waits, and at it the thread ticks with no further move of the clock.
+    let boots_after = |from: lsr_ltx::Timestamp, want: u64| {
+        let due = from.saturating_add(Duration::from_secs(want));
+        let left = due.saturating_duration_since(clock.now());
+        clock.advance(left.saturating_sub(POLL));
+        let early = crate::waiting::seen_or(&replicator, &clock, &|h| h.reported_at > from);
+        assert!(early.unwrap().is_none(), "booted before {want} s were up");
+        clock.advance(POLL);
+        wait(&replicator, |h| h.reported_at >= due);
     };
     faulty.upload_panics.store(7, Ordering::SeqCst);
     site.commit(1);
-    next_panic(0);
-    for (seen, want) in (1..).zip([10_u64, 20, 40, 80, 160, 300]) {
-        let waited = next_panic(seen);
-        // The boot comes when the wait ends and the upload that panics in a later tick, which
-        // may park until a poll or two on: up to 3 steps of the clock past the wait.
-        assert!(
-            (want..=want.saturating_add(3)).contains(&waited),
-            "the wait after panic {seen} was {waited} s, not {want}"
-        );
+    let mut panicked = next_panic(0);
+    for (seen, want) in (1..).zip([10, 20, 40, 80, 160, 300]) {
+        boots_after(panicked, want);
+        panicked = next_panic(seen);
     }
+    boots_after(panicked, 300);
     // The eighth upload goes through: the engine booted and runs, and still says why it waited.
     let running = moved_until(&replicator, &clock, (POLL, 400), caught_up);
     assert_eq!(
@@ -195,12 +201,7 @@ fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     wait(&replicator, |h| !h.is_degraded());
     faulty.upload_panics.store(2, Ordering::SeqCst);
     site.commit(1);
-    next_panic(7);
-    let waited = next_panic(8);
-    assert!(
-        (10..=13).contains(&waited),
-        "the wait after a clean run was {waited} s, not 10"
-    );
+    boots_after(next_panic(7), 10);
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }
