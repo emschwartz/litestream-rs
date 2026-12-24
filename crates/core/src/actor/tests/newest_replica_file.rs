@@ -149,12 +149,9 @@ fn with_nothing_staged_a_replica_newest_staged_file_that_reads_badly_at_boot_sto
     assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 2);
 }
 
-/// The replica is a transaction past the newest staged file and that file reads well for the
-/// upload task's read-back, then badly for the boot's own read: the boot goes on without the
-/// WAL's word on it, and the staged file's position gives the verdict.
-#[test]
-fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does_not_fail_the_boot()
-{
+/// Caught up through transaction 2, then staging as an older backup of it holds it:
+/// transaction 1 alone.
+fn staging_put_back() -> Rig {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     // Staging holds transaction 1 alone: its copy of the replica's first file.
@@ -174,6 +171,16 @@ fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does
         up.commit().await.unwrap();
     });
     assert_eq!(staged(&rig), vec![1]);
+    rig
+}
+
+/// The replica is a transaction past the newest staged file and that file reads well for the
+/// upload task's read-back, then badly for the boot's own read: the boot goes on without the
+/// WAL's word on it, and the staged file's position gives the verdict.
+#[test]
+fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does_not_fail_the_boot()
+{
+    let mut rig = staging_put_back();
     rig.remote
         .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
     let mut actor = Actor::new(cfg());
@@ -181,4 +188,52 @@ fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does
     // The read-back, the boot's read (the lie), then the page size's header read.
     assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 3);
     assert_eq!(boot, Tick::Stopped(StopCause::OtherWriter), "{boot:?}");
+}
+
+/// Staging put back from before the replica's newest file, over a WAL that restarted, under a
+/// takeover record that lets the boot go on. The boot asks the replica for its page size, and
+/// already holds the listing that names the newest files.
+#[test]
+fn a_boot_with_staging_behind_the_replica_lists_each_level_once() {
+    let mut rig = staging_put_back();
+    rig.wal.force_restart();
+    let mut actor = Actor::new(cfg());
+    actor.remember_takeover(crate::TakeoverRecord::through(Txid::new(2).unwrap()));
+    let lists = rig.remote.lists();
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::BehindRemote { local: Txid::MIN })
+        })
+    );
+    assert_eq!(
+        rig.remote.lists() - lists,
+        u32::try_from(Level::ALL.len()).unwrap()
+    );
+}
+
+/// Staging holds a file with a gap before it, which the boot drops once a takeover record
+/// through the replica's newest file is durable. The record's reach comes from the boot's own
+/// listing: two attempts, one before the record and one after, list each level once apiece.
+#[test]
+fn a_boot_that_drops_staged_files_lists_each_level_once_an_attempt() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3, 4], T0 + 1);
+    let three = FileKey::staged(Txid::new(3).unwrap());
+    block_on(rig.staging.inner.delete(&[three])).unwrap();
+    assert_eq!(staged(&rig).last(), Some(&4));
+    let lists = rig.remote.lists();
+    let mut actor = Actor::new(cfg());
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
+    assert_eq!(
+        rig.takeover,
+        Some(crate::TakeoverRecord::through(Txid::new(2).unwrap()))
+    );
+    assert_eq!(
+        rig.remote.lists() - lists,
+        2 * u32::try_from(Level::ALL.len()).unwrap()
+    );
 }

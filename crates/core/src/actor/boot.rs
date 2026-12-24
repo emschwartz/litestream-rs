@@ -59,21 +59,14 @@ impl BootGate {
     /// staging vouched for once they are gone, unless the held record covers
     /// it already. That is `local`, capped at the replica's newest key: the
     /// confirmed `tip`, or a newer level-0 key judged torn (it may be this
-    /// engine's own upload, read wrong), as listed. Pending files above every replica key vouch for
-    /// nothing there, so one put back from a backup never raises it.
-    pub(super) async fn vouch<R: Role>(
-        self,
-        remote: &R,
-        tip: Option<Txid>,
-    ) -> Result<(), BootStep> {
+    /// engine's own upload, read wrong), as this boot listed it. Pending files above every
+    /// replica key vouch for nothing there, so one put back from a backup never raises it.
+    pub(super) fn vouch(self, tip: Option<Txid>) -> Result<(), BootStep> {
         let record = self.takeover;
         let covers = |txid: Txid| record.is_some_and(|record| record.covers(txid));
         let Some(local) = self.local.filter(|local| !covers(*local)) else {
             return Ok(());
         };
-        let listed = newest_replica_level_zero(remote)
-            .await?
-            .map(|info| info.key.range().max());
         // Early returns, not `Option::map` with `min` and a guarded match: rustc 1.95 to at
         // least 1.102 (1.94 was sound) miscompiles that form with optimization in some
         // instantiations, so an empty replica read as transaction zero and a boot that dropped
@@ -83,7 +76,7 @@ impl BootGate {
         // (https://github.com/llvm/llvm-project/issues/245656, tracked for rustc at
         // https://github.com/rust-lang/rust/issues/166505). `just test-opt` runs the scenarios
         // that catch it.
-        let Some(replica) = tip.max(listed) else {
+        let Some(replica) = tip.max(self.listed) else {
             return Ok(());
         };
         let through = replica.min(local);
@@ -288,7 +281,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         if let Some(tip) = tip.filter(|tip| gate.refuses(*tip)) {
             return Err(BootStep::Refused(tip));
         }
-        gate.vouch(remote, tip).await?;
+        gate.vouch(tip)?;
         drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
     let Scan {
@@ -309,7 +302,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         }
         Some((key, Bad::Unreadable)) => {
             let from = key.range().min();
-            gate.vouch(remote, tip).await?;
+            gate.vouch(tip)?;
             drop_staged_from(staging, from, unsent, Remember::Record).await?;
             (Some(from), None)
         }
@@ -318,7 +311,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
                 return Err(Fault::LocalIo.into());
             }
             let from = key.range().min();
-            gate.vouch(remote, tip).await?;
+            gate.vouch(tip)?;
             drop_staged_from(staging, from, unsent, Remember::Record).await?;
             // A read, not a listing: a listing may lag the replica's writes, and one that
             // leaves the key out would let new content take a transaction the replica holds.
@@ -445,7 +438,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     } else {
         staged.or(tip_file)
     };
-    let page_size = prefix_page_size(newest_staged.as_ref(), confirmed, remote).await?;
+    let page_size =
+        prefix_page_size(newest_staged.as_ref(), confirmed, (remote, inventory)).await?;
     let now = view.header.map(|header| header.page_size());
     let judged = view.header.map(|header| header.salts());
     let refused = unvouched.filter(|tip| gate.refuses(*tip));
@@ -522,7 +516,7 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
 async fn prefix_page_size<R: Role>(
     newest_staged: Option<&NewestStagedFile>,
     confirmed: Option<Txid>,
-    remote: &R,
+    (remote, inventory): (&R, &Inventory),
 ) -> Result<Option<PageSize>, Fault> {
     let staged = match newest_staged {
         Some(NewestStagedFile::Readable { page_size, .. }) => Some(*page_size),
@@ -530,7 +524,7 @@ async fn prefix_page_size<R: Role>(
     };
     let behind = confirmed > newest_staged.map(NewestStagedFile::txid);
     if confirmed.is_some() && (behind || staged.is_none()) {
-        return Ok(replica_page_size(remote).await?.or(staged));
+        return Ok(replica_page_size(remote, inventory).await?.or(staged));
     }
     Ok(staged)
 }
@@ -539,16 +533,17 @@ async fn prefix_page_size<R: Role>(
 /// replica corrupt.
 pub(super) const PAGE_SIZE_HEADERS: usize = 8;
 
-/// The page size in the header of the replica's newest file whose header decodes; `None`
-/// when the replica is empty. Every file of a prefix has one page size, so any header answers
-/// for all of them. A header that does not decode (a rotten object, or a read that returned
-/// other bytes) says nothing, so the next newest file is read; when none of the newest
-/// [`PAGE_SIZE_HEADERS`] decodes, the replica is corrupt as far as a boot can tell. Taking no
-/// answer for no constraint let a boot snapshot a new page size onto the prefix.
-async fn replica_page_size<R: Role>(remote: &R) -> Result<Option<PageSize>, Fault> {
-    let inventory = Inventory::load(remote)
-        .await
-        .map_err(|err| inventory_fault::<R>(&err))?;
+/// The page size in the header of the newest file of `inventory`, the boot's own listing of the
+/// replica, whose header decodes; `None` when the replica is empty. Every file of a prefix has
+/// one page size, so any header answers for all of them. A header that does not decode (a rotten
+/// object, or a read that returned other bytes) says nothing, so the next newest file is read;
+/// when none of the newest [`PAGE_SIZE_HEADERS`] decodes, the replica is corrupt as far as a boot
+/// can tell. Taking no answer for no constraint let a boot snapshot a new page size onto the
+/// prefix.
+async fn replica_page_size<R: Role>(
+    remote: &R,
+    inventory: &Inventory,
+) -> Result<Option<PageSize>, Fault> {
     let mut files: Vec<&FileInfo> = inventory.files().iter().collect();
     if files.is_empty() {
         return Ok(None);

@@ -148,8 +148,7 @@ use crate::publish::Why;
 use crate::reach::{Owner, Remember, ReplicaReach};
 use crate::recover::{
     BootWal, FrameCheck, Miss, NewestStagedFile, PositionSource, Probes, RecoverEvent, Recovered,
-    Scanned, Verdict, WalView, newest_level_zero, newest_replica_level_zero, read_header,
-    recover_traced,
+    Scanned, Verdict, WalView, newest_level_zero, read_header, recover_traced,
 };
 use crate::snapshot::{SnapshotFailed, Snapshotting, read_live};
 use crate::source::{CheckpointMode, Checkpointer, CommittedRead, PageSource, WalSource};
