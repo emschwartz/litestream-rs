@@ -724,31 +724,6 @@ fn a_file_follows_its_level_when_it_starts_right_after_the_newest_known_there() 
     assert!(known.follows_newest(level(3), range(12, 20)));
 }
 
-/// A compaction that closes a hole is followed by a whole listing, which shows the next hole
-/// and the files that can close it; one that extends its level is not.
-#[test]
-fn a_compaction_below_its_levels_newest_file_owes_a_whole_listing() {
-    let inventory =
-        Inventory::from_files([file(0, 1, 1, T0), file(1, 1, 1, T0), file(1, 3, 3, T0)]).unwrap();
-    let compacting = |n: u64| {
-        let inputs = crate::compact::CompactionInputs::new(vec![file(0, n, n, T0)]).unwrap();
-        Decided {
-            due: Due::Run(Job::Compact(
-                crate::maintain::CompactJob::new(inputs, level(1)).unwrap(),
-            )),
-            gate: Gate::Clear,
-            retention_wake: None,
-        }
-    };
-    let mut known = Remembered::default();
-    known.learn_full(&inventory, at(T0), &defaults(), &compacting(2));
-    assert!(!known.short_ok(at(T0 + 1)), "a fill");
-    known.learn_full(&inventory, at(T0), &defaults(), &compacting(3));
-    assert!(known.short_ok(at(T0 + 1)), "the newest transaction again");
-    known.learn_full(&inventory, at(T0), &defaults(), &compacting(4));
-    assert!(known.short_ok(at(T0 + 1)), "an extension");
-}
-
 /// A short pass that finds a level's sources not following its newest file decides nothing:
 /// no job, no wait learned, and a whole listing asked for at once.
 #[test]

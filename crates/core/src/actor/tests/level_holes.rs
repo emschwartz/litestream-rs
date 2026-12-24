@@ -198,55 +198,72 @@ fn two_level_one_files_in_one_window_leave_no_hole_in_the_levels_above() {
     }
 }
 
-/// A replica left with holes in level 2 (level 1 whole, level 3 behind):
-/// the first listing closes each from level 1, one after the other, without waiting for any
-/// window. Until then Go's compaction into level 3 fails at every tick.
+/// A replica left with holes in level 2 (level 1 whole, level 3 behind): the first listing
+/// writes nothing into them, and the latest state restores as before.
 #[test]
-fn holes_already_on_the_replica_are_closed_at_the_first_listing() {
+fn holes_already_on_the_replica_are_left() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(slow_level_three());
     rig.settle(&mut actor, T0);
     write_through_compactions(&mut rig, &mut actor, 0, 95);
     let two = Rig::files(&rig.remote, Level::new(2).unwrap());
     assert!(two.len() >= 5, "level 2 holds {two:?}");
+    let latest = restored(&rig);
     let gone = [two[1].key, two[3].key];
     block_on(rig.remote.inner.delete(&gone)).unwrap();
-    assert!(first_hole(&ranges_at(&rig, 2)).is_some());
     let mut actor = Actor::new(slow_level_three());
     let seen = rig.settle(&mut actor, T0 + 95_600);
     no_stop(&seen);
-    assert_eq!(outputs_at(&seen, 2), gone);
-    assert_eq!(first_hole(&ranges_at(&rig, 2)), None);
-    assert_eq!(first_hole(&ranges_at(&rig, 1)), None);
+    let left = Rig::files(&rig.remote, Level::new(2).unwrap());
+    assert!(left.iter().all(|f| !gone.contains(&f.key)), "{left:?}");
+    assert_eq!(restored(&rig), latest);
 }
 
-/// A level-1 file removed from the replica while the engine runs (not by it): the short pass
-/// that next plans level 2 sees that level 1 no longer follows it, plans nothing from its
-/// tails and lists the whole replica, which writes the file again from level 0.
+/// A level-1 file removed from the replica while the engine runs (not by it), its transactions
+/// still in level 0: the hole stays and level 2 goes on past it. Level-0 retention deletes only
+/// what a higher level covers, so the files in the hole outlive their age, and every state in
+/// it still restores. Go deletes them (docs/decisions/D781.md).
 #[test]
-fn a_level_one_file_deleted_under_the_engine_is_written_again_from_level_zero() {
+fn level_zero_files_in_a_level_one_hole_outlive_their_age_and_restore() {
     let mut rig = Rig::new();
     let mut actor = Actor::new(slow_level_three());
     rig.settle(&mut actor, T0);
     write_through_compactions(&mut rig, &mut actor, 0, 35);
     let two_max = ranges_at(&rig, 2).last().unwrap().1;
-    let first_above = Rig::files(&rig.remote, Level::new(1).unwrap())
+    let gone = Rig::files(&rig.remote, Level::new(1).unwrap())
         .into_iter()
         .find(|f| f.key.range().min().get() > two_max)
         .unwrap()
         .key;
-    block_on(rig.remote.inner.delete(&[first_above])).unwrap();
-    let seen = write_through_compactions(&mut rig, &mut actor, 35, 45);
-    no_stop(&seen);
-    assert!(
-        outputs_at(&seen, 1).contains(&first_above),
-        "level 1 never regained {first_above:?}: {:?}",
-        outputs_at(&seen, 1)
-    );
-    assert_eq!(first_hole(&ranges_at(&rig, 1)), None);
-    let two = ranges_at(&rig, 2);
-    assert_eq!(first_hole(&two), None, "{two:?}");
-    assert!(two.last().unwrap().1 > first_above.range().max().get());
+    let hole = (gone.range().min().get(), gone.range().max().get());
+    block_on(rig.remote.inner.delete(&[gone])).unwrap();
+    no_stop(&write_through_compactions(&mut rig, &mut actor, 35, 45));
+    // Level-0 files are kept for 300 seconds: those written so far are now older.
+    no_stop(&write_through_compactions(&mut rig, &mut actor, 400, 430));
+
+    let one = ranges_at(&rig, 1);
+    let around = first_hole(&one).map(|(before, after)| (before.1 + 1, after.0 - 1));
+    assert_eq!(around, Some(hole), "{one:?}");
+    assert!(ranges_at(&rig, 2).last().unwrap().1 > hole.1);
+    let zero = ranges_at(&rig, 0);
+    // From level 1's first transaction on: the one the first snapshot holds was never merged.
+    let old = zero.iter().filter(|r| r.0 >= one[0].0 && r.1 <= hole.1);
+    let old: Vec<_> = old.copied().collect();
+    let kept: Vec<_> = (hole.0..=hole.1).map(|n| (n, n)).collect();
+    assert_eq!(old, kept, "aged and covered files go, the hole's stay");
+    let left = block_on(Inventory::load(&rig.remote.inner)).unwrap();
+    for n in hole.0..=hole.1 {
+        let target = crate::plan::KeyTarget::Txid(Txid::new(n).unwrap());
+        let outcome = crate::plan::plan(&left, target);
+        assert!(
+            matches!(&outcome, PlanOutcome::Plan(chain) if chain.reaches().get() == n),
+            "{n}: {outcome:?}"
+        );
+    }
+    let sink = MemSink::new();
+    let latest = block_on(restore(&rig.remote.inner, RestoreTarget::Latest, sink));
+    assert!(latest.is_ok(), "{:?}", latest.map(|_| ()));
+    assert_eq!(actor.degraded(Task::Maintenance), None);
 }
 
 /// Levels of 10, 20 and 40 seconds and a snapshot every 100 seconds.
