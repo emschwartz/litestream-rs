@@ -86,8 +86,8 @@
 //! send is on disk: a fault, a restart or a rebuild starts the file again from its first
 //! byte, and the upload it had begun is aborted, or left as scratch the next boot clears.
 //! Whatever deletes staged files asks the [`InFlight`] first ([`Unsent`]), so a file is
-//! never deleted under a send of it. [`upload_next`] is the same steps run until a file is
-//! whole. Core runs no timer: the actor steps [`upload_step`] up to its per-tick limits.
+//! never deleted under a send of it. Tests run the same steps until a file is
+//! whole (`upload_next`). Core runs no timer: the actor steps [`upload_step`] up to its per-tick limits.
 //!
 //! **One open file a send.** A staging store that has a file to hold open
 //! ([`ObjectStore::open`]: the directory store, which otherwise opens the file again for
@@ -106,7 +106,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_ltx::{Decoder, Timestamp, Txid, TxidRange, Verified};
 
-use crate::fault::role::{Replica, Role, Staging};
+use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level, ListedTime};
@@ -265,7 +265,8 @@ pub(crate) fn plan_upload(state: &UploadState, newest_staged: Option<Txid>) -> U
     }
 }
 
-/// Runs one step of [`plan_upload`]: a listing, one upload, or nothing.
+/// Runs one step of [`plan_upload`]: a listing, one upload, or nothing. For tests: the engine
+/// steps `upload_step` itself.
 ///
 /// `staging` holds the staged L0 files; `remote` is the replica. A file is
 /// uploaded as it is, once its own bytes verify on the read that sends it.
@@ -275,13 +276,15 @@ pub(crate) fn plan_upload(state: &UploadState, newest_staged: Option<Txid>) -> U
 /// that shows the replica ahead of `newest_staged` or behind what was confirmed, a
 /// staged file that is missing or fails verification: persistent faults
 /// (another writer, a replica that went backwards) and `StagedLost`.
+#[cfg(any(test, feature = "testing"))]
 pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
     state: UploadState,
     staging: &L,
     remote: &S,
     newest_staged: Option<Txid>,
 ) -> Result<Uploaded, UploadFailed> {
-    let (staging, remote) = (&Staging(staging), &Replica(remote));
+    let staging = &crate::fault::role::Staging(staging);
+    let remote = &crate::fault::role::Replica(remote);
     let with = WriteMode::New;
     let mut in_flight = InFlight::default();
     let mut reach = ReplicaReach::at(state);
@@ -306,7 +309,9 @@ pub async fn upload_next<L: ObjectStore, S: ObjectStore>(
 /// next step. A send in flight that is not of the planned file is ended first.
 ///
 /// # Errors
-/// As [`upload_next`]. A failed step leaves nothing in flight.
+/// A listing that shows the replica ahead of `newest_staged` or behind what was confirmed, a
+/// staged file that is missing or fails verification: persistent faults (another writer, a
+/// replica that went backwards) and `StagedLost`. A failed step leaves nothing in flight.
 pub(crate) async fn upload_step<L: Role, S: Role>(
     reach: &mut ReplicaReach,
     (staging, remote): (&L, &S),

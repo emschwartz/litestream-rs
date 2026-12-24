@@ -308,6 +308,7 @@ pub struct Compacted {
     trailer: Trailer,
     pages: u32,
     bytes_read: u64,
+    #[cfg(test)]
     peak_buffered: usize,
 }
 
@@ -344,7 +345,8 @@ impl Compacted {
 
     /// The most bytes held at once: read chunks, pages and buffered output.
     #[must_use]
-    pub const fn peak_buffered(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) const fn peak_buffered(&self) -> usize {
         self.peak_buffered
     }
 }
@@ -478,6 +480,7 @@ impl Reader {
         }
     }
 
+    #[cfg(test)]
     fn held(&self) -> usize {
         self.read.held()
     }
@@ -545,6 +548,7 @@ impl Input {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn held(&self) -> usize {
         self.reader.held().saturating_add(self.page.len())
     }
@@ -561,6 +565,7 @@ struct Opening {
     waiting: std::vec::IntoIter<Reader>,
     opened: Vec<Input>,
     bytes_read: u64,
+    #[cfg(test)]
     peak: usize,
 }
 
@@ -590,8 +595,11 @@ impl Opening {
                 }
             }
             self.opened.push(input);
-            let held = self.opened.iter().map(Input::held);
-            self.peak = self.peak.max(held.fold(0, usize::saturating_add));
+            #[cfg(test)]
+            {
+                let held = self.opened.iter().map(Input::held);
+                self.peak = self.peak.max(held.fold(0, usize::saturating_add));
+            }
         }
         Ok(self.waiting.len() == 0)
     }
@@ -609,6 +617,7 @@ impl Opening {
             first: opened.next().ok_or(InputsError::Empty)?,
             rest: opened.collect(),
             bytes_read: self.bytes_read,
+            #[cfg(test)]
             peak: self.peak,
         };
         let header = merge.output_header(self.level, self.range)?;
@@ -646,6 +655,7 @@ struct Merge {
     first: Input,
     rest: Vec<Input>,
     bytes_read: u64,
+    #[cfg(test)]
     peak: usize,
 }
 
@@ -668,6 +678,7 @@ impl Merge {
         self.rest.last().unwrap_or(&self.first)
     }
 
+    #[cfg(test)]
     fn observe(&mut self, buffered_output: usize) {
         let held = self.all().fold(buffered_output, |sum, input| {
             sum.saturating_add(input.held())
@@ -704,6 +715,10 @@ impl Merge {
     async fn next_page<'s, S: ObjectStore>(
         &mut self,
         (source, slots): (&'s S, &mut Slots<'s>),
+        #[cfg_attr(
+            not(test),
+            expect(unused_variables, reason = "only the peak the tests read adds it up")
+        )]
         buffered_output: usize,
         read_until: u64,
     ) -> Result<Merged, CompactError> {
@@ -713,6 +728,7 @@ impl Merge {
             let bytes = (&mut self.bytes_read, read_until);
             filled &= input.fill((source, slot), bytes).await?;
         }
+        #[cfg(test)]
         self.observe(buffered_output);
         if !filled {
             return Ok(Merged::Spent);
@@ -898,6 +914,7 @@ impl Compacting {
                 opened: Vec::with_capacity(waiting.len()),
                 waiting: waiting.into_iter(),
                 bytes_read: 0,
+                #[cfg(test)]
                 peak: 0,
             }),
             handoff: Handoff::default(),
@@ -1000,6 +1017,7 @@ impl Compacting {
             trailer,
             pages: writing.pages,
             bytes_read: writing.merge.bytes_read,
+            #[cfg(test)]
             peak_buffered: writing.merge.peak,
         })
     }
@@ -1099,6 +1117,7 @@ impl Writing {
                     .write_page(pgno, self.merge.page(winner))
                     .map_err(CompactError::Encode)?;
                 self.pages = self.pages.saturating_add(1);
+                #[cfg(test)]
                 self.merge.observe(encoder.writer_mut().len());
                 continue;
             }
@@ -1129,7 +1148,7 @@ pub async fn compact<S: ObjectStore, D: ObjectStore>(
     inputs: &CompactionInputs,
     level: Level,
 ) -> Result<Compacted, CompactError> {
-    compact_in(&Replica(source), dest, inputs, level, WriteMode::Replace).await
+    compact_in(&Replica(source), dest, inputs, level).await
 }
 
 /// [`compact`] reading its inputs as the staged copies the engine's level-1 compaction
@@ -1146,22 +1165,20 @@ pub async fn compact_staged<S: ObjectStore, D: ObjectStore>(
     level: Level,
 ) -> Result<Compacted, CompactError> {
     let staged = crate::fault::role::Staging(source);
-    compact_in(&staged, dest, inputs, level, WriteMode::Replace).await
+    compact_in(&staged, dest, inputs, level).await
 }
 
 /// [`compact`] reading its inputs from `source` as its role: an input read
-/// that fails is that store's error ([`Role::compact_input`]). The output is
-/// written under `mode`: create-only, a key that is taken fails the commit with
-/// [`StoreError::AlreadyExists`] and what it holds stands.
+/// that fails is that store's error ([`Role::compact_input`]). The output
+/// replaces whatever its key holds.
 pub(crate) async fn compact_in<S: Role, D: ObjectStore>(
     source: &S,
     dest: &D,
     inputs: &CompactionInputs,
     level: Level,
-    mode: WriteMode,
 ) -> Result<Compacted, CompactError> {
     let budget = Budget::reading::<S>(inputs.files.len());
-    compact_with(source, dest, inputs, level, mode, budget).await
+    compact_with(source, dest, inputs, level, WriteMode::Replace, budget).await
 }
 
 async fn compact_with<S: Role, D: ObjectStore>(

@@ -750,10 +750,6 @@ impl Worker {
         }
     }
 
-    const fn app_ran_total(&self) -> u64 {
-        self.actor.app_checkpoints_ran()
-    }
-
     const fn app_total(&self) -> AppCheckpoints {
         self.actor.app_checkpoints()
     }
@@ -905,7 +901,6 @@ impl Worker {
         let final_snapshot = self.actor.final_snapshot();
         let read_lock_violations = self.actor.read_lock_violations();
         let scratch_sweeps_denied = u64::from(self.actor.scratch_sweep_denied());
-        let ran = self.app_ran_total();
         let app = self.app_total();
         let verification = self
             .scheduled
@@ -933,7 +928,6 @@ impl Worker {
             health.wal_bytes = wal_bytes;
             health.db_bytes = db_bytes;
             health.resnapshot = resnapshot;
-            health.app_checkpoints_ran = ran;
             health.app_checkpoints = app;
             health.wal_synced_offset = wal_synced_offset;
             health.counters = Counters {
