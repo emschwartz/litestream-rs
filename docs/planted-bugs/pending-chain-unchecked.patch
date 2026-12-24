@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/witness.rs b/crates/core/src/witness.rs
-index 1c5cb1a8b..71659f729 100644
+index 3f12b19d1..e8d9e8065 100644
 --- a/crates/core/src/witness.rs
 +++ b/crates/core/src/witness.rs
-@@ -385,7 +385,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
-                 // A file starts where the one before it ended, or starts a new
+@@ -136,7 +136,7 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                  // generation or a snapshot at the first frame.
-                 let chained = link.is_some_and(|link| {
--                    link.start == first_frame
-+                    link.start >= first_frame
-                         || prev.is_some_and(|prev: Link| {
-                             prev.salts == link.salts && prev.end == link.start
-                         })
+                 let chained = match link {
+                     None => false,
+-                    Some(link) if link.start == first_frame => true,
++                    Some(link) if link.start >= first_frame => true,
+                     Some(link) => {
+                         if let Some((remote, key)) = unlinked {
+                             prev = replica_link(remote, key).await?;

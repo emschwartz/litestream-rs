@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 96d54a275..94c1451f0 100644
+--- a/crates/core/src/upload.rs
++++ b/crates/core/src/upload.rs
+@@ -459,7 +459,7 @@ impl Uncopied {
+     async fn judge<S: Role>(self, remote: &S, key: &FileKey) -> Result<TailVerdict, Fault> {
+         match self {
+             Self::Verify => remote_decodes(remote, key).await?,
+-            Self::Leave => {}
++            Self::Leave => remote_decodes(remote, key).await?,
+         }
+         Ok(TailVerdict::Sound)
+     }

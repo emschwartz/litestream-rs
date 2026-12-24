@@ -1,0 +1,8 @@
+# A boot that does not download a long newest file rests its answer on one read of the header, which
+# no checksum covers: a read that comes back with another WAL generation makes it snapshot over a
+# WAL it could have continued from (docs/decisions/D766.md).
+name = "long-tail-judged-on-one-header-read"
+fix = "claude/boot-tail-reads"
+package = "lsr-core"
+tests = ["one_wrong_header_read_of_a_large_newest_file_decides_nothing"]
+unaided_miss = "It needs a newest file over 1 MiB with staging gone and one read whose header bytes alone differ; the swarm's databases are a few pages, and its random faults no longer include reads that lie (docs/decisions/D748.md)."

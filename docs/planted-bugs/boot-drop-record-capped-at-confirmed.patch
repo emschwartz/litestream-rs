@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 43c6939..cb22e4c 100644
+index 5758dfdff..901662e74 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -98,7 +98,7 @@ impl BootGate {
+@@ -76,7 +76,7 @@ impl BootGate {
          // (https://github.com/llvm/llvm-project/issues/245656, tracked for rustc at
          // https://github.com/rust-lang/rust/issues/166505). `just test-opt` runs the scenarios
          // that catch it.
--        let Some(replica) = tip.max(listed) else {
-+        let Some(replica) = tip.max(listed.filter(|_| false)) else {
+-        let Some(replica) = tip.max(self.listed) else {
++        let Some(replica) = tip.max(self.listed.filter(|_| false)) else {
              return Ok(());
          };
          let through = replica.min(local);

@@ -192,6 +192,8 @@ struct Log {
     /// The reads of a whole object of any key, counted from one, that come back with a byte
     /// flipped.
     flip_object_reads: Vec<u32>,
+    /// The next read that starts past an object's first byte comes back with a byte flipped.
+    flip_tail_read: bool,
     /// Reads from the start of a key seen so far.
     whole_reads: u32,
     /// Reads that covered a whole object, seen so far.
@@ -334,7 +336,7 @@ impl ObjectStore for Probe {
             let flip = {
                 let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
                 if !object {
-                    false
+                    offset > 0 && std::mem::take(&mut log.flip_tail_read)
                 } else {
                     log.object_reads = log.object_reads.saturating_add(1);
                     let nth = log.object_reads;
@@ -1542,6 +1544,22 @@ fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().reads, 1);
+    assert_eq!(remote.log().object_reads, 0, "no read of the whole object");
+}
+
+/// The one short read of the replica's newest file comes back damaged. It condemns nothing: the
+/// copies are then compared whole, found equal, and nothing is put over the replica's.
+#[test]
+fn one_damaged_read_of_a_matching_tail_is_settled_by_a_whole_read() {
+    let (staging, remote) = (MemStore::new(), Probe::default());
+    let bytes = stage(&staging, 1);
+    put_bytes(&remote.inner, rkey(1), &bytes);
+    remote.log().flip_tail_read = true;
+    let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
+    assert_eq!(listed.state, UploadState::At(Some(txid(1))));
+    assert!(!remote.log().flip_tail_read, "the short read was made");
+    assert_eq!(remote.log().object_reads, 1);
+    assert!(remote.log().modes.is_empty(), "nothing is put");
 }
 
 /// The replica's newest level-0 object is the staged file with its last byte, in the
@@ -1627,10 +1645,11 @@ fn a_refused_put_of_this_engines_own_file_is_confirmed_by_its_ends() {
     let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert_eq!(step.did, Did::AlreadyPut(rkey(1)));
     assert_eq!(remote.log().reads, 1);
+    assert_eq!(remote.log().object_reads, 0, "no read of the whole object");
 }
 
-/// The same refusal, with the replica's object longer than the staged file and ending in the
-/// same header and tail bytes at the staged file's size: the probe past that size finds more,
+/// The same refusal, with the replica's object longer than the staged file and holding the
+/// same last bytes at the staged file's size: the read asks for one byte more and finds it,
 /// so the ends prove nothing and the copies are compared whole.
 #[test]
 fn a_refused_put_over_a_longer_object_is_not_confirmed_by_its_ends() {

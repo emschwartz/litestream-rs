@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/recover/remote.rs b/crates/core/src/recover/remote.rs
+index ea8233409..39cd3ee1f 100644
+--- a/crates/core/src/recover/remote.rs
++++ b/crates/core/src/recover/remote.rs
+@@ -80,7 +80,7 @@ impl NewestStagedFile {
+         let whole = (!more).then(|| first.clone());
+         if more && compare.as_ref().is_none_or(Compare::settled) {
+             // One small request, against the rest of a file that can be the whole database.
+-            if read_header(remote, &key, S::fault).await? != Some(header) {
++            if read_header(remote, &key, S::fault).await?.is_none() {
+                 return Err(Fault::StoreTransient);
+             }
+         } else {

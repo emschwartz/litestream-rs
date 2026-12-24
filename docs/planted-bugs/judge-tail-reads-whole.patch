@@ -1,13 +1,12 @@
 diff --git a/crates/core/src/upload.rs b/crates/core/src/upload.rs
+index 96d54a275..fb4ad7980 100644
 --- a/crates/core/src/upload.rs
 +++ b/crates/core/src/upload.rs
-@@ -631,11 +631,7 @@ async fn judge_tail<L: Role, S: Role>(
+@@ -676,9 +676,7 @@ async fn judge_tail<L: Role, S: Role>(
      };
      // Equal ends at the listed size are the same file (D405): the body is not read, so a
-     // snapshot at the tip costs a restart a few hundred bytes, not the database.
--    if size == staged.size
--        && same_ends(staging, remote, (&staged_key, &key), size, Length::Listed).await?
--    {
+     // snapshot at the tip costs a restart one request of a few bytes, not the database.
+-    if size == staged.size && same_ends(staging, remote, (&staged_key, &key), size).await? {
 -        return Ok(TailVerdict::Sound);
 -    }
 +    let _ = (size, staged);

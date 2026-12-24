@@ -1,7 +1,8 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 8e478385a..db9bb83aa 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1384,6 +1384,9 @@
+@@ -1320,6 +1320,9 @@ impl Actor {
          cap: Option<Txid>,
          now: Timestamp,
      ) -> Option<Tick> {
@@ -12,11 +13,12 @@ diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
              .engine
              .reach
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
+index 5758dfdff..77584af0b 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -70,6 +70,9 @@
-         tip: Option<Txid>,
-     ) -> Result<(), BootStep> {
+@@ -63,6 +63,9 @@ impl BootGate {
+     /// replica key vouch for nothing there, so one put back from a backup never raises it.
+     pub(super) fn vouch(self, tip: Option<Txid>) -> Result<(), BootStep> {
          let record = self.takeover;
 +        if record.is_none() || record.is_some() {
 +            return Ok(());
