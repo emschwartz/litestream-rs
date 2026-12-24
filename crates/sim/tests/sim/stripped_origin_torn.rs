@@ -80,8 +80,9 @@ fn a_landed_file_whose_staged_origin_is_stripped_is_never_put_again() {
 /// restores polled between ticks. An engine that stages the deleted id again during the outage
 /// puts it over the replica's copy while a restore is in flight, and that restore then returns
 /// other pages for the id than it began with ("restoring Latest between ticks: the pages differ
-/// from the same restore made when it began"). Each seed draws other lies and other restores, so a
-/// few run. None may fail, no course may begin, and every level-0 id keeps its one content.
+/// from the same restore made when it began"). Each seed draws other pages and other restores, so
+/// a few run. Each keeps a takeover record before the copy is deleted. None may fail, no course may
+/// begin (one could if the copy were still there), and every level-0 id keeps its one content.
 #[test]
 fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
     let commit = || Op::Commit {
@@ -116,6 +117,10 @@ fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
         let report = run_ops(Seed::new(seed), &ops, &opts)
             .unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
         assert!(report.reach.get("restore.during.completed") > 0);
+        assert!(
+            report.reach.get("takeover.wanted") >= 1,
+            "seed {seed}: no takeover record was kept"
+        );
         assert_eq!(report.reach.get("boot.local_course"), 0);
         assert_eq!(report.reach.get("judge.torn_replace.judged"), 0);
         assert_eq!(report.reach.get("check.write_once.excused"), 0);
