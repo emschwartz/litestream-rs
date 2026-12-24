@@ -18,16 +18,26 @@
 //! 27b5e33da (#1673) on, v0.5.20 and later, compacts up to the hole, warns and goes on after it
 //! (`GoBuild::compacts_past_a_hole`). The Rust engine started on the replica with the hole
 //! writes the file again from level 1 at its first listing; and Go then compacts.
+//!
+//! The third test shows the one hole that costs data under Go: a range level 1 lost and only
+//! level 0 still holds. Every Go deletes a level-0 file once it is old enough and ends at or
+//! below level 1's newest transaction (`enforceL0Retention`, `db.go`), whether or not a
+//! level-1 file holds it. No Rust process runs between the loss and Go's start, so the test
+//! says what Go does with the shape, whatever this engine does with it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsr_compat::{
-    AppFixture, BEYOND_A_RUN, Chain, GoBuild, GoRestore, PageEncoding, Remote, ReplicaFile,
-    Replicator, STEP_MS, Schedule, Shape, Target, Written, builds_in, hash_pages, integrity_check,
-    list, real_now_ms, restore_replica, restore_with_go, wait_until, write_config_for,
+    AppFixture, BEYOND_A_RUN, Chain, GoBuild, GoRestore, PageEncoding, Point, Remote, ReplicaFile,
+    Replicator, STEP_MS, Schedule, Shape, Target, Written, builds_in, clock_ending_now, fresh,
+    go_restore, hash_pages, integrity_check, list, real_now_ms, restore_replica, restore_with_go,
+    rust_restore, snapshots, wait_until, write_config_for,
 };
-use lsr_core::{Event, FileKey, L0Retention, MaintainedEvent, Maintenance, RestoreTarget};
+use lsr_core::{
+    Event, FileKey, L0Retention, MaintainedEvent, Maintenance, PlanOutcome, RestoreError,
+    RestoreTarget,
+};
 
 /// The longest level, in milliseconds: level 3 compacts every 8 seconds, level 2 every 2.
 const LEVEL_THREE_MS: i64 = 8000;
@@ -357,6 +367,129 @@ fn go_meets_a_hole_and_rust_closes_it(build: &GoBuild) {
     }
 }
 
+/// Six seconds of commits: several one-second level-1 files.
+const LEVEL_ONE_COMMITS: u32 = 60;
+
+/// One compaction level of a second, and no snapshot of Go's own.
+const LEVEL_ONE_ONLY: Schedule<'static> = Schedule {
+    levels: &["1s"],
+    snapshot_interval: BEYOND_A_RUN,
+    snapshot_retention: BEYOND_A_RUN,
+};
+
+/// A replica the Rust engine wrote with every level-0 file still there, and a level-1 file in
+/// the middle taken away after the engine stopped: level 0 alone holds its transactions.
+/// Returns what was written and the transactions of the missing file. Level 1 is the only
+/// compaction level, so no higher level holds them either.
+fn level_one_with_a_hole() -> (Written, (u64, u64)) {
+    let secs = Duration::from_secs;
+    let maintenance = Maintenance::new(vec![secs(1)], secs(7200), secs(7200), L0Retention::Keep)
+        .expect("schedule");
+    let fixture = AppFixture::create(4096, 3).expect("fixture");
+    let start = clock_ending_now(LEVEL_ONE_COMMITS).expect("clock");
+    let mut chain = Chain::start_scheduled(fixture, start, maintenance).expect("start");
+    for _ in 0..LEVEL_ONE_COMMITS {
+        chain.commit(Shape::Insert { bytes: 64 }).expect("commit");
+    }
+    let written = chain.finish().expect("finish");
+    let replica = &written.fixture.replica;
+    let one: Vec<ReplicaFile> = list(replica)
+        .expect("list")
+        .files
+        .into_iter()
+        .filter(|file| file.key.level().get() == 1)
+        .collect();
+    assert!(one.len() >= 4, "level 1 holds {one:?}");
+    let gone = &one[2];
+    std::fs::remove_file(replica.join(&gone.rel)).expect("remove a level-1 file");
+    let range = gone.key.range();
+    let hole = (range.min().get(), range.max().get());
+    assert!(!level_zero_inside(replica, hole).is_empty(), "{hole:?}");
+    (written, hole)
+}
+
+/// The level-0 files that lie inside `hole`.
+fn level_zero_inside(replica: &Path, hole: (u64, u64)) -> Vec<(u64, u64)> {
+    let mut inside = ranges(replica, 0);
+    inside.retain(|range| range.0 >= hole.0 && range.1 <= hole.1);
+    inside
+}
+
+/// Go deletes the level-0 files inside level 1's hole, the only ones that hold those
+/// transactions. A restore of the newest state, or of one inside the hole, worked before Go ran
+/// and is refused after, by both implementations; a state before the hole still restores.
+fn go_deletes_what_only_level_zero_holds(build: &GoBuild) {
+    let name = build.name();
+    let bin = build.binary().expect("the build under test is present");
+    let (written, hole) = level_one_with_a_hole();
+    let fixture = &written.fixture;
+    let replica = &fixture.replica;
+    let points = &written.points;
+    let newest = points.last().expect("points");
+    let within = |point: &&Point| (hole.0..=hole.1).contains(&point.txid.get());
+    let inside = points.iter().rfind(within).expect("a point in the hole");
+    let below = |point: &&Point| point.txid.get().checked_add(1) == Some(hole.0);
+    let before = points.iter().find(below).expect("a point before the hole");
+    let at = RestoreTarget::Txid;
+
+    let whole = rust_restore(fixture, RestoreTarget::Latest, "rs-whole.db");
+    assert_eq!(whole, newest.page_hashes, "{name}");
+    let whole = rust_restore(fixture, at(inside.txid), "rs-whole-inside.db");
+    assert_eq!(whole, inside.page_hashes, "{name}");
+
+    // Both keys are Go's own, five minutes and fifteen seconds by default.
+    let config = fixture.dir().join("go-level-one.yml");
+    let remote = Remote::Dir(replica.clone());
+    write_config_for(&config, &fixture.db, &remote, LEVEL_ONE_ONLY).expect("config");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let text = format!("l0-retention: 1s\nl0-retention-check-interval: 1s\n{text}");
+    std::fs::write(&config, text).expect("config");
+
+    let snapshots_before = snapshots(replica).expect("list");
+    let log = fixture.dir().join("go-level-one.log");
+    let mut go = Replicator::start(&bin, &config, &log).expect("start");
+    wait_until(
+        "Go to delete the level-0 files in level 1's hole",
+        Duration::from_secs(60),
+        || {
+            go.ensure_running()?;
+            Ok(level_zero_inside(replica, hole).is_empty())
+        },
+    )
+    .map_err(|err| go.explain(err))
+    .expect("Go deletes level-0 files no level-1 file holds");
+    go.stop().expect("stop");
+    // A snapshot past the hole would make the newest state restore again.
+    assert_eq!(
+        snapshots(replica).expect("list"),
+        snapshots_before,
+        "{name}"
+    );
+
+    let txid = |point: &Point| Target::Txid {
+        txid: point.txid.get(),
+    };
+    for target in [Target::Latest, txid(inside)] {
+        let out = fresh(fixture, "go-lost.db");
+        let refused = restore_with_go(&bin, &config, &fixture.db, &out, target).expect("Go runs");
+        assert!(
+            matches!(refused, GoRestore::Refused { .. }),
+            "{name} {target:?}: {refused:?}"
+        );
+    }
+    let out = fresh(fixture, "rs-lost.db");
+    let refused = restore_replica(replica, RestoreTarget::Latest, &out).expect("sink");
+    assert!(
+        matches!(&refused, Err(RestoreError::NoPlan(no))
+            if matches!(no.outcome(), PlanOutcome::Gap { .. })),
+        "{name}: {refused:?}"
+    );
+    let kept = go_restore(&bin, &config, fixture, txid(before), "go-before.db");
+    assert_eq!(kept, before.page_hashes, "{name}");
+    let kept = rust_restore(fixture, at(before.txid), "rs-before.db");
+    assert_eq!(kept, before.page_hashes, "{name}");
+}
+
 /// The tests that run the Go builds under test (`LSR_COMPAT_VERSIONS`).
 /// `just compat-live` selects the tests by this module (`test(/(^|::)live::/)`).
 mod live {
@@ -395,6 +528,23 @@ mod live {
         }
         for build in &builds {
             go_meets_a_hole_and_rust_closes_it(build);
+        }
+    }
+
+    /// A hole in level 1 that only level 0 covers is data under Go: every build deletes the
+    /// level-0 files inside it, and the newest state no longer restores.
+    #[test]
+    #[ignore = "runs the Go binaries; just compat"]
+    fn go_deletes_level_zero_files_inside_a_hole_in_level_one() {
+        let builds = builds_in(PageEncoding::Block);
+        if builds.is_empty() {
+            println!(
+                "no block-encoding build under test: a frame-encoding Go cannot read Rust's files"
+            );
+            return;
+        }
+        for build in &builds {
+            go_deletes_what_only_level_zero_holds(build);
         }
     }
 }
