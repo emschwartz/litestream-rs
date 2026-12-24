@@ -251,6 +251,12 @@ impl Clock for SimClock {
         self.high.note(now);
         now
     }
+
+    /// No reading, so no time passes: a run whose clocks never part goes as it would if the
+    /// engine did not ask.
+    fn wall_ahead(&self) -> i64 {
+        self.timers_behind()
+    }
 }
 
 #[cfg(test)]

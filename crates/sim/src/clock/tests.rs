@@ -152,3 +152,19 @@ fn stepped_counts_only_the_time_the_law_added() {
     per_tick.settle();
     assert_eq!(per_tick.stepped(), 0);
 }
+
+/// The engine asks how far apart the clocks are at every maintenance pass. That moves no time and
+/// is told as no reading, under either law; the answer is what the wall clock stepped by.
+#[test]
+fn asking_how_far_the_clocks_are_apart_moves_no_time() {
+    for law in [ClockLaw::PerTick, ClockLaw::EachRead] {
+        let (driver, high, sim) = clock(law);
+        assert_eq!(sim.wall_ahead(), 0, "{law:?}");
+        sim.hold_timers(-5_000);
+        assert_eq!(sim.wall_ahead(), -5_000, "{law:?}");
+        assert_eq!(high.at_least(driver.now()), driver.now(), "{law:?}");
+        sim.settle();
+        assert_eq!(driver.now(), Timestamp::from_unix_millis(1_000), "{law:?}");
+        assert_eq!(sim.stepped(), 0, "{law:?}");
+    }
+}
