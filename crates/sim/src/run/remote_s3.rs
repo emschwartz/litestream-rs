@@ -271,6 +271,33 @@ impl Runner {
         self.fault_hits_seen = [self.w.remote_faults.hits(), self.w.staging_faults.hits()];
     }
 
+    /// Adds the tick to the trace of a run that keeps one: how it ended and, when requests of
+    /// it met provider faults, which ones, among all the requests it sent.
+    pub(super) fn trace_tick(&mut self, ended: &TickEnd<Tick>) {
+        if !self.trace {
+            return;
+        }
+        self.report.trace.push(format!("    tick: {ended:?}"));
+        let Some(wire) = self.w.remote_raw.wire() else {
+            return;
+        };
+        let met: Vec<(Fault, String)> = (wire.fired().into_iter())
+            .zip(wire.fired_paths())
+            .skip(self.denials_seen.0)
+            .collect();
+        if met.is_empty() {
+            return;
+        }
+        let sent: Vec<(Option<Shape>, String)> = wire
+            .requests_from(self.requests_seen)
+            .into_iter()
+            .map(|request| (request.shape, request.path))
+            .collect();
+        self.report
+            .trace
+            .push(format!("    faults met: {met:?}, of requests: {sent:?}"));
+    }
+
     fn denial_counts(&self, wire: &crate::remote::Wire) -> (Vec<Fault>, u64, u64) {
         let others = crate::failstop::fired(&self.w.remote_faults)
             .all

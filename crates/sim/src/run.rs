@@ -1358,6 +1358,8 @@ impl Runner {
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
+        // Before any judge: the tick a judge fails is the one a replay is read for.
+        self.trace_tick(&ended);
         self.attempt_reads
             .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
@@ -1388,9 +1390,6 @@ impl Runner {
         self.judge_fail_stop(began, fired0)?;
         self.judge_denials(&ended)?;
         self.note_tick(began, remote0);
-        if self.trace {
-            self.report.trace.push(format!("    tick: {ended:?}"));
-        }
         let (step, event) = match ended {
             TickEnd::Done(Tick::Ran { event, next }) => {
                 let step = self.ran(&event, next, began)?;
