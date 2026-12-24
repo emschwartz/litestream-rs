@@ -22,7 +22,10 @@ fn child(role: &str, db: &Path) -> bool {
     if sidecar_read_lock::child(role, db) {
         return true;
     }
-    faults::child(role, db) || kill::child(role, db) || truncate_proof::child(role, db)
+    faults::child(role, db)
+        || kill::child(role, db)
+        || shared_cache::child(role, db)
+        || truncate_proof::child(role, db)
 }
 
 // `cfg(test)` is always set here; it marks the helpers as test code, so clippy.toml's
@@ -51,6 +54,8 @@ mod own_checkpoint;
 mod power_loss;
 #[cfg(test)]
 mod read_ahead;
+#[cfg(test)]
+mod shared_cache;
 #[cfg(test)]
 mod sidecar_read_lock;
 #[cfg(test)]
