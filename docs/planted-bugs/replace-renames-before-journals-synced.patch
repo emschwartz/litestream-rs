@@ -1,15 +1,16 @@
 diff --git a/crates/replica/src/local.rs b/crates/replica/src/local.rs
-index 25ea01c9..082452c5 100644
 --- a/crates/replica/src/local.rs
 +++ b/crates/replica/src/local.rs
-@@ -299,10 +299,10 @@ fn replace_steps(fs: &mut impl ReplaceFs, target: &Path) -> Result<(), PublishEr
-         );
-         return Err(at(check)(source));
-     }
+@@ -310,12 +310,12 @@
+     let at = |step| move |source| PublishError::at(target, step, Journals::Kept, source);
+     fs.sync_scratch().map_err(at(PublishStep::SyncScratch))?;
+     check_replaceable(fs).map_err(at(PublishStep::CheckReplaceable))?;
 +    fs.rename().map_err(at(PublishStep::Rename))?;
-     fs.remove_journals()
-         .map_err(at(PublishStep::RemoveJournals))?;
+     let (journals, removal) = fs.remove_journals();
+     let at = |step| move |source| PublishError::at(target, step, journals, source);
+     removal.map_err(at(PublishStep::RemoveJournals))?;
      fs.sync_dir().map_err(at(PublishStep::SyncJournals))?;
+     check_replaceable(fs).map_err(at(PublishStep::CheckAgain))?;
 -    fs.rename().map_err(at(PublishStep::Rename))?;
      fs.sync_dir().map_err(at(PublishStep::SyncName))
  }

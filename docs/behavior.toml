@@ -1385,7 +1385,7 @@ notes = "Before: the file uploaded after a window's compaction was compacted at 
 table = "Restore"
 id = "REST-1"
 circumstance = "A chain from a file that begins at transaction 1 reaches the target exactly (`plan.rs`)"
-response = "The database is built in `<target>.restore`, fsynced, hard-linked to the target; the directory is fsynced"
+response = "The database is built in `<target>.restore`, fsynced, renamed to the target; the directory is fsynced"
 signal = "exit 0"
 at_risk = "None"
 recovery = "n/a"
@@ -1395,11 +1395,11 @@ detected_by = "core::`restore_equals_the_model_at_every_transaction`, core::`app
 table = "Restore"
 id = "REST-2"
 circumstance = "Something is at the output: a file, or a `-wal`, `-shm` or `-journal` beside it"
-response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
+response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A failure in between leaves the old file without its journal files (REST-7). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
 signal = "exit 1, as Go; `AlreadyExists` naming the path"
 at_risk = "None"
 recovery = "Pass `-force`, remove the file, or run `--clear-journal-files`"
-detected_by = "cli::`an_existing_output_exits_1_and_stays_byte_identical`, cli::`a_stale_journal_file_refuses_until_clear_journal_files`, cli::`force_replaces_an_existing_database_and_its_journal_files`, cli::`a_failed_forced_restore_keeps_the_old_database`, replica::`journal_removals_are_synced_before_the_rename`, replica::`each_failed_replace_step_says_whether_the_target_is_visible`, replica::`a_target_filled_during_the_restore_is_not_replaced_in_empty_mode`, compat::`go_and_lsr_restore_the_same_command_lines`; plant::`force-removes-before-restoring`, plant::`replace-renames-before-journals-synced`"
+detected_by = "cli::`an_existing_output_exits_1_and_stays_byte_identical`, cli::`a_stale_journal_file_refuses_until_clear_journal_files`, cli::`force_replaces_an_existing_database_and_its_journal_files`, cli::`a_failed_forced_restore_keeps_the_old_database`, replica::`journal_removals_are_synced_before_the_rename`, replica::`each_failed_step_says_whether_the_target_is_visible`, replica::`a_target_filled_during_the_restore_is_not_replaced_in_empty_mode`, compat::`go_and_lsr_restore_the_same_command_lines`; plant::`force-removes-before-restoring`, plant::`replace-renames-before-journals-synced`"
 
 [[row]]
 table = "Restore"
@@ -1470,12 +1470,12 @@ notes = "S: restores through a replica store that fails every read or listing fa
 [[row]]
 table = "Restore"
 id = "REST-7"
-circumstance = "Publish fails. Before the hard link (or, replacing, the rename): nothing new at the target (`NotVisible`). After it: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
+circumstance = "Publish fails. Up to the rename: nothing new at the target (`NotVisible`); with `-force`, once a journal file of the old database was removed, the error says that too (`JournalsRemoved`). After it, when the directory's fsync fails: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
 response = "refuse"
 signal = "exit 1, as Go"
-at_risk = "None"
+at_risk = "None from a restore without `-force`. With it, what only the removed journal files held"
 recovery = "Run again"
-detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`"
+detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`, replica::`a_forced_publish_that_fails_after_removing_a_journal_says_so`"
 
 [[row]]
 table = "Restore"
@@ -1584,7 +1584,7 @@ detected_by = "cli::`follow_mode_is_refused_as_not_built`"
 [[row]]
 table = "Restore"
 id = "REST-17"
-circumstance = "`restore -force` after a restore killed between the hard link of the scratch to the target and the unlink of the scratch's name: `<target>.restore` and the target are one file (or the scratch has any other name)"
+circumstance = "`restore -force` after a restore by an `lsr` that published by hard link (before `docs/decisions/D770.md`), killed between the link and the unlink of the scratch's name: `<target>.restore` and the target are one file (or the scratch has any other name)"
 response = "the scratch's name is dropped and a fresh file made; the existing target is never written. A restore that fails leaves the target as it was; one that succeeds replaces it by rename, so another name of the old file still holds the old bytes. Before, the open truncated the scratch, which was the target, and pages of the new file were written into it before the file's checksum was checked"
 signal = "none"
 at_risk = "None"
@@ -1612,6 +1612,17 @@ signal = "exit 1, as Go; a `restore: ...` line on stderr for each re-plan; the e
 at_risk = "None. Where the listed times are wrong for good, an instant between the listed time and the header's has no answer"
 recovery = "Run again if another process writes to the replica; else restore by transaction, or to a time after the header's"
 detected_by = "core::`an_as_of_restore_never_takes_a_planned_file_put_again_after_the_instant`, core::`a_planned_file_put_again_is_taken_only_when_stamped_before_the_instant`, core::`a_base_put_again_after_the_instant_is_not_the_start`, core::`a_whole_copy_put_again_after_the_instant_is_not_the_start`, core::`the_rest_after_a_kept_part_never_takes_a_file_stamped_after_the_instant`, core::`a_file_listed_earlier_than_its_header_fails_only_between_the_two_times`, core::`files_put_again_under_every_plan_end_at_the_bound`, compat::`no_file_go_wrote_is_stamped_later_than_it_is_listed`; plant::`as-of-takes-a-later-header`"
+
+[[row]]
+table = "Restore"
+id = "REST-23"
+circumstance = "Another process creates a database at the restore's target after the publish's second check and before its rename, the next system call"
+response = "The rename replaces its file, and any `-wal` or `-journal` it made stays beside the restored database (`docs/decisions/D770.md`). What is there at either check, before and after the fsync of the directory, is refused (REST-2). Go looks once, before the download, and replaces whatever is there at its rename"
+signal = "none"
+at_risk = "The other process's file: a process that still has it open goes on writing to a file with no name. The restored database: SQLite can replay the `-wal` over it, or roll it back with the `-journal`"
+recovery = "Stop the other process, delete the database and its journal files, and restore again. Start applications on the database only after the restore"
+detected_by = "replica::`a_target_created_after_the_last_check_is_overwritten_and_its_wal_stays`, replica::`files_created_between_the_two_checks_are_refused_and_kept`, replica::`a_target_created_during_the_restore_is_not_overwritten`, replica::`refuse_mode_refuses_an_empty_file_before_and_during_the_restore`"
+notes = "Accepted limit. The tests show which files are left; what SQLite does with them is read from its rules, not reproduced. Before, the library and the sidecar published by hard link, which refused such a file; `lsr restore` always renamed. With `-force`, a process still using the old database can make a new `-wal` after the removal, and neither check looks for one"
 
 [[row]]
 table = "Verify"
@@ -2760,17 +2771,6 @@ at_risk = "**unknown**"
 recovery = "**unknown**"
 no_test = "unknown"
 notes = "A5 does not cover staleness"
-
-[[row]]
-table = "Circumstances the code does not distinguish"
-id = "WORLD-36"
-circumstance = "The restore target is on a filesystem with no hard links"
-response = "Publish fails at the link step with nothing at the target (`NotVisible`)"
-signal = "exit 3"
-at_risk = "None. The restore cannot complete there"
-recovery = "Restore elsewhere"
-detected_by = "replica::`each_failed_step_says_whether_the_target_is_visible`"
-notes = "The test injects the failing step; no linkless filesystem is used"
 
 [[row]]
 table = "Circumstances the code does not distinguish"
