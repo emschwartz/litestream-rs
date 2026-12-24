@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsr_core::{
-    ContiguousChain, Depth, FileInfo, FileKey, Finding, Inventory, Level, LevelSummary,
-    PlanOutcome, Replan, Report, Restored, Severity,
+    ContiguousChain, Depth, FileInfo, FileKey, Finding, Level, LevelSummary, PlanOutcome, Replan,
+    Report, Restored, Severity,
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 
@@ -62,16 +62,6 @@ pub fn done(done: &Done) -> String {
             report,
             json: true,
         } => verify_json(report, *depth),
-        Done::Files {
-            inventory,
-            created_at_fallbacks,
-            json: false,
-        } => files_text(inventory, *created_at_fallbacks),
-        Done::Files {
-            inventory,
-            created_at_fallbacks,
-            json: true,
-        } => files_json(inventory, *created_at_fallbacks),
         Done::TrustedLocal { through, meta } => trusted_local_text(*through, meta),
         Done::Daemon(_) => String::new(),
         Done::DaemonHelp(text) => (*text).to_owned(),
@@ -927,26 +917,6 @@ fn verify_json(report: &Report, depth: Depth) -> String {
     }))
 }
 
-fn files_text(inventory: &Inventory, created_at_fallbacks: Option<u64>) -> String {
-    let mut out = String::new();
-    for info in inventory.files() {
-        let (time, exact) = listed_time(info);
-        let note = if exact { "" } else { " (listed)" };
-        putln!(out, "{} {} {time}{note}", key_path(&info.key), info.size);
-    }
-    if inventory.skipped_total() > 0 {
-        putln!(
-            out,
-            "unrecognized names skipped: {}",
-            inventory.skipped_total()
-        );
-    }
-    if let Some(count) = created_at_fallbacks {
-        putln!(out, "stored times taken from LastModified: {count}");
-    }
-    out
-}
-
 /// Go's `time.RFC3339`: to the second, UTC as `Z`.
 fn go_rfc3339(at: Timestamp) -> String {
     let full = at.to_string();
@@ -1029,33 +999,6 @@ fn listed_time(info: &FileInfo) -> (Timestamp, bool) {
         ListedTime::Created(created_at) => (created_at.at(), true),
         ListedTime::LastModified(at) => (at, false),
     }
-}
-
-fn file_json(info: &FileInfo) -> Value {
-    let range = info.key.range();
-    let (created, exact) = listed_time(info);
-    json!({
-        "level": info.key.level().get(),
-        "key": key_path(&info.key),
-        "min": range.min().to_string(),
-        "max": range.max().to_string(),
-        "size": info.size,
-        "created_at": created.to_string(),
-        "created_at_ms": created.unix_millis(),
-        "created_at_exact": exact,
-    })
-}
-
-fn files_json(inventory: &Inventory, created_at_fallbacks: Option<u64>) -> String {
-    let files: Vec<Value> = inventory.files().iter().map(file_json).collect();
-    let mut out = json!({
-        "files": files,
-        "unrecognized_names": inventory.skipped_total(),
-    });
-    if let Some(count) = created_at_fallbacks {
-        add(&mut out, "created_at_from_last_modified", count);
-    }
-    line(&out)
 }
 
 #[cfg(test)]

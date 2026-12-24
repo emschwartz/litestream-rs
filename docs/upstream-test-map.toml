@@ -205,10 +205,10 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestListCommand_Run/TooManyArguments" = { reason = "@control-socket-cli" }
 
 ["litestream/cmd/litestream/ltx_test.go"]
-"TestLTXCommand_Run_EmptyJSONOutput" = { reason = "Rust deliberately differs: `lsr files` on a directory with no LTX files is an environment error, not an empty listing (lsr-cli::cli verify_and_files_refuse_a_directory_without_ltx), so a wrong path is never read as an empty replica. `lsr restore` reads such a path as an empty replica, as Go does." }
-"TestLTXCommand_Run_JSONOutput" = { counterpart = "lsr-cli::cli::cli::files_json_agrees_with_the_inventory_and_text_lists_the_same" }
+"TestLTXCommand_Run_EmptyJSONOutput" = { counterpart = "lsr-cli::cli::cli::a_directory_without_ltx_is_refused_by_verify_and_empty_to_ltx" }
+"TestLTXCommand_Run_JSONOutput" = { counterpart = "lsr-cli::cli::cli::ltx_level_all_lists_every_file_the_inventory_holds" }
 "TestLTXCommand_UsageOmitsReplicaFlag" = { counterpart = "lsr-cli::bin/lsr::args::tests::help_documents_every_flag_command_and_exit_code" }
-"TestLevelVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::tests::files_takes_replica_and_json" }
+"TestLevelVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::inspect::tests::levels_as_go_reads_them" }
 "TestLevelVarString" = { reason = "Go-only: the String method of the -level flag type in Go's CLI." }
 "TestTXIDVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::tests::txid_as_go_reads_it" }
 "TestTXIDVarString" = { counterpart = "lsr-ltx::ids::tests::display_is_the_object_key_form" }

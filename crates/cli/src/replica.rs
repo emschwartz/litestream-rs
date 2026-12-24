@@ -3,9 +3,7 @@
 //!
 //! The store is wrapped once, in [`Retrying`] with the default policy; its sleeper
 //! blocks the thread, which is all a one-shot command needs: the command's future runs on
-//! the main thread (`lsr_replica::block_on`) while the runtime's worker drives the sockets. How many created-at times fell back to the object's
-//! `LastModified` is the store's own count (`S3Store::created_at_stats`), which counts a
-//! file once however many times a read of it was retried.
+//! the main thread (`lsr_replica::block_on`) while the runtime's worker drives the sockets.
 
 use std::sync::Arc;
 use std::thread;

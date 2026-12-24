@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lsr_ltx::Txid;
 use thiserror::Error;
 
-use crate::layout::{FileInfo, FileKey, Level, ListedTime};
+use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::touches;
 use crate::store::{BatchKind, ListAt, ListingStalled, ObjectStore, PageLimit, StoreError};
 
@@ -163,29 +163,6 @@ impl Inventory {
     pub fn with_skipped(mut self, level: Level, count: usize) -> Self {
         self.skipped.insert(level, count);
         self
-    }
-
-    /// The same inventory with every file's created-at time read from the store, one
-    /// created-at time (a HEAD on S3) per file, so each is `Stored` afterwards. Reads go
-    /// out [`BatchKind::ResolvedCreatedAt`] width at a time through [`ObjectStore::created_at_many`].
-    ///
-    /// # Errors
-    /// The first failed read in key order; never an inventory with some created-at times missing.
-    pub async fn with_created_at<S: ObjectStore>(mut self, store: &S) -> Result<Self, StoreError> {
-        let width = store.batch_width(BatchKind::ResolvedCreatedAt).get();
-        for files in self.files.chunks_mut(width) {
-            let read = store.created_at_many(files).await;
-            if read.len() != files.len() {
-                return Err(StoreError::Transient {
-                    op: crate::store::StoreOp::Read,
-                    kind: std::io::ErrorKind::InvalidData,
-                });
-            }
-            for (info, created_at) in files.iter_mut().zip(read) {
-                info.listed = ListedTime::Created(created_at?);
-            }
-        }
-        Ok(self)
     }
 
     fn from_parts(
@@ -601,39 +578,6 @@ mod tests {
         assert_eq!(inv.skipped(Level::SNAPSHOT), 1);
         assert_eq!(inv.skipped_total(), 2);
         assert_eq!(inv.newest(), Txid::new(1005));
-    }
-
-    #[test]
-    fn with_created_at_keeps_every_file_and_gives_each_its_stored_created_at() {
-        let store = MemStore::with_listed_last_modified();
-        block_on(async {
-            for n in 1..=3u64 {
-                put(&store, key(0, n, n)).await;
-            }
-            put(&store, key(9, 1, 3)).await;
-        });
-        let listed = block_on(Inventory::load(&store)).unwrap();
-        assert!(listed.files().iter().all(|f| f.created_at().is_none()));
-        let keys: Vec<FileKey> = listed.files().iter().map(|f| f.key).collect();
-        let with_created_at = block_on(listed.with_created_at(&store)).unwrap();
-        assert_eq!(
-            with_created_at
-                .files()
-                .iter()
-                .map(|f| f.key)
-                .collect::<Vec<_>>(),
-            keys
-        );
-        for file in with_created_at.files() {
-            let created_at = file.created_at().unwrap();
-            assert_eq!(
-                created_at.at(),
-                Timestamp::from_unix_millis(7),
-                "{}",
-                file.key
-            );
-        }
-        assert_eq!(store.created_at_calls(), 4);
     }
 
     #[test]

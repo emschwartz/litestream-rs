@@ -15,11 +15,10 @@ Put the database, its WAL and the working folder (`.<name>-litestream` beside th
 | `lsr replicate` | Replicates every database in the config, or one database to one replica URL, until a signal |
 | `lsr restore` | Rebuilds a database from a replica |
 | `lsr verify` | Checks a replica for damage and gaps without restoring |
-| `lsr files` | Lists a replica's files with sizes and times |
 | `lsr trust-local` | Tells a stopped replicator that the local database is the right one |
 | `lsr config check` | Reads a config as a start would and prints every refusal and warning; the file is an argument or `-config` |
 | `lsr version` | Prints Go's version line: the commit it was built from as `(development build <commit>)`, or the `LSR_VERSION` the build set |
-| `lsr databases`, `lsr ltx`, `lsr wal` | Go's listing commands |
+| `lsr databases`, `lsr ltx`, `lsr wal` | Go's listing commands: the config's databases, and a replica's files with sizes and times |
 
 Flags go after the command: `lsr -config f replicate` is a usage error. As in Go, the flags of `replicate` and `restore` come before the database path and the replica URL.
 
@@ -108,7 +107,7 @@ The first form is Go's and reads a bare URL as AWS S3. The second restores the r
 - `--integrity-check quick` or `full` runs SQLite's check on the result before it is put in place. The default is `none`, as Go's. We recommend `quick` for any restore you mean to run the application on: file checksums cannot tell when pages from two writers were mixed, and `quick` catches the broken b-trees that result ([#346](https://github.com/emschwartz/litestream-rs/issues/346)). `full` adds index-against-table checks. Neither detects a restore that returned an older valid state. Measured on a warm database, `quick` costs about 5.8 s per GB and `full` 12.6 s per GB, against about 10 s per GB to restore from Tigris, so `quick` adds roughly 60%. `-restore-if-db-not-exists` on `replicate` runs no check ([decisions/D323.md](decisions/D323.md)).
 - A restore of a database the config names records, in that database's working folder, that it came from the replica, so a replicator started on it afterwards does not stop with `other_writer`. A restore to any other path leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
-`lsr verify --replica <url or dir>` reads and checks every file and reports what is restorable. `lsr files --replica <url or dir>` lists them.
+`lsr verify --replica <url or dir>` reads and checks every file and reports what is restorable. `lsr ltx -level all <replica URL or database path>` lists them, as Go's `litestream ltx` does; a directory replica is `file:///its/absolute/path`.
 
 ## Log lines
 
@@ -139,7 +138,7 @@ Go's commands (`replicate`, `restore`, `databases`, `ltx`, `wal`) exit as Go doe
 | 1 | Any failure. Under `-exec` that includes a child that failed, whatever its own code; the child's code is in the log |
 | 4 | `replicate -exec` only: replication stopped, so the application was stopped or never started |
 
-`lsr`'s own commands (`verify`, `files`, `trust-local`, `config check`) use a code per kind of failure:
+`lsr`'s own commands (`verify`, `trust-local`, `config check`) use a code per kind of failure:
 
 | Code | Meaning |
 |---|---|
