@@ -1891,6 +1891,72 @@ fn retention_r_prime_jobs_are_restore_safe() {
     assert!(deleted_total > 1000);
 }
 
+/// A writer's listing with its listed times dealt out to its files in any order, as a copy
+/// that wrote the files in another order leaves them.
+fn listing_with_times_in_any_order() -> impl Strategy<Value = Vec<FileInfo>> {
+    (1..=u64::MAX).prop_flat_map(|seed| {
+        let files = gen_listing(&mut Xs(seed), Shape::Writer);
+        let times: Vec<ListedTime> = files.iter().map(|f| f.listed).collect();
+        Just(times).prop_shuffle().prop_map(move |times| {
+            files
+                .iter()
+                .zip(times)
+                .map(|(f, listed)| FileInfo { listed, ..*f })
+                .collect::<Vec<FileInfo>>()
+        })
+    })
+}
+
+/// What retention keeps, stated without the order of the listed times: the newest snapshot,
+/// every snapshot listed inside the retention period, and every file that a restore from the
+/// first kept snapshot up reads.
+fn check_kept_in_any_order(files: Vec<FileInfo>, now: i64, cfg: &Maintenance) {
+    let cutoff = now.min(newest_created_at(&files)) - millis(cfg.snapshot_retention());
+    let before = inv(files);
+    let gone = match retention(&before, at(now), cfg, None) {
+        Retention::Delete(job) => job.keys().to_vec(),
+        Retention::Wait { .. } | Retention::Held(_) => Vec::new(),
+    };
+    let after = without(&before, &gone);
+    let snaps = before.level(Level::SNAPSHOT);
+    let kept = after.level(Level::SNAPSHOT);
+    assert_eq!(kept.last(), snaps.last(), "the newest snapshot: {gone:?}");
+    for snap in snaps {
+        let listed = snap.created_at().unwrap().at().unix_millis();
+        assert!(
+            listed < cutoff || kept.contains(snap),
+            "{} is inside the period: {gone:?}",
+            snap.key
+        );
+    }
+    let first_kept = kept.first().unwrap().key.range().max();
+    for raw in first_kept.get()..=before.newest().unwrap().get() {
+        let t = Txid::new(raw).unwrap();
+        if restores(&plan(&before, KeyTarget::Txid(t)), t) {
+            let now_plan = plan(&after, KeyTarget::Txid(t));
+            assert!(
+                restores(&now_plan, t) || inside_a_kept_file(&after, t),
+                "{t} no longer restores after {gone:?}: {now_plan:?}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    #[test]
+    fn retention_keeps_what_it_promises_whatever_order_the_times_are_listed_in(
+        files in listing_with_times_in_any_order(),
+        instant in any::<prop::sample::Index>(),
+        which in 0usize..4,
+    ) {
+        let cfg = &configs()[which];
+        let now = *instant.get(&anchors(&files, cfg));
+        check_kept_in_any_order(files, now, cfg);
+    }
+}
+
 // The clock from the lasts and snapshot starts.
 
 /// On one writer's listing the newest created-at time is on a last file or a snapshot
