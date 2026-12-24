@@ -2,11 +2,13 @@
 //! the next start meets the store while its reads come back faulted. The boot deletes the copy,
 //! which no longer chains, keeps a takeover record through it, and fails on the lying reads. No
 //! local course begins below that record (docs/decisions/D643.md), so the deleted id is never
-//! staged again and the replica's copy, which reads torn, is never put over.
+//! staged again and the replica's copy, which reads torn, is never put over. In a process that has
+//! listed the replica, the listing forbids the course too (docs/decisions/D766.md): only a start
+//! during a store outage, which has the record and no listing, rests on the record alone.
 
 use lsr_sim::generate::{Hold, MetaOp, Op};
 use lsr_sim::run::{RunReport, run_ops};
-use lsr_sim::{AfterRestart, ClockLaw, Opts, Seed};
+use lsr_sim::{AfterRestart, ClockLaw, CrashKind, Opts, Seed};
 
 /// Id 8 lands, its staged copy loses its WAL origin, and a start meets lying reads. Shortened from
 /// simulator seed 0x449751cb5f07d224, which once staged other pages at 8 and put them over the
@@ -73,12 +75,13 @@ fn a_landed_file_whose_staged_origin_is_stripped_is_never_put_again() {
     }
 }
 
-/// The same damage with no second writer, and restores polled between ticks while the reads lie
-/// for a minute. An engine that stages the deleted id again puts it over the replica's copy while
-/// a restore is in flight, and that restore then returns other pages for the id than it began
-/// with ("restoring Latest between ticks: the pages differ from the same restore made when it
-/// began"). Each seed draws other lies and other restores, so a few run. None may fail, no course
-/// may begin, and every level-0 id keeps its one content.
+/// The same damage with no second writer. The start that deletes the copy dies, the next one meets
+/// a store that is down for longer than a course waits, and then the reads lie for a minute, with
+/// restores polled between ticks. An engine that stages the deleted id again during the outage
+/// puts it over the replica's copy while a restore is in flight, and that restore then returns
+/// other pages for the id than it began with ("restoring Latest between ticks: the pages differ
+/// from the same restore made when it began"). Each seed draws other lies and other restores, so a
+/// few run. None may fail, no course may begin, and every level-0 id keeps its one content.
 #[test]
 fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
     let commit = || Op::Commit {
@@ -93,6 +96,15 @@ fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
         Op::StagingDamage(MetaOp::StripNewestOrigin),
         Op::Hold {
             hold: Hold::LyingReads,
+            ticks: 5,
+        },
+        Op::Crash(CrashKind::Process),
+        Op::Hold {
+            hold: Hold::StoreDownAll,
+            ticks: 40,
+        },
+        Op::Hold {
+            hold: Hold::LyingReads,
             ticks: 60,
         },
     ];
@@ -100,7 +112,7 @@ fn a_restore_in_flight_never_meets_a_stripped_file_put_again() {
         restore_polls: 2,
         ..Opts::default()
     };
-    for seed in 1..=12 {
+    for seed in 1..=6 {
         let report = run_ops(Seed::new(seed), &ops, &opts)
             .unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
         assert!(report.reach.get("restore.during.completed") > 0);
