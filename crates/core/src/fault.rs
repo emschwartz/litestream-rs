@@ -185,9 +185,9 @@ pub enum BugSite {
     CappedCheckpointStep,
     /// An upload had bytes to send and no open upload to send them to.
     UploadNeverOpened,
-    /// The checkpoint protocol was asked for a FULL checkpoint, which nothing runs, or for a
-    /// backlog copy or a waiting PASSIVE, which only the protocol itself runs.
-    FullCheckpointInProtocol,
+    /// The checkpoint protocol was asked for a backlog copy or a waiting PASSIVE, which only
+    /// the protocol itself runs.
+    ProtocolOnlyCheckpoint,
     /// The decoder took no byte of a non-empty chunk.
     DecoderStalled,
     /// Compaction was planned with inputs it cannot take.

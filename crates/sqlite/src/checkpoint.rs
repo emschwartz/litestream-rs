@@ -1,6 +1,6 @@
 //! The checkpoint, the write barrier and the sequence bump.
 //!
-//! A PASSIVE or FULL checkpoint runs on the reader through `sqlite3_wal_checkpoint_v2`, after its
+//! A PASSIVE checkpoint runs on the reader through `sqlite3_wal_checkpoint_v2`, after its
 //! read transaction ends and before it is retaken, as Go defers the retake (`db.go:2805-2849`).
 //! Ending and retaking is what moves the [`ReadLockHold`]. A TRUNCATE runs on the writer
 //! connection instead and leaves the read transaction, and so the hold, as it was: the engine's
@@ -45,7 +45,6 @@ fn wal_checkpoint(conn: Handle<'_>, mode: CheckpointMode) -> (c_int, c_int, c_in
             ffi::SQLITE_CHECKPOINT_PASSIVE
         }
         CheckpointMode::Truncate => ffi::SQLITE_CHECKPOINT_TRUNCATE,
-        CheckpointMode::Full => ffi::SQLITE_CHECKPOINT_FULL,
     };
     conn.wal_checkpoint(mode)
 }
