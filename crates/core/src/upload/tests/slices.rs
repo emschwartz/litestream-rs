@@ -360,10 +360,11 @@ fn a_torn_object_under_the_key_is_replaced_a_slice_a_step() {
 }
 
 /// A send begun create-only before the store said it cannot make create-only writes (a merge's
-/// output refused meanwhile) sends no more of it: the store would refuse it once whole. The
-/// next step, under the replace guard, sends the file again from its first byte.
+/// output refused meanwhile) goes on in the mode it began under and is refused once whole. Nothing
+/// is published, and the file goes up again as a replace after a listing
+/// (`docs/decisions/D769.md`).
 #[test]
-fn a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing() {
+fn a_create_only_send_begun_before_the_refusal_is_refused_and_then_replaces() {
     let (staging, bytes) = staged_big();
     let remote = Probe::default();
     let stores = (&staging, &remote);
@@ -373,21 +374,42 @@ fn a_create_only_send_begun_before_the_refusal_is_sent_again_by_replacing() {
     assert_eq!(sent, Ok(None));
     assert!(in_flight.sent().is_some_and(|sent| sent > 0));
     remote.inner.refuse_create_only();
-    let put = loop {
-        let with = WriteMode::Replace;
+    let with = WriteMode::Replace;
+    let failed = loop {
         match step_as(state, stores, with, &mut in_flight, QUARTER_MIB).0 {
-            Ok(Some(uploaded)) => break uploaded,
+            Ok(None) => {}
+            Ok(Some(uploaded)) => panic!("the create-only send went up: {uploaded:?}"),
+            Err(failed) => break failed,
+        }
+    };
+    assert_eq!(failed.fault, Fault::CreateOnlyUnsupported);
+    assert_eq!(remote.log().modes, [WriteMode::New]);
+    assert_eq!(remote.log().aborts, 0, "it was sent whole, not aborted");
+    assert!(files(&remote.inner).is_empty(), "nothing was published");
+    assert_eq!(in_flight.sent(), None);
+    let mut state = failed.state;
+    let put = loop {
+        match step_as(state, stores, with, &mut in_flight, QUARTER_MIB).0 {
+            Ok(Some(uploaded)) if matches!(uploaded.did, Did::Put(_)) => break uploaded,
+            Ok(Some(uploaded)) => {
+                assert!(
+                    matches!(uploaded.did, Did::Listed { .. }),
+                    "{:?}",
+                    uploaded.did
+                );
+                state = uploaded.state;
+            }
             Ok(None) => {}
             Err(failed) => panic!("{failed:?}"),
         }
     };
-    assert!(matches!(put.did, Did::Put(_)), "{:?}", put.did);
+    assert_eq!(put.state, UploadState::At(Some(txid(1))));
     assert_eq!(remote.log().modes, [WriteMode::New, WriteMode::Replace]);
-    assert_eq!(remote.log().aborts, 1, "the create-only send is aborted");
     assert_eq!(read_all(&remote.inner, &rkey(1)), bytes);
 }
 
 #[test]
+
 fn a_tick_hands_the_replica_eight_mebibytes_unless_the_configuration_says_otherwise() {
     // The default is the bound `docs/decisions/D217.md` states: 32 reads of a quarter mebibyte.
     assert_eq!(

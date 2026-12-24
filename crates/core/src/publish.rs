@@ -54,15 +54,6 @@ pub(crate) struct Writer<U> {
 /// the next boot, as a crash does.
 pub(crate) type Open = Writer<Box<dyn DynUpload>>;
 
-/// Where an upload's parts stand ([`Writer::parts`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Parts {
-    /// None is in flight and none failed: aborting the upload loses no answer.
-    Settled,
-    /// A part is in flight: the task is woken when it ends.
-    Busy,
-}
-
 /// The send half of a sliced upload, shared by the snapshot's and the compaction's slice
 /// loops: what was handed over, and whether the last slice stopped for the upload's parts
 /// (`docs/decisions/D233.md`).
@@ -73,7 +64,7 @@ pub(crate) struct Handoff {
     /// The last slice stopped for the upload's parts.
     pub(crate) waits: bool,
     /// The last slice asked the store for more than where its upload's parts stand: it read
-    /// inputs, began or began again an upload, or handed bytes over. Only a slice that did none
+    /// inputs, began an upload, or handed bytes over. Only a slice that did none
     /// of this is idle ([`Self::idle`]), so a step that asks the store sets it before it asks.
     /// A question about the parts does not count, though the last one may start a part: the
     /// part is owed, no other request is made for it, and the tick goes on to the engine's other
@@ -143,13 +134,6 @@ impl Handoff {
         let n = u64::try_from(n).unwrap_or(u64::MAX);
         self.sent = self.sent.saturating_add(n);
         Ok(NonZeroU64::new(room.get().saturating_sub(n)))
-    }
-}
-
-impl<U> Writer<U> {
-    /// The mode the store fixed when the upload began.
-    pub(crate) const fn mode(&self) -> WriteMode {
-        self.mode
     }
 }
 
@@ -293,18 +277,6 @@ impl<U: Upload> Writer<U> {
     fn wrote(&mut self, chunk: &[u8]) {
         let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         self.written = self.written.saturating_add(len);
-    }
-
-    /// Whether the upload's parts are all answered, without starting its last part.
-    ///
-    /// # Errors
-    /// The failure of a part that ended ([`Upload::flight`]): the caller reports it as the
-    /// upload's own.
-    pub(crate) async fn parts(&mut self) -> Result<Parts, StoreError> {
-        Ok(match self.upload.flight(Rest::More).await? {
-            Flight::Idle => Parts::Settled,
-            Flight::Room | Flight::Full => Parts::Busy,
-        })
     }
 
     /// Discards the written bytes.
