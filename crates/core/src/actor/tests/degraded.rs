@@ -373,6 +373,10 @@ fn a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
     let clean = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
     let clean_at = booted.saturating_add(clean);
+    // Work that succeeds after the boot neither ends the clean run nor restarts it.
+    rig.commit(2);
+    rig.settle(&mut actor, booted.saturating_add(1));
+    assert_eq!(newest_replica_file(&rig), Some(2));
     rig.settle(&mut actor, clean_at.saturating_sub(1));
     let state = actor.degraded(Task::Sync).unwrap();
     assert_eq!((state.cause, state.retries), (DegradedCause::Bug, 11));
