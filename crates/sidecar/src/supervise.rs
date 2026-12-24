@@ -216,7 +216,7 @@ fn hold_start(daemon: &Daemon, wake: &Receiver<Wake>) -> (Option<Wake>, Option<T
 }
 
 /// Waits for the child to exit within the deadline begun at `begun`, then kills it.
-fn wait_for_child(
+pub(crate) fn wait_for_child(
     daemon: &Daemon,
     child: &Child,
     wake: &Receiver<Wake>,

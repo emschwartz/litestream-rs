@@ -967,7 +967,9 @@ mod tests {
     use lsr_config::{Expand, GoConfig, ProcessEnv};
 
     use super::*;
+    use crate::exec::{Child, ChildEnd, ExecCommand};
     use crate::logging::Logger;
+    use crate::supervise::wait_for_child;
 
     /// The daemon and an application that calls `lsr_config::load_plan` read one file to the
     /// same databases, replicator settings and stores.
@@ -1318,6 +1320,26 @@ mod tests {
         assert_eq!(daemon.left(begun), Duration::ZERO);
         assert_eq!(started.budget(Duration::from_secs(30)), Duration::ZERO);
         assert_eq!(daemon.left(daemon.now()), Duration::ZERO);
+    }
+
+    /// The child's stop comes out of what is left of the shutdown: not the sync timeout, which
+    /// bounds a drain, and not the whole `shutdown-timeout` again.
+    #[test]
+    fn a_child_is_waited_for_what_is_left_of_the_shutdown() {
+        let text = "shutdown-sync-timeout: 1ms\nshutdown-timeout: 1h\ndbs: []\n";
+        let (daemon, _board) = start_from(text, Mode::Serving);
+        // A shell loop: far longer than the sync timeout, and it ends by itself.
+        let busy = "sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'";
+        let command = ExecCommand::parse(busy).unwrap();
+        for (spent_millis, left) in [(1_000, true), (3_600_000, false)] {
+            let (send, wake) = mpsc::sync_channel(1);
+            let child = Child::spawn(&command, send).unwrap();
+            let now = daemon.now().unix_millis();
+            let begun = lsr_ltx::Timestamp::from_unix_millis(now.saturating_sub(spent_millis));
+            wait_for_child(&daemon, &child, &wake, begun);
+            let end = child.end().unwrap();
+            assert_eq!(end == ChildEnd::Exited(0), left, "{spent_millis}: {end:?}");
+        }
     }
 
     /// The whole shutdown, the child's stop included, has `shutdown-timeout`, as Go's has
