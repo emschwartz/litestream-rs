@@ -5,7 +5,7 @@ index 6c6462479..74f9842ab 100644
 @@ -239,7 +239,7 @@ impl MaintainState {
              None => {
                  self.retries.remove(&Level::SNAPSHOT);
-                 let began = self.snapshot_began.take().unwrap_or(now);
+                 let began = self.snapshot_began.take().unwrap_or(self.wall(now));
 -                self.drained.insert(Level::SNAPSHOT, began);
 +                let _ = began;
              }

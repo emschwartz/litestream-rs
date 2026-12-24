@@ -7,6 +7,6 @@ diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.
                  // full one may have left a backlog, which drains inside the window.
 -                if job.inputs().files().len() < MAX_INPUTS {
 +                if false && job.inputs().files().len() < MAX_INPUTS {
-                     self.drained.insert(level, now);
+                     let at = self.wall(now);
+                     self.drained.insert(level, at);
                  }
-             }

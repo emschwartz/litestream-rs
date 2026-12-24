@@ -5,7 +5,7 @@ index 4333ae39c..586c7c8ad 100644
 @@ -390,7 +390,7 @@ impl Remembered {
          now: Timestamp,
      ) -> Option<Timestamp> {
-         let (start, next) = next_window(now, config.interval(level)?);
+         let (start, next) = state.window(now, config.interval(level)?);
 -        let closed = state.drained_since(level, start)
 +        let closed = (false && state.drained_since(level, start))
              || self
