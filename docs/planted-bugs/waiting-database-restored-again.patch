@@ -1,13 +1,17 @@
 diff --git a/crates/sidecar/src/daemon.rs b/crates/sidecar/src/daemon.rs
-index d6bba91a6..d054e3280 100644
+index e335f16b4..485886cfa 100644
 --- a/crates/sidecar/src/daemon.rs
 +++ b/crates/sidecar/src/daemon.rs
-@@ -481,6 +481,9 @@ impl Daemon {
+@@ -492,6 +492,13 @@ impl Daemon {
          let Some(store) = &slot.store else {
              return Ok(Entry::Failed);
          };
 +        if slot.restore && !exists(path) {
-+            restore(&self.log, path, store, slot.plan.config())?;
++            let how = Restore {
++                config: slot.plan.config().clone(),
++                ..Restore::default()
++            };
++            restore(&self.log, path, store, &how)?;
 +        }
          if !exists(path) {
              // Go's `-once` fails here: a database that does not exist has no position to send
