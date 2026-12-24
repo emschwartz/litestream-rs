@@ -1,13 +1,14 @@
 diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
+index 5e2e5a792..9fcf8b8f9 100644
 --- a/crates/store-s3/src/multipart.rs
 +++ b/crates/store-s3/src/multipart.rs
-@@ -182,9 +182,6 @@
-             Ok(out) => out,
-             Err(Failure::Answer(answer)) => {
-                 self.refuse_unsupported_or_tally(precondition, key, &answer)?;
--                if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
--                    return self.settle_spent_upload(key, sent).await;
--                }
-                 return Err(judge(op, Some(key), None, Failure::Answer(answer)));
-             }
-             Err(failed) => return Err(judge(op, Some(key), None, failed)),
+@@ -214,9 +214,6 @@ impl<T: Transport> Inner<T> {
+                     Ok(out) => Ok(Some(out)),
+                     Err(Failure::Answer(answer)) => {
+                         self.refuse_unsupported_or_tally(precondition, key, &answer)?;
+-                        if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
+-                            return Ok(None);
+-                        }
+                         Err(judge(op, Some(key), None, Failure::Answer(answer)))
+                     }
+                     Err(failed) => Err(judge(op, Some(key), None, failed)),

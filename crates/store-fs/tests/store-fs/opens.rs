@@ -31,9 +31,12 @@ enum Meddle {
 
 /// The calls a filesystem was asked for, and a change to make before the read numbered `.0`.
 #[derive(Debug, Default)]
-struct Calls {
+pub(crate) struct Calls {
     /// `metadata` of a path.
-    stats: u32,
+    pub(crate) stats: u32,
+    /// A path whose `metadata` says it is not there, as for a file deleted since the directory
+    /// was read.
+    pub(crate) gone: Option<PathBuf>,
     opens: u32,
     /// `metadata` of an open file.
     file_stats: u32,
@@ -43,16 +46,16 @@ struct Calls {
 
 /// The real filesystem, counting what a store asks of it.
 #[derive(Clone, Debug, Default)]
-struct Watched(Arc<Mutex<Calls>>);
+pub(crate) struct Watched(Arc<Mutex<Calls>>);
 
 impl Watched {
-    fn calls(&self) -> MutexGuard<'_, Calls> {
+    pub(crate) fn calls(&self) -> MutexGuard<'_, Calls> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[derive(Debug)]
-struct WatchedFile {
+pub(crate) struct WatchedFile {
     file: <RealFs as Fs>::File,
     of: Watched,
 }
@@ -67,6 +70,9 @@ impl Fs for Watched {
     fn metadata(&self, path: &Path) -> io::Result<Meta> {
         let stats = self.calls().stats.saturating_add(1);
         self.calls().stats = stats;
+        if self.calls().gone.as_deref() == Some(path) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         RealFs.metadata(path)
     }
 

@@ -1,0 +1,4 @@
+name = "waiting-database-restored-again"
+fix = "claude/sidecar-start-restore"
+package = "lsr-sidecar"
+tests = ["a_waiting_database_is_restored_once"]

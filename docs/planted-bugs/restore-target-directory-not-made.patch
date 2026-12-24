@@ -1,0 +1,16 @@
+diff --git a/crates/replica/src/restore.rs b/crates/replica/src/restore.rs
+index 87c62f70e..70c373894 100644
+--- a/crates/replica/src/restore.rs
++++ b/crates/replica/src/restore.rs
+@@ -66,10 +66,7 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
+         .ok_or_else(|| RestoreError::NoMetaDir {
+             path: to.to_owned(),
+         })?;
+-    let created = create_parents(to).map_err(|source| CreateError::Parent {
+-        path: to.to_owned(),
+-        source,
+-    })?;
++    let created = Vec::new();
+     let restored = publish(store, to, how).inspect_err(|_| remove_created(&created))?;
+     write_takeover(&meta, TakeoverRecord::through(restored.reached())).map_err(|err| {
+         RestoreError::TrustRecord {

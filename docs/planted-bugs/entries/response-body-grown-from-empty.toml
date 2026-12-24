@@ -1,4 +1,4 @@
-# A ranged response body read into a buffer grown from empty (`range_body` ignores the declared length): a 12 MiB read holds 16 MiB and the 8 MiB block it grew from.
+# A ranged response body read into a buffer grown from empty (`range_body` ignores the declared length): a 12 MiB read allocates a block of 256 KiB or more at each doubling, at least six, where a buffer sized once is one.
 name = "response-body-grown-from-empty"
 fix = "20eb65cc6"
 package = "lsr-store-s3"
