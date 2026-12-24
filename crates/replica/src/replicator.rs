@@ -89,6 +89,9 @@ pub(crate) struct Shared {
     /// suppress redundant unparks until this clock timestamp (unix millis); `i64::MIN` when
     /// wakes are not suppressed.
     pub(crate) coalesce_until: AtomicI64,
+    /// Listings of staging this thread made to count what a stop would leave.
+    #[cfg(test)]
+    pub(crate) staged_listings: AtomicUsize,
     pid: u32,
     state: Mutex<State>,
     changed: Condvar,
@@ -123,6 +126,8 @@ impl Shared {
             writes_held: WritesHeld::new(),
             connections: OpenConnections::new(),
             coalesce_until: AtomicI64::new(i64::MIN),
+            #[cfg(test)]
+            staged_listings: AtomicUsize::new(0),
             pid: std::process::id(),
             state: Mutex::new(State {
                 health: Health::new(now),
@@ -962,6 +967,55 @@ mod tests {
             forked.stop(Duration::from_secs(60)).wait().outcome,
             StopOutcome::Gone(Gone::Forked)
         );
+    }
+
+    /// The defect: every tick of an engine that had not booted listed the staging directory to
+    /// count what a stop would leave, though no stop had been asked for. After an outage it
+    /// holds tens of thousands of files. A stop's report shows the count, so from a stop on the
+    /// ticks list it.
+    #[test]
+    fn an_engine_that_has_not_booted_lists_staging_only_once_a_stop_is_asked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("app.db");
+        let app = rusqlite::Connection::open(&db).unwrap();
+        app.query_row("PRAGMA journal_mode = wal", [], |_row| Ok(()))
+            .unwrap();
+        app.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        // A file where the replica's directory should be: every listing fails, so no boot does.
+        let replica = dir.path().join("replica");
+        std::fs::write(&replica, b"").unwrap();
+        let (runtime, clock) = Runtime::fake(at(1_700_000_000_000), 7);
+        let replicator = Replicator::start(
+            &db,
+            Arc::new(lsr_store_fs::FsStore::new(&replica)),
+            StartOptions {
+                runtime: Some(runtime),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..20 {
+            clock.advance(Duration::from_secs(1));
+            let now = clock.now();
+            let parked = |_: &Health| clock.seen_by_park() == Some(now);
+            assert!(
+                replicator
+                    .wait_until(Duration::from_secs(600), parked)
+                    .is_some()
+            );
+        }
+        let health = replicator.health();
+        assert_eq!(health.phase, Phase::Booting);
+        assert!(health.counters.ticks > 10, "{health:?}");
+        let listed = || replicator.shared.staged_listings.load(Ordering::Relaxed);
+        assert_eq!(listed(), 0);
+        let outcome = replicator.stop(Duration::ZERO).wait().outcome;
+        assert!(
+            matches!(outcome, StopOutcome::DeadlineReached(_)),
+            "{outcome:?}"
+        );
+        assert!(listed() > 0);
     }
 
     /// A predicate may read the handle: it runs with no lock held, so `health()` inside it

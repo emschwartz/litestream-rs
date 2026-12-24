@@ -192,6 +192,7 @@ impl Actor {
             let begun = Box::pin(Merging::begin(inputs, level, (env.staging, env.remote)));
             match begun.await {
                 Ok(merging) => {
+                    self.engine.maintain.state.begins(job, now);
                     let sliced = Sliced::Merge(merging);
                     self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
                     return match self.sliced_unit(env, now).await {
@@ -453,6 +454,7 @@ impl Actor {
         let stamp = self.stamp(env.clock.wall());
         match Snapshotting::begin(&proof, &mut *env.wal, env.remote, stamp).await {
             Ok(snapshot) => {
+                self.engine.maintain.state.begins(job, now);
                 let sliced = Sliced::Snapshot(snapshot);
                 self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
                 match self.sliced_unit(env, now).await {

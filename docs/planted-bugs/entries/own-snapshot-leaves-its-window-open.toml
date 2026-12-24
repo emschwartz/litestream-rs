@@ -1,0 +1,10 @@
+# The engine forgets that it wrote a snapshot in this window, so a bucket clock behind the
+# host's, which lists it before the window opened, gets one more for every commit.
+name = "own-snapshot-leaves-its-window-open"
+fix = "claude/snapshot-window-seconds"
+package = "lsr-core"
+tests = [
+    "maintain::tests::a_snapshot_this_engine_wrote_closes_its_window_whatever_the_store_lists",
+    "actor::tests::snapshot_window::a_bucket_clock_behind_the_hosts_does_not_repeat_the_snapshot",
+]
+unaided_miss = "No judge of the simulator counts snapshots a window: the extra ones restore as the first does; only the core tests hold the count."

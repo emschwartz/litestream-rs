@@ -148,7 +148,7 @@ Logs go to standard output, as Go's do, in Go's `slog` text format, `time=... le
 | `writes blocked` with `held_by=refused_at_start` | The store refused a request the start needs (credentials, or a permission such as listing the bucket). Writes stay held until it accepts |
 | `replicate refused: the replica holds transactions up to ...`, then `replication stopped` with `cause=OtherWriter` | The bucket holds files this database cannot account for. See "When it stops" |
 | `database drained` with `txid=` | At shutdown, everything committed reached the replica |
-| `database not drained, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default), or `-once` or a zero timeout gave up at a failure, with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it could not be counted |
+| `database not drained, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default), or `-once` or a zero timeout gave up at a failure, with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it was not or could not be counted |
 | `litestream shut down` with `clean=true` or `false` | The last line |
 
 ## Exit codes
