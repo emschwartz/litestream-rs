@@ -1,0 +1,7 @@
+# A successful boot clears a bug's degradation and its count, so a bug that comes back after
+# each boot rebuilds at the first wait for ever, behind a health check that flickers clean.
+name = "boot-forgets-a-bug"
+fix = "claude/bug-rebuild-wait"
+package = "lsr-core"
+tests = ["actor::tests::degraded::a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run"]
+unaided_miss = "The swarm fails on the first Bug any run meets (BugFault), so no run sees a second one after a boot."

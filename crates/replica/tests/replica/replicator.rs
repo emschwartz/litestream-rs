@@ -1206,14 +1206,17 @@ fn a_panic_rebuilds_the_engine_and_replication_continues() {
         Some(DegradedCause::Bug)
     );
     clock.advance(POLL);
-    wait(&replicator, |h| {
-        h.phase == Phase::Running && !h.is_degraded()
-    });
+    wait(&replicator, |h| h.phase == Phase::Running);
     assert_eq!(booted(&replicator), Readiness::Ready);
     site.commit(2);
     clock.advance(POLL);
+    // The boot alone does not say the panic is gone: its `Bug` stays for `MAX_BACKOFF`.
     let health = moved_until(&replicator, &clock, (POLL, 240), caught_up);
-    assert!(!health.is_degraded(), "{health:?}");
+    assert_eq!(
+        health.task(Task::Sync).map(|d| d.cause),
+        Some(DegradedCause::Bug),
+        "{health:?}"
+    );
     assert!(matches!(
         stopped(&replicator, &clock),
         StopOutcome::Drained { .. }

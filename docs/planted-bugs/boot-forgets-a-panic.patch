@@ -1,0 +1,13 @@
+diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
+index 287b27c20..8ae258206 100644
+--- a/crates/replica/src/thread.rs
++++ b/crates/replica/src/thread.rs
+@@ -623,7 +623,7 @@ impl Worker {
+         // saying `Bug` (`docs/decisions/D771.md`). A replaced database that is back is over.
+         self.rebuilt = self
+             .rebuilt
+-            .filter(|was| was.cause == DegradedCause::Bug)
++            .filter(|_| false)
+             .map(|was| Rebuilt {
+                 clean_at: Some(later(now, MAX_BACKOFF)),
+                 ..was
