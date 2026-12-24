@@ -198,20 +198,15 @@ pub(crate) struct Restores<'a> {
     pub(crate) wake: &'a Receiver<Wake>,
 }
 
-/// One database to restore, owned by the thread that does it.
-struct RestoreJob {
-    index: usize,
-    path: PathBuf,
-    store: Arc<dyn DynStore>,
-    config: Config,
-}
-
 /// Runs every restore in `jobs`; the ones that failed, by their database's place in the plan.
-fn run_restores(log: &Logger, jobs: &[RestoreJob]) -> Vec<(usize, Failure)> {
-    jobs.iter()
-        .filter_map(|job| {
-            let failed = restore(log, &job.path, &job.store, &job.config).err()?;
-            Some((job.index, failed))
+fn run_restores(
+    log: &Logger,
+    jobs: Vec<(usize, DbPlan, Arc<dyn DynStore>)>,
+) -> Vec<(usize, Failure)> {
+    jobs.into_iter()
+        .filter_map(|(index, db, store)| {
+            let failed = restore(log, db.path(), &store, db.config()).err()?;
+            Some((index, failed))
         })
         .collect()
 }
@@ -405,25 +400,21 @@ impl Daemon {
     /// nothing replicates yet, and the next restore reclaims the scratch file this one leaves.
     /// Returns that signal.
     fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> Option<i32> {
-        let jobs: Vec<RestoreJob> = slots
+        let jobs: Vec<_> = slots
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.restore && !exists(slot.plan.path()))
             .filter_map(|(index, slot)| {
-                Some(RestoreJob {
-                    index,
-                    path: slot.plan.path().to_owned(),
-                    store: Arc::clone(slot.store.as_ref()?),
-                    config: slot.plan.config().clone(),
-                })
+                let store = Arc::clone(slot.store.as_ref()?);
+                Some((index, slot.plan.clone(), store))
             })
             .collect();
         if jobs.is_empty() {
             return None;
         }
-        let jobs = Arc::new(jobs);
-        let (log, theirs) = (Arc::clone(&self.log), Arc::clone(&jobs));
-        let spawned = lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, &theirs));
+        let places: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
+        let log = Arc::clone(&self.log);
+        let spawned = lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, jobs));
         let failures = match spawned {
             Ok(thread) => {
                 while !thread.is_finished() {
@@ -438,12 +429,17 @@ impl Daemon {
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             }
-            Err(error) => {
-                let fields = [("error", error.to_string().into())];
-                self.log
-                    .error("cannot start a thread to restore on", &fields);
-                run_restores(&self.log, &jobs)
-            }
+            Err(error) => places
+                .into_iter()
+                .map(|index| {
+                    let failure = Failure {
+                        msg: "cannot start a thread to restore on",
+                        error: error.to_string(),
+                        transient: false,
+                    };
+                    (index, failure)
+                })
+                .collect(),
         };
         for (index, failure) in failures {
             if let Some(slot) = slots.get_mut(index) {
