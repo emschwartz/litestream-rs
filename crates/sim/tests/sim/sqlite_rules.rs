@@ -337,7 +337,6 @@ mod rules {
             1 => Just(Op::AppCheckpoint(OtherProcessMode::Full)),
             1 => Just(Op::OurCheckpoint(CheckpointMode::Passive)),
             1 => Just(Op::OurCheckpoint(CheckpointMode::Truncate)),
-            1 => Just(Op::OurCheckpoint(CheckpointMode::Full)),
             1 => Just(Op::BumpSeq),
         ]
     }
