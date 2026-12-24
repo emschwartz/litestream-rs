@@ -21,10 +21,9 @@
 //! time that passed only because the code read its clock, which one reading per tick never shows.
 //! And the tail may hand no more bytes to uploads the store never takes than one file in
 //! flight: a job that restarts from scratch with nothing failing wastes a slice each time. The
-//! one upload a store without conditional writes refuses for the tail's process, its first
-//! create-only write, is how the process finds out (D79) and is not counted
-//! (docs/decisions/D440.md), nor are the bytes sent before that answer to an upload then in
-//! flight that the engine aborts to begin again as a replace (docs/decisions/D479.md).
+//! first upload a store without conditional writes refuses for the tail's process is how the
+//! process finds out (D79) and is not counted (docs/decisions/D440.md), nor is one refused later
+//! that was begun before that answer: the engine lets it go on (docs/decisions/D769.md).
 //!
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
@@ -55,7 +54,7 @@ use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
-use crate::store::{RecorderCounts, RecorderEvent};
+use crate::store::{CreateOnlyRefusal, RecorderCounts, RecorderEvent};
 use crate::world::TickEnd;
 
 /// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
@@ -769,10 +768,10 @@ impl Runner {
                         } else {
                             sending
                         };
-                        let first_refusal = stats.remote.create_only_refused == 1
-                            && self.refusals_this_process() == 1;
+                        let unforeseen = stats.remote.create_only_refused == 1
+                            && self.newest_refusal_unforeseen();
                         sending =
-                            self.judge_clean_attempt(stats.event.as_ref(), own, first_refusal)?;
+                            self.judge_clean_attempt(stats.event.as_ref(), own, unforeseen)?;
                     }
                 }
                 if self.faults_fired_under(rule) != faults0 {
@@ -899,16 +898,17 @@ impl Runner {
     /// parts, `docs/decisions/D233.md`): the attempt goes on into the ticks that wait for them
     /// and is judged where the upload ends (`docs/decisions/D361.md`). A store without
     /// conditional writes refuses each process's first create-only put, which the engine reports
-    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`): an attempt
-    /// that met that refusal (`first_refusal`, from the recorder: the tick's one refusal and its
-    /// process's first) and ended on the cause it raises leaves the publish to the next attempt,
+    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`), and a put
+    /// begun before that answer all the same (`docs/decisions/D769.md`): an attempt that met such
+    /// a refusal (`unforeseen`, from the recorder: the tick's one refusal, and one of
+    /// [`unforeseen`]) and ended on the cause it raises leaves the publish to the next attempt,
     /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
     /// open.
     fn judge_clean_attempt(
         &mut self,
         event: Option<&Event>,
         own: Option<u64>,
-        first_refusal: bool,
+        unforeseen: bool,
     ) -> Result<Option<u64>, Violation> {
         let published = matches!(
             event,
@@ -928,7 +928,7 @@ impl Runner {
                 ..
             })
         );
-        if first_refusal && refused {
+        if unforeseen && refused {
             self.report
                 .reach
                 .bump("liveness.clean_attempt_create_only_refused");
@@ -952,48 +952,37 @@ impl Runner {
         Ok(None)
     }
 
-    /// The bytes the tail sent that no engine could have kept from uploads the store never
-    /// took, given the refusals counted before the tail (`tail_from`) and the bytes each upload
-    /// open then held (`written0`). A store without conditional writes refuses each process's
-    /// first create-only upload once it is sent whole, which is how the process finds out (D79),
-    /// so those bytes are excused. An upload in flight when that answer came (a merge's output
-    /// beside a level-0 file) was begun create-only too; the engine aborts it and begins it
-    /// again as a replace, so the bytes sent to it before the answer are excused when it was
-    /// aborted, and none sent after. A replacing upload in flight then (a snapshot) would not
-    /// have been refused, so its abort is no part of the excuse. Any other refused upload is waste
-    /// (docs/decisions/D440.md, docs/decisions/D472.md, docs/decisions/D479.md).
+    /// The bytes the tail sent to uploads the store refused that no engine could have begun
+    /// otherwise ([`unforeseen`]), given the refusals counted before the tail (`tail_from`) and
+    /// the bytes each upload open then held (`written0`). Any other refused upload is waste, and
+    /// so is an aborted one, whatever its mode.
     fn refusals_excused(&mut self, tail_from: u64, written0: &BTreeMap<u64, u64>) -> u64 {
         let refusals = self.w.remote_recorder.create_only_refusals();
-        let process = self.create_only_refused_at_boot;
-        let first = usize::try_from(process)
-            .ok()
-            .and_then(|at| refusals.get(at));
-        let Some(first) = first.filter(|_| process >= tail_from) else {
-            return 0;
-        };
-        let before = |id: &u64| written0.get(id).copied().unwrap_or(0);
-        self.report.reach.bump("tail.create_only_refusal_excused");
-        let mut excused = first.bytes.saturating_sub(before(&first.open));
-        for (id, sent) in &first.open_then {
-            // Still open, its bytes are not counted as waste yet (`open_in_tail`).
-            if !self.w.remote_recorder.aborted(*id) || self.w.remote_recorder.is_open(*id) {
-                continue;
-            }
-            self.report
-                .reach
-                .bump("tail.create_only_in_flight_abort_excused");
-            excused = excused.saturating_add(sent.saturating_sub(before(id)));
+        let mut excused = 0_u64;
+        for (first, refusal) in unforeseen(&refusals, self.create_only_refused_at_boot, tail_from) {
+            self.report.reach.bump(if first {
+                "tail.create_only_refusal_excused"
+            } else {
+                "tail.create_only_refusal_in_flight_excused"
+            });
+            let before = written0.get(&refusal.open).copied().unwrap_or(0);
+            excused = excused.saturating_add(refusal.bytes.saturating_sub(before));
         }
         excused
     }
 
-    /// Create-only puts the store refused since the current process started.
-    fn refusals_this_process(&self) -> u64 {
-        self.w
+    /// Whether the newest create-only put the store refused is one of [`unforeseen`]'s.
+    fn newest_refusal_unforeseen(&self) -> bool {
+        let refusals = self.w.remote_recorder.create_only_refusals();
+        let before = self
+            .w
             .remote_recorder
             .counts()
             .create_only_refused
-            .saturating_sub(self.create_only_refused_at_boot)
+            .saturating_sub(1);
+        unforeseen(&refusals, self.create_only_refused_at_boot, before)
+            .next()
+            .is_some()
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
@@ -1009,6 +998,29 @@ impl Runner {
             Rule::Permanent(_) | Rule::Healthy => (staging, remote, wire, source),
         }
     }
+}
+
+/// The `refusals` from the `from`th on that no engine could have foreseen when it began the upload,
+/// for the process that started when `process` of them were counted, each with whether it is that
+/// process's first. A store without conditional writes refuses a create-only upload once it is
+/// sent whole, and the first such answer is how a process finds out (D79). So the first refusal
+/// is unforeseen, and so is one of an upload begun before the first was answered: a merge's output
+/// beside a level-0 file (docs/decisions/D440.md, docs/decisions/D769.md). An upload begun
+/// create-only after that answer is the engine's mistake.
+fn unforeseen(
+    refusals: &[CreateOnlyRefusal],
+    process: u64,
+    from: u64,
+) -> impl Iterator<Item = (bool, &CreateOnlyRefusal)> {
+    let at = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+    let process = at(process);
+    let answered = refusals.get(process).map(|first| first.answered_seq);
+    refusals
+        .iter()
+        .enumerate()
+        .skip(at(from).max(process))
+        .filter(move |(_, refusal)| answered.is_some_and(|answer| refusal.begun_seq <= answer))
+        .map(move |(place, refusal)| (place == process, refusal))
 }
 
 /// Where the commit's window starts again after a tick in which a fault fired: at the later of the
@@ -1058,6 +1070,44 @@ mod tests {
 
     fn staged(txid: u64) -> FileKey {
         FileKey::staged(Txid::new(txid).unwrap())
+    }
+
+    /// A refused upload of the process at hand, begun and answered at these places.
+    fn refusal(open: u64, begun_seq: u64, answered_seq: u64) -> CreateOnlyRefusal {
+        CreateOnlyRefusal {
+            key: staged(1),
+            open,
+            begun_seq,
+            answered_seq,
+            bytes: 100,
+        }
+    }
+
+    /// The ids [`unforeseen`] gives, each with whether it is the process's first.
+    fn excused(refusals: &[CreateOnlyRefusal], process: u64, from: u64) -> Vec<(bool, u64)> {
+        unforeseen(refusals, process, from)
+            .map(|(first, refusal)| (first, refusal.open))
+            .collect()
+    }
+
+    /// The waste judge and the clean-attempt judge excuse the process's first refused upload and
+    /// one begun before its answer, and nothing after: an upload begun create-only once the
+    /// answer was in is refused for the engine's own mistake (docs/decisions/D769.md).
+    #[test]
+    fn only_a_refusal_no_engine_could_foresee_is_excused() {
+        // Uploads 1 and 2 were in flight when 1 was refused; 3 was begun after that answer.
+        let refusals = [refusal(1, 10, 12), refusal(2, 11, 14), refusal(3, 13, 15)];
+        assert_eq!(excused(&refusals, 0, 0), [(true, 1), (false, 2)]);
+        // The first refusal came before the tail: the one in flight then is still excused.
+        assert_eq!(excused(&refusals, 0, 1), [(false, 2)]);
+        assert!(excused(&refusals, 0, 2).is_empty());
+        // An upload begun right after the answer, with nothing between them, is not excused.
+        let next = [refusal(1, 10, 12), refusal(2, 13, 14)];
+        assert_eq!(excused(&next, 0, 0), [(true, 1)]);
+        // Each process asks again: a new one's first refusal is its own, and says nothing of
+        // the refusals before it.
+        assert_eq!(excused(&refusals, 2, 0), [(true, 3)]);
+        assert!(excused(&refusals, 3, 0).is_empty());
     }
 
     /// Six commits of two frames under one snapshot may add twelve frames to the WAL and no more.
