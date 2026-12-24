@@ -147,6 +147,9 @@
 //!   transaction it was read in
 //!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
 //!   `docs/decisions/D454.md`).
+//! - **Scheduled verify:** while one runs, about 53 bytes a page on top of the above, 13 MiB at
+//!   1 GiB of 4 KiB pages: a map entry a page for the live database and one for the restored
+//!   one. Its restore also holds a restore's read buffers.
 //!
 //! Not in these bounds: SQLite's own page cache, hyper's read buffer in the `reqwest`
 //! transport (about 400 KiB a connection at most, `docs/decisions/D589.md`), and what the
