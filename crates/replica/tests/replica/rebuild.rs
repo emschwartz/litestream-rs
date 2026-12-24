@@ -140,7 +140,7 @@ fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     for (seen, want) in (1..).zip([10, 20, 40, 80, 160, 300]) {
         let waited = next_panic(seen);
         assert!(
-            (want..=want + 3).contains(&waited),
+            (want..=want.saturating_add(3)).contains(&waited),
             "the wait after panic {seen} was {waited} s, not {want}"
         );
     }

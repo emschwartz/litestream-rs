@@ -352,7 +352,7 @@ fn bug_then_boot(rig: &mut Rig, actor: &mut Actor, now: i64) -> (i64, i64) {
         matches!(event(&boot), Some(Event::Booted { .. })),
         "{boot:?}"
     );
-    (until - now, until)
+    (until.saturating_sub(now), until)
 }
 
 /// A boot that succeeds says nothing about a bug met after it: the wait before the next rebuild
@@ -364,18 +364,19 @@ fn a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     let mut booted = T0 + 10;
     let mut waits = Vec::new();
     for _ in 0..11 {
-        let (wait, at) = bug_then_boot(&mut rig, &mut actor, booted + 1);
+        let (wait, at) = bug_then_boot(&mut rig, &mut actor, booted.saturating_add(1));
         waits.push(wait / 1_000);
         booted = at;
     }
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
     let clean = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
-    rig.settle(&mut actor, booted + clean - 1);
+    let clean_at = booted.saturating_add(clean);
+    rig.settle(&mut actor, clean_at.saturating_sub(1));
     let state = actor.degraded(Task::Sync).unwrap();
     assert_eq!((state.cause, state.retries), (DegradedCause::Bug, 11));
-    rig.settle(&mut actor, booted + clean);
+    rig.settle(&mut actor, clean_at);
     assert_eq!(actor.degraded(Task::Sync), None);
-    let (wait, _) = bug_then_boot(&mut rig, &mut actor, booted + clean + 1);
+    let (wait, _) = bug_then_boot(&mut rig, &mut actor, clean_at.saturating_add(1));
     assert_eq!(wait, 1_000);
 }
 
