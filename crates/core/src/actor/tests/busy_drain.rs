@@ -160,3 +160,32 @@ fn a_drain_steps_again_after_a_failed_stage_that_may_have_landed() {
     let ended = drain_to_its_end(&mut rig, &mut actor);
     assert!(matches!(ended, Some(Tick::Drained { .. })), "{ended:?}");
 }
+
+/// The proof kept for the final snapshot is of the file the step staged. When that file is lost
+/// before its upload, its replacement takes the same transaction id and every commit made since,
+/// so the snapshot is not written from the old proof: a restore would skip the replacement for it.
+#[test]
+fn a_final_snapshot_is_not_written_from_the_proof_of_a_lost_staged_file() {
+    let (mut rig, mut actor) = caught_up();
+    actor.request_final_snapshot();
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 600_000));
+    // That commit is staged and uploaded. The next one is staged by the step the snapshot takes
+    // for its proof.
+    rig.tick(&mut actor, T0 + 10);
+    rig.tick(&mut actor, T0 + 10);
+    rig.commit(3);
+    rig.tick(&mut actor, T0 + 10);
+    assert!(actor.engine.snapshot_proof.is_some());
+    let lost = actor.staged().unwrap();
+    block_on(rig.staging.inner.delete(&[FileKey::staged(lost)])).unwrap();
+    rig.commit(4);
+    let ended = drain_to_its_end(&mut rig, &mut actor);
+    assert!(matches!(ended, Some(Tick::Drained { .. })), "{ended:?}");
+    assert_eq!(
+        actor.staged(),
+        Some(lost),
+        "the replacement took another id"
+    );
+    assert_eq!(restored(&rig), 4);
+}
