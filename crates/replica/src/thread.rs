@@ -434,15 +434,19 @@ impl Worker {
             self.sink = Some(sink);
         }
         if let Some(deadline) = commands.stop {
+            let first = self.stop.is_none();
             // A stop does not sit out a rebuild's wait: one boot is tried for the drain.
-            if self.stop.is_none()
-                && let Some(rebuilt) = self.rebuilt.as_mut()
-            {
+            if first && let Some(rebuilt) = self.rebuilt.as_mut() {
                 rebuilt.until = Timestamp::from_unix_millis(0);
             }
             let deadline = self.stop.map_or(deadline, |was| was.min(deadline));
             self.stop = Some(deadline);
             actor.begin_shutdown(deadline);
+            // The next tick may be a slow boot, and a stop cut off inside it reports what health
+            // holds: count the staged files now that a stop asks for them.
+            if first && booted(&self.actor).is_none() {
+                self.observe(self.runtime.clock.now());
+            }
         }
     }
 
