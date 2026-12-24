@@ -62,8 +62,8 @@ fn a_landed_file_deleted_from_staging_and_put_again_under_lying_reads_is_excused
     assert!(report.reach.get("check.write_once.excused") >= 1);
 }
 
-/// [`run`] without the outage: the listing answers, and nothing is ever excused.
-fn listed(last: Op) {
+/// [`run`] without the outage: the listing answers, no course begins, and nothing is ever excused.
+fn listed(last: Op) -> RunReport {
     let mut ops = ops(last).to_vec();
     ops.retain(|op| *op != OUTAGE);
     let report =
@@ -74,6 +74,8 @@ fn listed(last: Op) {
         0
     );
     assert_eq!(report.reach.get("check.write_once.excused"), 0);
+    assert_eq!(report.reach.get("boot.local_course"), 0);
+    report
 }
 
 /// The same deletion with the replica's reads honest: the start reads the replica's copy whole,
@@ -87,7 +89,11 @@ fn the_same_deletion_with_honest_reads_uses_no_excuse() {
 /// course stages under it, however long the reads lie (docs/decisions/D766.md).
 #[test]
 fn the_same_deletion_with_the_listing_answering_uses_no_excuse() {
-    listed(LYING);
+    let report = listed(LYING);
+    assert!(
+        report.reach.get("hold.LyingReads.engine_reads_flipped") > 0,
+        "the engine read nothing while the reads lied"
+    );
 }
 
 /// The same history with restores polled throughout.
@@ -196,9 +202,8 @@ fn a_restore_across_the_overwrite_of_a_key_deleted_in_doubt_is_judged_with_the_f
 /// back honest and shows a whole file other than the staged one, so the engine stops for another
 /// writer: D604's answer when the reads do not lie (BEHAVIOR's BOOT-28). The operator starts it
 /// again, its boot refuses the object, and `lsr trust-local` lets it go on (found with the
-/// `overlap` option, where 16 of 149 runs of this history failed with "the engine stopped in a drain:
-/// OtherWriter";
-/// docs/decisions/D702.md).
+/// `overlap` option in runs of an earlier form of this history, which failed with "the engine
+/// stopped in a drain: OtherWriter"; docs/decisions/D702.md).
 #[test]
 fn a_stop_after_the_reads_stop_lying_before_the_replace_is_excused() {
     let ops = [
