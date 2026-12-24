@@ -52,7 +52,7 @@
 //!    Earlier snapshots are deleted. The listed times need not rise with the
 //!    transactions (a copied replica): an old snapshot after a young one stays
 //!    until the young one ages out (`docs/decisions/D776.md`). The floor is the
-//!    max TXID of the snapshot just before the first retained one (Go: `db.go:3122-3185`, fix 2b34013),
+//!    max TXID of the snapshot just before the first retained one (Go: `db.go:3713-3775`, fix 2b34013),
 //!    so a restore that planned on that snapshot still finds its files.
 //! 2. Levels 1 to 8: a prefix of each level, the files whose max is below the
 //!    floor, never the level's last file. The bound is also held to what the next
