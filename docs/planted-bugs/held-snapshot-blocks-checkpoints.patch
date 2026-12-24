@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/parts.rs b/crates/core/src/actor/parts.rs
+index 3f72a5750..b053d866f 100644
+--- a/crates/core/src/actor/parts.rs
++++ b/crates/core/src/actor/parts.rs
+@@ -558,7 +558,7 @@ impl Sliced {
+     /// Whether it still reads the database, under a read transaction no checkpoint may end.
+     pub(super) fn reads_database(&self) -> bool {
+         match self {
+-            Self::Snapshot(snapshot) => !snapshot.whole(),
++            Self::Snapshot(_) => true,
+             Self::Merge(_) => false,
+         }
+     }

@@ -1,0 +1,10 @@
+# The restore the library runs, and the sidecar's at start, read the caller's store bare: one 503
+# or lost connection fails the restore, where `lsr restore` sends the request again.
+name = "library-restore-sends-once"
+fix = "claude/restore-retries"
+package = "lsr-replica"
+test_bin = "replica"
+tests = [
+    "restore_through_the_public_entry_survives_a_lost_connection",
+    "restore_through_the_public_entry_survives_a_refused_listing",
+]

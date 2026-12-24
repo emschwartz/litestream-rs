@@ -536,11 +536,12 @@ fn a_real_hole_after_a_level_nine_only_boundary_snapshot_still_holds() {
 }
 
 /// A rig stopped right after its first boundary snapshot, with the replica in Go v0.5.21's
-/// shape.
+/// shape. It boots just before `T0`, where a snapshot window opens, so the boot's snapshot is
+/// the window before's and the writes get the boundary one.
 fn just_after_a_go_boundary() -> (Rig, u64) {
     let mut rig = Rig::new();
     let mut actor = Actor::new(quick_snapshots());
-    rig.settle(&mut actor, T0);
+    rig.settle(&mut actor, T0 - 1);
     let (seen, ends) = write_as_go_does(&mut rig, &mut actor, 0, 16);
     no_stop(&seen);
     assert_eq!(ends.len(), 1, "{ends:?}");

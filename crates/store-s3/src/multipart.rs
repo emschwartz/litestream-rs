@@ -28,6 +28,9 @@
 //!
 //! Parts are sent one request each, each part a task of its own (`upload.rs`); each is judged
 //! alone when its upload collects its answer, and its ETag is kept by its number.
+//!
+//! The create and the complete are sent again as a part is ([`part_retry_wait`]): every answer
+//! a repeated complete can get is one of those above, or a 412 the engine reads back.
 
 use futures_util::FutureExt as _;
 use std::num::NonZeroU8;
@@ -74,8 +77,8 @@ pub(crate) struct Sent {
 /// The status a store-side "too large" is reported as: more than 10000 parts.
 pub(crate) const PAYLOAD_TOO_LARGE: u16 = 413;
 
-/// How a part is sent again: Go's uploader sends each request through the AWS SDK's retryer,
-/// which litestream sets to 8 attempts with waits of at most one second
+/// How a request of a multipart upload is sent again: Go's uploader sends each through the AWS
+/// SDK's retryer, which litestream sets to 8 attempts with waits of at most one second
 /// (`.upstream/litestream/s3/replica_client.go:605`, `newTransportRetryer`).
 const PART_RETRY: RetryPolicy = RetryPolicy {
     attempts: NonZeroU8::MIN.saturating_add(7),
@@ -83,11 +86,11 @@ const PART_RETRY: RetryPolicy = RetryPolicy {
     cap: Duration::from_secs(1),
 };
 
-/// How long to wait before sending a part again after its `failures`-th failure (1-based),
-/// or `None` when the failure is the part's last: the attempts are used up, the error is not
-/// one a repeat can mend, or the store named a wait longer than the cap. The wait has no
-/// jitter: the parts of one upload do not fail in step for long, and the store holds no
-/// entropy source.
+/// How long to wait before sending a part, a create or a complete again after its
+/// `failures`-th failure (1-based), or `None` when the failure is the request's last: the
+/// attempts are used up, the error is not one a repeat can mend, or the store named a wait
+/// longer than the cap. The wait has no jitter: the parts of one upload do not fail in step for
+/// long, and the store holds no entropy source.
 pub(crate) fn part_retry_wait(failures: u32, err: &StoreError) -> Option<Duration> {
     if failures >= u32::from(PART_RETRY.attempts.get()) {
         return None;
@@ -114,6 +117,26 @@ pub(crate) fn judge_part(
 }
 
 impl<T: Transport> Inner<T> {
+    /// Sends `once` again while [`part_retry_wait`] gives it a wait: without this one 503 on a
+    /// create or a complete costs every byte of the object.
+    async fn retried<R, F: Future<Output = Result<R, StoreError>>>(
+        &self,
+        mut once: impl FnMut() -> F,
+    ) -> Result<R, StoreError> {
+        let mut failures = 0_u32;
+        loop {
+            let err = match once().await {
+                Ok(answer) => return Ok(answer),
+                Err(err) => err,
+            };
+            failures = failures.saturating_add(1);
+            let Some(wait) = part_retry_wait(failures, &err) else {
+                return Err(err);
+            };
+            self.pause(wait).await;
+        }
+    }
+
     /// CreateMultipartUpload; the created-at time rides on the request so the completed
     /// object carries it.
     pub(crate) async fn create_upload(
@@ -122,17 +145,20 @@ impl<T: Transport> Inner<T> {
         created_at: Timestamp,
     ) -> Result<UploadId, StoreError> {
         let op = StoreOp::Upload;
-        self.ready(op).await?;
         let out = self
-            .s3()
-            .create_multipart_upload()
-            .bucket(self.bucket())
-            .key(self.object(key))
-            .metadata(CREATED_AT_KEY, created_at.to_string())
-            .send()
-            .boxed()
-            .await
-            .map_err(|err| judge(op, Some(key), None, failure(op, err)))?;
+            .retried(|| async move {
+                self.ready(op).await?;
+                self.s3()
+                    .create_multipart_upload()
+                    .bucket(self.bucket())
+                    .key(self.object(key))
+                    .metadata(CREATED_AT_KEY, created_at.to_string())
+                    .send()
+                    .boxed()
+                    .await
+                    .map_err(|err| judge(op, Some(key), None, failure(op, err)))
+            })
+            .await?;
         out.upload_id()
             .map(|id| UploadId::new(id.to_owned()))
             .ok_or_else(|| invalid_data(op))
@@ -164,33 +190,41 @@ impl<T: Transport> Inner<T> {
                     .build()
             })
             .collect();
-        self.ready(op).await?;
+        let listed = CompletedMultipartUpload::builder()
+            .set_parts(Some(parts))
+            .build();
+        let listed = &listed;
+        // `None` for a spent id: nothing to send again, a HEAD settles it.
         let done = self
-            .s3()
-            .complete_multipart_upload()
-            .bucket(self.bucket())
-            .key(self.object(key))
-            .upload_id(id.as_str())
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(parts))
-                    .build(),
-            )
-            .set_if_none_match(precondition.if_none_match().map(str::to_owned))
-            .send()
-            .boxed()
-            .await
-            .map_err(|err| failure(op, err));
-        let out = match done {
-            Ok(out) => out,
-            Err(Failure::Answer(answer)) => {
-                self.refuse_unsupported_or_tally(precondition, key, &answer)?;
-                if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
-                    return self.settle_spent_upload(key, sent).await;
+            .retried(|| async move {
+                self.ready(op).await?;
+                let answered = self
+                    .s3()
+                    .complete_multipart_upload()
+                    .bucket(self.bucket())
+                    .key(self.object(key))
+                    .upload_id(id.as_str())
+                    .multipart_upload(listed.clone())
+                    .set_if_none_match(precondition.if_none_match().map(str::to_owned))
+                    .send()
+                    .boxed()
+                    .await
+                    .map_err(|err| failure(op, err));
+                match answered {
+                    Ok(out) => Ok(Some(out)),
+                    Err(Failure::Answer(answer)) => {
+                        self.refuse_unsupported_or_tally(precondition, key, &answer)?;
+                        if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
+                            return Ok(None);
+                        }
+                        Err(judge(op, Some(key), None, Failure::Answer(answer)))
+                    }
+                    Err(failed) => Err(judge(op, Some(key), None, failed)),
                 }
-                return Err(judge(op, Some(key), None, Failure::Answer(answer)));
-            }
-            Err(failed) => return Err(judge(op, Some(key), None, failed)),
+            })
+            .await?;
+        let Some(out) = done else {
+            return self.settle_spent_upload(key, sent).await;
         };
         out.e_tag()
             .map(str::to_owned)

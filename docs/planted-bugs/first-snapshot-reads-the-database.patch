@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index f0965c748..0a7f15d89 100644
+index f0778c191..27b215cef 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -932,7 +932,7 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
+@@ -901,7 +901,7 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
      let run = contiguous_run(inventory.level(Level::ZERO).iter());
      run.first().filter(|first| is_snapshot_start(first))?;
      let inputs = CompactionInputs::new(run).ok()?;
@@ -10,4 +10,4 @@ index f0965c748..0a7f15d89 100644
 +    (Some(inputs.range().max()) >= inventory.newest() && false).then_some(inputs)
  }
  
- /// Whether the listing dates the file after `start`.
+ /// Whether the snapshot window that began at `start` is closed: this engine wrote a snapshot

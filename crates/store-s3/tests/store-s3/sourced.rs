@@ -493,6 +493,16 @@ fn a_part_that_fails_once_is_sent_again_and_the_upload_completes() {
             },
             vec![Duration::from_secs(1)],
         ),
+        // S3's answer to a part whose body stopped arriving.
+        (
+            Fault::Status {
+                on: Shape::UploadPart,
+                status: 400,
+                code: Some("RequestTimeout"),
+                retry_after: None,
+            },
+            vec![Duration::from_millis(100)],
+        ),
     ] {
         let harness = FakeHarness::with_config(small_parts());
         harness.wire.push(Fault::Pass {
@@ -561,6 +571,63 @@ fn a_part_that_keeps_failing_aborts_the_upload_after_eight_tries() {
     );
     assert_eq!(harness.store.pending_orphans(), 1);
     assert_eq!(stored(&harness, &key(0, 1, 1)), None);
+}
+
+/// The create and the complete around the parts are sent again as a part is, as Go sends every
+/// request through one retryer: one 503 on either throws no part away.
+#[test]
+fn a_create_or_a_complete_that_fails_once_is_sent_again() {
+    let bytes = body(PART + 100_000);
+    let key = key(0, 1, 1);
+    for (shape, creates, completes) in [(Shape::CreateMultipart, 2, 1), (Shape::Complete, 1, 2)] {
+        let harness = FakeHarness::with_config(small_parts());
+        harness.wire.push(Fault::Status {
+            on: shape,
+            status: 503,
+            code: Some("ServiceUnavailable"),
+            retry_after: None,
+        });
+        let source = Source::of(&bytes);
+        put_from(&harness.store, &key, &bytes, CELL, &source).unwrap();
+        let sent = |shape| count(&harness.wire, shape);
+        assert_eq!(
+            (
+                sent(Shape::CreateMultipart),
+                sent(Shape::UploadPart),
+                sent(Shape::Complete)
+            ),
+            (creates, 2, completes),
+            "{shape:?}"
+        );
+        assert_eq!(harness.wire.pauses(), [Duration::from_millis(100)]);
+        assert_eq!(stored(&harness, &key).as_deref(), Some(&bytes[..]));
+        assert_eq!(harness.store.pending_orphans(), 0);
+    }
+}
+
+/// A complete that keeps failing is sent eight times in all, and one a repeat cannot mend is
+/// sent once. Either way nothing is published and the open upload waits on the orphan list.
+#[test]
+fn a_complete_that_keeps_failing_is_given_up_after_eight_tries() {
+    let bytes = body(PART + 100_000);
+    for (status, code, tries) in [(500, "InternalError", 8), (403, "AccessDenied", 1)] {
+        let harness = FakeHarness::with_config(small_parts());
+        for _ in 0..9 {
+            harness.wire.push(Fault::Status {
+                on: Shape::Complete,
+                status,
+                code: Some(code),
+                retry_after: None,
+            });
+        }
+        let source = Source::of(&bytes);
+        let failed = put_from(&harness.store, &key(0, 1, 1), &bytes, CELL, &source);
+        assert!(failed.is_err(), "{code}: {failed:?}");
+        assert_eq!(count(&harness.wire, Shape::Complete), tries, "{code}");
+        assert_eq!(harness.wire.pauses().len(), tries - 1, "{code}");
+        assert_eq!(harness.store.pending_orphans(), 1, "{code}");
+        assert_eq!(stored(&harness, &key(0, 1, 1)), None, "{code}");
+    }
 }
 
 /// A failure a repeat cannot mend is not repeated: a refusal, a wait the store names beyond

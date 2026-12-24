@@ -1,4 +1,4 @@
-//! A test store with parts in miniature, and the source a test hands it.
+//! A test store with parts in miniature.
 //!
 //! An upload of [`Rereads`] written from a source ([`Reread`]) keeps a tally of each chunk
 //! in place of its bytes and reads them back, when it commits or (as a store whose batch of
@@ -8,7 +8,6 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lsr_ltx::{Timestamp, TxidRange};
@@ -16,8 +15,8 @@ use lsr_ltx::{Timestamp, TxidRange};
 use super::{MemStore, MemUpload};
 use crate::layout::{CreatedAt, FileInfo, FileKey, Level};
 use crate::store::{
-    Again, BoxFuture, Flight, Listing, ObjectStore, PageLimit, ReadLen, Reread, Rest, Seen,
-    StoreError, StoreOp, Upload, WriteMode,
+    Again, Flight, Listing, ObjectStore, PageLimit, ReadLen, Reread, Rest, Seen, StoreError,
+    StoreOp, Upload, WriteMode,
 };
 
 /// When an upload of [`Rereads`] reads back what it was handed.
@@ -208,57 +207,10 @@ impl ObjectStore for Rereads {
     }
 }
 
-/// The bytes a test handed an upload, as the source it reads them back from, counting the
-/// reads and the readers opened.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Handed {
-    pub(crate) bytes: Arc<Vec<u8>>,
-    pub(crate) reads: Arc<AtomicU32>,
-    pub(crate) opens: Arc<AtomicU32>,
-}
-
-impl Handed {
-    pub(crate) fn of(bytes: &[u8]) -> Self {
-        Self {
-            bytes: Arc::new(bytes.to_vec()),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn reads(&self) -> u32 {
-        self.reads.load(Ordering::Relaxed)
-    }
-}
-
-/// What [`Handed`] answers when it does not hold the bytes asked for.
+/// What an upload's source answers when it no longer holds the bytes asked for.
 pub(crate) const fn lost() -> StoreError {
     StoreError::Transient {
         op: StoreOp::Read,
         kind: io::ErrorKind::InvalidData,
-    }
-}
-
-impl Reread for Handed {
-    fn open(&self) -> BoxFuture<'_, Result<Box<dyn Again>, StoreError>> {
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        let reader: Box<dyn Again> = Box::new(self.clone());
-        Box::pin(async move { Ok(reader) })
-    }
-}
-
-impl Again for Handed {
-    fn read<'a>(
-        &'a mut self,
-        offset: u64,
-        was: &'a Seen,
-    ) -> BoxFuture<'a, Result<crate::store::SeenBytes, StoreError>> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        let start = usize::try_from(offset).unwrap();
-        let end = start.saturating_add(usize::try_from(was.len()).unwrap());
-        let bytes = self.bytes.get(start..end).map(<[u8]>::to_vec);
-        Box::pin(async move {
-            let bytes = bytes.ok_or_else(lost)?;
-            was.verify(bytes).ok_or_else(lost)
-        })
     }
 }
