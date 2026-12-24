@@ -221,7 +221,7 @@ fn rule_2_running_behind_the_remote_stops() {
     let pos = position(&wal, 2, Continuity::Broken);
     assert_eq!(
         run_running(&wal, &pos, Some(3)).recovered,
-        Recovered::Stop(StopCause::OtherWriter)
+        Recovered::Fail(DegradedCause::OtherWriter)
     );
 }
 
@@ -300,7 +300,7 @@ fn rule_5_a_new_page_size_stops() {
             &view(&other),
             None
         ),
-        Recovered::Stop(StopCause::PageSizeChanged {
+        Recovered::Fail(DegradedCause::PageSizeChanged {
             was: PageSize::MIN,
             now: PageSize::new(1024).unwrap(),
         })
@@ -1032,8 +1032,8 @@ fn shape(recovered: &Recovered) -> String {
     match recovered {
         Recovered::Continue(_) => "Continue".into(),
         Recovered::WalRestarted(_) => "WalRestarted".into(),
-        Recovered::Stop(StopCause::PageSizeChanged { .. }) => "Stop(PageSizeChanged)".into(),
-        Recovered::Stop(cause) => format!("Stop({cause:?})"),
+        Recovered::Fail(DegradedCause::PageSizeChanged { .. }) => "Fail(PageSizeChanged)".into(),
+        Recovered::Fail(cause) => format!("Fail({cause:?})"),
         Recovered::Snapshot { cause, .. } => match cause {
             SnapshotCause::BehindRemote { .. } => "BehindRemote".into(),
             SnapshotCause::LocalRewound { .. } => "LocalRewound".into(),
@@ -1168,12 +1168,12 @@ fn generated_triples_cover_every_outcome_recover_can_produce() {
         "BehindRemote",
         "NewestStagedFileUnreadable",
         "WalMissing",
-        "Stop(PageSizeChanged)",
+        "Fail(PageSizeChanged)",
         "GenerationChanged",
         "PrevFrameMismatch",
         "LastPageMismatch",
         "LocalRewound",
-        "Stop(OtherWriter)",
+        "Fail(OtherWriter)",
     ] {
         assert!(seen.contains(want), "never produced {want}: {seen:?}");
     }

@@ -658,6 +658,6 @@ fn a_job_dropped_part_way_leaves_no_turn() {
     actor.rebuild();
     assert!(actor.engine.sliced.is_none() && !went_last(&actor));
     let (_rig, mut actor) = part_way_job();
-    actor.stop(StopCause::StoreRefused);
+    actor.stop(StopCause::OtherWriter);
     assert!(actor.engine.sliced.is_none() && !went_last(&actor));
 }
