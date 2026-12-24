@@ -1,0 +1,9 @@
+# A level-9 snapshot that has read its last page and waits for an upload still holds the engine's
+# checkpoints back, so the WAL grows for as long as the store is away (docs/decisions/D757.md).
+name = "held-snapshot-blocks-checkpoints"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "actor::tests::sliced_snapshot::a_snapshot_that_waits_for_an_upload_holds_no_checkpoint_back",
+]
+unaided_miss = "Not measured. The tail's bound on the WAL judges it, but the healthy tail's store answers at once, so a snapshot there waits for a tick or two; only the named test holds one through an outage."

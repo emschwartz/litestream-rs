@@ -32,7 +32,7 @@ use lsr_core::{
     StoreError, StoreOp, Upload,
 };
 use lsr_core::{Clock, CreatedAt, FakeClock};
-use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid, TxidRange, WalOrigin};
+use lsr_ltx::{HEADER_LEN, Header, INDEX_TAIL_LEN, Timestamp, Txid, TxidRange, WalOrigin};
 
 /// Whether `key` is a single-transaction file uploaded from staging: any level-0 file, or the
 /// initial `[1, 1]` base uploaded straight to level 9 (Go v0.5.21 #1514).
@@ -1619,6 +1619,8 @@ struct TapState {
     aborted: BTreeSet<u64>,
     /// The ids of the open uploads begun create-only.
     create_only_open: BTreeSet<u64>,
+    /// The ids of the open uploads of a snapshot that were handed the whole file.
+    whole_snapshots: BTreeSet<u64>,
     /// The ids of the uploads whose whole size went into `committed_bytes` or
     /// `refused_held_bytes` when they ended.
     counted_whole: BTreeSet<u64>,
@@ -2151,13 +2153,16 @@ impl RecorderLog {
         lock(&self.state).create_only_refusals.clone()
     }
 
-    /// Whether an upload of a snapshot (level 9) is open.
+    /// Whether an upload of a snapshot (level 9) is open that was not handed the whole file yet:
+    /// its writer still has pages to read. One that was may wait for its commit, and reads
+    /// nothing.
     #[must_use]
-    pub fn snapshot_open(&self) -> bool {
-        lock(&self.state)
+    pub fn snapshot_part_way(&self) -> bool {
+        let state = lock(&self.state);
+        state
             .open
-            .values()
-            .any(|(key, _)| key.level().is_snapshot())
+            .iter()
+            .any(|(id, (key, _))| key.level().is_snapshot() && !state.whole_snapshots.contains(id))
     }
 
     /// Records what a request that reached the bucket late changed there.
@@ -2524,6 +2529,7 @@ impl Drop for Open {
         self.log.with(|s| {
             s.open.remove(&id);
             s.create_only_open.remove(&id);
+            s.whole_snapshots.remove(&id);
         });
     }
 }
@@ -2615,6 +2621,17 @@ fn pages_digest(bytes: &[u8]) -> Option<u64> {
     }
     decoder.finish().ok()?;
     Some(hash)
+}
+
+/// Whether `bytes` are a whole LTX file. The field before the trailer must name an index that
+/// fits, which costs nothing to ask at every write; only bytes that pass are decoded.
+fn is_whole_file(bytes: &[u8]) -> bool {
+    let Some((rest, tail)) = bytes.split_last_chunk::<INDEX_TAIL_LEN>() else {
+        return false;
+    };
+    let index = tail.first_chunk::<8>().map(|len| u64::from_be_bytes(*len));
+    let room = u64::try_from(rest.len().saturating_sub(HEADER_LEN)).unwrap_or(u64::MAX);
+    index.is_some_and(|index| index > 0 && index <= room) && pages_digest(bytes).is_some()
 }
 
 /// The [`pages_digest`] a merge of `inputs` would have: each page as the newest input that
@@ -2733,7 +2750,11 @@ impl<S: ObjectStore> TapUpload<S> {
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         let (wrote, open, key) = (self.wrote, self.open.id, self.key);
         let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        let whole = key.level().is_snapshot() && is_whole_file(&self.body);
         self.log.with(|s| {
+            if whole {
+                s.whole_snapshots.insert(open);
+            }
             bump(&mut s.counts.writes);
             s.counts.max_upload_bytes = s.counts.max_upload_bytes.max(wrote);
             s.counts.max_write_bytes = s.counts.max_write_bytes.max(chunk_len);

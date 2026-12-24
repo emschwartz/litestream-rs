@@ -27,14 +27,15 @@
 //!    boot is read back first: the newest file of each level must verify.
 //!    Every listing must also show what this process watched since the last
 //!    one (`crate::regression_watch`); a watched file a read finds gone is a regression.
-//!    A snapshot job runs only once uploads are idle, so its last
-//!    transaction is at most what was published; with uploads busy it waits,
-//!    and the next listing waits with it. A snapshot read from the database goes a slice a
-//!    tick: its slices and an upload's take turns, the rest of the engine has the tick after
-//!    each [`state::FAIR_SHARE`] of them together, no checkpoint runs and nothing is listed
-//!    until it ends (`docs/decisions/D255.md`). A compaction, and a snapshot merged from level 0, go a
-//!    slice a tick the same way; checkpoints run between their slices, and the staging prune
-//!    waits while one reads staged copies (`docs/decisions/D259.md`).
+//!    A snapshot read from the database begins from its own sync step's proof, whatever that
+//!    step staged, and is published only once the replica holds that transaction at level 0,
+//!    so its last transaction is at most what was published (`docs/decisions/D757.md`). It goes
+//!    a slice a tick: its slices and an upload's take turns, the rest of the engine has the
+//!    tick after each [`state::FAIR_SHARE`] of them together, no checkpoint runs until it has
+//!    read its last page and nothing is listed until it ends (`docs/decisions/D255.md`). A
+//!    compaction, and a snapshot merged from level 0, go a slice a tick the same way;
+//!    checkpoints run between their slices, and the staging prune waits while one reads staged
+//!    copies (`docs/decisions/D259.md`).
 //!
 //!    Fair share: after [`state::FAIR_SHARE`] uploads in a row, prune and
 //!    maintenance, when either has work, take the next unit ahead of uploads
@@ -637,14 +638,16 @@ impl Actor {
     /// Whether the send in flight stopped for parts its upload has in flight. A tick has
     /// nothing to do on it until one ends, and says nothing of it in its [`Next`]: the store
     /// wakes the waker of the tick that asked (`docs/decisions/D233.md`). A driver that does
-    /// not wait on that waker asks here, and steps again instead of waiting for the WAL.
+    /// not wait on that waker asks here, and steps again instead of waiting for the WAL. A
+    /// snapshot that waits for its transaction's level-0 file waits for no part.
     #[must_use]
     pub fn awaits_parts(&self) -> bool {
         self.engine.in_flight.waits()
-            || self
-                .engine
-                .slicing()
-                .is_some_and(|sliced| sliced.handoff().waits)
+            || (!self.engine.snapshot_held()
+                && self
+                    .engine
+                    .slicing()
+                    .is_some_and(|sliced| sliced.handoff().waits))
     }
 
     /// What the actor is doing.
@@ -812,18 +815,18 @@ impl Actor {
         )
     }
 
-    /// Asks for the live database's pages, one checksum each, at the next
-    /// transaction the replica is confirmed to hold, for a scheduled verify
+    /// Asks for the live database's pages, one checksum each, for a scheduled verify
     /// ([`crate::verify_against`]). A running engine reads them in a sync tick
-    /// once uploads have caught up, under that tick's proof, as a level-9
-    /// snapshot reads the database; [`Self::take_live_pages`] hands them over.
+    /// once uploads have caught up, under that tick's proof and at its transaction, as a
+    /// level-9 snapshot reads the database; [`Self::take_live_pages`] hands them over.
     pub fn read_live_pages(&mut self) {
         self.kept.live.ask();
     }
 
-    /// The live pages read since the last call, if any.
+    /// The live pages read since the last call, if any, once the replica is confirmed to hold
+    /// their transaction.
     pub fn take_live_pages(&mut self) -> Option<LivePages> {
-        self.kept.live.take()
+        self.kept.live.take(self.engine.reach.confirmed())
     }
 
     /// Keeps the restore chain of `txid` from retention, for a scheduled verify
@@ -1383,9 +1386,11 @@ impl Actor {
     /// that must prove it first may both run.
     fn checkpoint_decision(&self, now: Timestamp) -> Option<(Decision, CheckpointMode)> {
         let position = self.position().filter(|_| self.reset().is_none())?;
-        // No checkpoint of the engine's under a snapshot part-way: it would end the read
-        // transaction the snapshot reads under (`crate::snapshot::Snapshotting`).
-        let snapshot = self.engine.slicing().is_some_and(Sliced::is_snapshot);
+        // No checkpoint of the engine's under a snapshot that still reads the database: it would
+        // end the read transaction the snapshot reads under (`crate::snapshot::Snapshotting`).
+        // One that has read it all may wait out a store outage for its last transaction's
+        // upload, and holds no checkpoint back meanwhile.
+        let snapshot = self.engine.slicing().is_some_and(Sliced::reads_database);
         let free = self.engine.gate.open(now)
             && !snapshot
             && self.kept.tasks.ready(Task::Checkpoint, now)
@@ -1485,12 +1490,11 @@ impl Actor {
     }
 
     /// Whether maintenance may list the replica now: when a listing could change what is
-    /// due, and uploads are idle or have had their [`state::FAIR_SHARE`] (unless the last
-    /// listing's snapshot waits for idle uploads). Never for a one-off engine
-    /// ([`Maintenance::one_off`]), which has no schedule to run.
+    /// due, and uploads are idle or have had their [`state::FAIR_SHARE`]. Never for a one-off
+    /// engine ([`Maintenance::one_off`]), which has no schedule to run.
     fn maintain_ready(&self, now: Timestamp) -> bool {
         let maintain = &self.engine.maintain;
-        let turn = self.uploads_idle() || (self.fair_turn() && !maintain.snapshot_waits);
+        let turn = self.uploads_idle() || self.fair_turn();
         self.running()
             && self.engine.sliced.is_none()
             && !self.kept.cfg.maintenance.is_one_off()

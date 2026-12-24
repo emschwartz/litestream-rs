@@ -3,13 +3,15 @@
 //! `-once` and `-restore-if-db-not-exists`, the log formats, and `lsr config check`.
 //! Every wait is on a line the daemon prints or on the process ending.
 
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::common::{Daemon, database, lsr, restores_to, rows, write};
+use crate::common::{Daemon, PATIENCE, database, lsr, restores_to, rows, write};
 
 /// `lsr replicate <args>`.
 fn start(args: &[&str]) -> Daemon {
@@ -61,6 +63,204 @@ fn entry(db: &Path, replica: &Path) -> String {
         db.display(),
         replica.display()
     )
+}
+
+/// Go's `-once` fails on a database that does not exist: its replica sync has no position to
+/// send (`replica.go:214`). A mistyped path must not report success.
+#[test]
+fn once_without_a_database_fails() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let url = file_url(&dir.path().join("replica"));
+    let (status, out) = finish(start(&["-once", db.to_str().unwrap(), &url]));
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("error=\"database does not exist\""), "{out}");
+}
+
+/// Go takes SIGINT and SIGTERM only (`main_notwindows.go:24`), so a hangup the parent ignores,
+/// as under `nohup`, stays ignored.
+#[test]
+fn an_ignored_hangup_leaves_the_daemon_replicating() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+        .args([env!("CARGO_BIN_EXE_lsr"), "replicate"])
+        .arg(&db)
+        .arg(file_url(&replica))
+        .env_remove("LOG_LEVEL")
+        .env_remove("LITESTREAM_CONFIG");
+    let mut daemon = Daemon::spawn(command);
+    daemon.wait_for(&["msg=\"replicating to\""]);
+    daemon.signal("HUP");
+    write(&app, 5);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(!out.contains("signal=hangup"), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
+/// `shutdown-sync-timeout: 0` is in Go one final sync with no retries (`db.go:1438`), not no
+/// sync at all.
+#[test]
+fn a_zero_shutdown_sync_timeout_still_syncs_once() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    // The hour between polls leaves the later writes to the final sync.
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "shutdown-sync-timeout: 0s\ndbs:\n  - path: {}\n    monitor-interval: 1h\n    \
+             replica:\n      path: {}\n",
+            db.display(),
+            replica.display()
+        ),
+    );
+    let mut daemon = start(&["-log-level", "debug", "-config", cfg.to_str().unwrap()]);
+    daemon.wait_for(&["msg=uploaded", "Put"]);
+    write(&app, 10);
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(0), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
+/// A server that accepts every connection and answers none, so a store request hangs on it;
+/// the channel says when a connection arrives.
+fn silent_server() -> (SocketAddr, Receiver<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (send, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+            if send.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, asked)
+}
+
+/// [`entry`] with an S3 replica served at `addr`.
+fn s3_entry(db: &Path, addr: SocketAddr) -> String {
+    format!(
+        "  - path: {}\n    replica:\n      type: s3\n      bucket: b\n      path: p\n      \
+         region: us-east-1\n      endpoint: http://{addr}\n      force-path-style: true\n      \
+         access-key-id: AKIDEXAMPLE\n      secret-access-key: secret\n",
+        db.display()
+    )
+}
+
+/// `-once` has no deadline until a signal arrives, as Go's `runOnce`: a shutdown timeout far
+/// shorter than the upload cuts nothing.
+#[test]
+fn once_is_not_cut_by_the_shutdown_sync_timeout() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let app = database(&db);
+    for _ in 0..8 {
+        app.execute("INSERT INTO t(v) VALUES (randomblob(2000000))", [])
+            .unwrap();
+    }
+    let cfg = config(
+        dir.path(),
+        &format!("shutdown-sync-timeout: 1ms\ndbs:\n{}", entry(&db, &replica)),
+    );
+    let (status, out) = finish(start(&["-once", "-config", cfg.to_str().unwrap()]));
+    assert_eq!(status.code(), Some(0), "{out}");
+    restores_to(dir.path(), &replica, &app);
+}
+
+/// With no deadline, a `-once` run that retried for ever would never end against a store that
+/// stays broken: it gives up once a database is degraded, after eight failures in a row, as Go
+/// fails a request after eight attempts (`s3/replica_client.go:635`).
+#[test]
+fn once_gives_up_on_a_replica_that_stays_broken() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    std::fs::create_dir_all(&replica).unwrap();
+    std::fs::write(replica.join("ltx"), b"in the way").unwrap();
+    let app = database(&db);
+    write(&app, 5);
+    // A short interval: the waits double from it.
+    let cfg = config(
+        dir.path(),
+        &format!("dbs:\n{}      sync-interval: 1ms\n", entry(&db, &replica)),
+    );
+    let daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("msg=\"replication degraded\""), "{out}");
+    assert!(out.contains("msg=\"database not drained,"), "{out}");
+    assert!(out.matches("msg=retrying").count() >= 2, "{out}");
+}
+
+/// The first signal ends a `-once` run whose store never answers, within
+/// `shutdown-sync-timeout`.
+#[test]
+fn a_signal_ends_once_while_a_request_hangs() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    drop(database(&db));
+    let (addr, asked) = silent_server();
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "shutdown-sync-timeout: 100ms\ndbs:\n{}",
+            s3_entry(&db, addr)
+        ),
+    );
+    let daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
+    asked.recv_timeout(PATIENCE).unwrap();
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    // Cut while the request was still out: one that had failed by itself would be logged.
+    assert!(!out.contains("msg=retrying"), "{out}");
+}
+
+/// Go restores every database before any replicates, and a signal meanwhile cancels the start
+/// and exits 1 (`replicate.go:106-110`).
+#[test]
+fn a_signal_during_a_startup_restore_ends_the_run() {
+    let dir = TempDir::new().unwrap();
+    let restored = dir.path().join("restored");
+    let (ready, missing) = (dir.path().join("ready.db"), restored.join("missing.db"));
+    drop(database(&ready));
+    let (addr, asked) = silent_server();
+    let cfg = config(
+        dir.path(),
+        &format!(
+            "dbs:\n{}{}    restore-if-db-not-exists: true\n",
+            entry(&ready, &dir.path().join("replica")),
+            s3_entry(&missing, addr)
+        ),
+    );
+    let mut daemon = with_config(&cfg);
+    daemon.wait_for(&["msg=\"attempting restore before replication\""]);
+    asked.recv_timeout(PATIENCE).unwrap();
+    daemon.signal("TERM");
+    let (status, out) = finish(daemon);
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("signal=terminated"), "{out}");
+    // Cut, not failed, and nothing had started to replicate.
+    assert!(!out.contains("msg=\"restore failed\""), "{out}");
+    assert!(!out.contains("msg=\"initialized db\""), "{out}");
+    // As Go's cancelled restore removes its scratch file, and the directory made for the
+    // database goes with it.
+    assert!(!restored.exists(), "{out}");
 }
 
 #[test]
@@ -164,12 +364,12 @@ fn a_second_signal_cuts_the_drain() {
     daemon.wait_for(&["msg=\"initialized db\""]);
     daemon.signal("TERM");
     daemon.wait_for(&["msg=\"signal received, litestream shutting down\""]);
-    daemon.signal("HUP");
+    daemon.signal("INT");
     let (status, out) = finish(daemon);
     assert_eq!(status.code(), Some(1), "{out}");
     assert!(
         out.contains(
-            "msg=\"database not drained: deadline reached, the replica lacks every commit after last_replicated_txid\""
+            "msg=\"database not drained, the replica lacks every commit after last_replicated_txid\""
         ),
         "{out}"
     );
@@ -269,7 +469,8 @@ fn restore_if_db_not_exists_restores_or_starts_fresh() {
     let replica_arg = replica_url.as_str();
     let flags = ["-once", "-restore-if-db-not-exists", db_arg, replica_arg];
     let (status, out) = finish(start(&flags));
-    assert_eq!(status.code(), Some(0), "{out}");
+    // An empty replica leaves no database to replicate, which fails `-once` as in Go.
+    assert_eq!(status.code(), Some(1), "{out}");
     assert!(
         out.contains("msg=\"no backup found, starting fresh\""),
         "{out}"
@@ -457,7 +658,7 @@ fn json_logs_parse_with_go_s_keys() {
 /// it wrote equals the database. This is the process the compatibility tests kill.
 #[test]
 fn the_two_argument_form_drains_on_each_stop_signal() {
-    for name in ["TERM", "INT", "HUP"] {
+    for name in ["TERM", "INT"] {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("app.db");
         let replica = dir.path().join("replica");

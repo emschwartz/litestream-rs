@@ -52,6 +52,9 @@ const FLAGS: &[(u32, &str)] = &[
     (2, "-integrity-check quick"),
     (1, "-integrity-check bogus"),
     (1, "-no-expand-env"),
+    (1, "-follow-lock-timeout 10s"),
+    (1, "-follow-lock-timeout 0"),
+    (1, "-follow-lock-timeout soon"),
 ];
 
 const SOURCES: &[(u32, &str)] = &[
@@ -109,6 +112,7 @@ fn failure(stderr: &str, stdout: &str) -> Failure {
         "invalid value",
         "required",
         "too many arguments",
+        "must be positive",
         "cannot specify",
         "invalid -integrity-check",
         "invalid -timestamp",

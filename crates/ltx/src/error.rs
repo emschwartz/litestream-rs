@@ -42,14 +42,6 @@ pub enum DecodeError {
     /// The trailer is invalid.
     #[error("trailer: {0}")]
     Trailer(#[from] TrailerError),
-    /// A frame holds another page than the index entry that located it.
-    #[error("frame holds page {found}, the index entry is for page {expected}")]
-    EntryMismatch {
-        /// The entry's page number.
-        expected: u32,
-        /// The frame's page number.
-        found: u32,
-    },
     /// The file's contents do not match its file checksum.
     #[error("file checksum mismatch: computed {computed}, stored {stored}")]
     FileChecksum {
@@ -72,7 +64,7 @@ pub enum DecodeError {
         /// Where the input ended.
         section: Section,
     },
-    /// Bytes follow the trailer (or a lone frame).
+    /// Bytes follow the trailer.
     #[error("bytes after the end of the file")]
     TrailingBytes,
     /// A call after the decoder already failed.

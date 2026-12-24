@@ -262,6 +262,12 @@ impl Actor {
         // `ReplicaReach::own_reach` cannot hold its own upload, so a file there is another
         // writer's.
         let vouch = self.engine.reach.vouch_drop(self.staged(), from, cap);
+        // The ids from `from` on go to other transactions: a snapshot or live pages that wait
+        // for one of them would be taken for the state at another file. Both are read again.
+        if matches!(self.engine.slicing(), Some(Sliced::Snapshot(_))) {
+            self.end_sliced().await;
+        }
+        self.kept.live = self.kept.live.read_again();
         let unsent = self.engine.in_flight.stop().await;
         // The ids the drop vouched for stay this engine's own, the file at `from` may be on its
         // way to the replica, and a listing confirms what landed before maintenance or a

@@ -55,9 +55,38 @@ fn live_pages_wait_for_the_upload_of_a_new_commit() {
     );
 }
 
+/// The staged file the pages were read at is lost before its upload, and its id goes to another
+/// transaction: the pages are read again, so the verify never compares them with that one.
+#[test]
+fn live_pages_of_a_lost_staged_file_are_read_again() {
+    let (mut rig, mut actor) = caught_up();
+    rig.commit(7);
+    actor.read_live_pages();
+    rig.remote.refuse_uploads.store(true, Ordering::SeqCst);
+    let sync = rig.tick(&mut actor, T0 + 1);
+    assert_eq!(event(&sync), Some(&Event::Synced { files: 1 }));
+    assert!(matches!(actor.kept.live, Live::Read(_)));
+    let lost = actor.staged().unwrap();
+    block_on(rig.staging.inner.delete(&[FileKey::staged(lost)])).unwrap();
+    rig.remote.refuse_uploads.store(false, Ordering::SeqCst);
+    rig.commit(8);
+    let seen = rig.follow(&mut actor, T0 + 1, 60);
+    assert!(
+        seen.iter()
+            .any(|tick| matches!(event(tick), Some(Event::Resnapshot(_)))),
+        "{seen:?}"
+    );
+    let live = actor.take_live_pages().unwrap();
+    let verified = block_on(verify_against(&rig.remote.inner, &live)).unwrap();
+    assert!(
+        matches!(verified.compared(), Compared::Same { .. }),
+        "{:?}",
+        verified.compared()
+    );
+}
+
 /// While an upload is behind, a quiet tick does not open the WAL for the
-/// live pages: they are read only at the transaction the replica holds, which
-/// no sync can prove until the upload lands.
+/// live pages: they are read only in a step that begins with everything staged on the replica.
 #[test]
 fn live_pages_behind_an_upload_do_not_open_a_quiet_wal() {
     let (mut rig, mut actor) = caught_up();

@@ -73,9 +73,7 @@ impl Actor {
         Some(bound).filter(|bound| self.engine.pruned < Some(*bound))
     }
 
-    /// Lists the replica and runs what maintenance says is due, only once
-    /// every staged file is published (so a snapshot's last transaction is at or below the
-    /// published one).
+    /// Lists the replica and runs what maintenance says is due.
     pub(super) async fn maintain_unit<
         W: WalSource,
         P: PageSource,
@@ -89,9 +87,6 @@ impl Actor {
     ) -> Option<Tick> {
         if !self.maintain_ready(now) {
             return None;
-        }
-        if let Some(job) = self.engine.maintain.snapshot_retry.take() {
-            return Some(self.snapshot_job(env, &job, now).await);
         }
         if self.short_pass_ok(now) {
             return Some(match self.maintain_short(env, now).await {
@@ -142,7 +137,6 @@ impl Actor {
         );
         self.engine.maintain.stale = false;
         self.engine.maintain.passed_over = 0;
-        self.engine.maintain.snapshot_waits = false;
         // Level 1 starts above the newest snapshot when it is empty (D224), so what the
         // snapshot holds is as compacted as level 1 would make it.
         self.engine.maintain.level_one = inventory
@@ -409,8 +403,10 @@ impl Actor {
         }
     }
 
-    /// A level-9 snapshot of a fresh proof. A sync that staged a file first
-    /// ends the tick: the upload runs before the snapshot is due again.
+    /// A level-9 snapshot of a fresh proof, whatever its step staged: under a writer that never
+    /// pauses for the length of an upload, a step that stages nothing never comes. Its last
+    /// transaction may then still be on its way to level 0, so the finished snapshot waits for
+    /// that upload before its commit ([`Snapshotting::held`], `docs/decisions/D757.md`).
     async fn snapshot_job<W: WalSource, P: PageSource, C: Checkpointer, L: Role, R: Role>(
         &mut self,
         env: &mut Env<'_, W, P, C, L, R>,
@@ -426,8 +422,8 @@ impl Actor {
         let began = self.step_began(env.clock);
         let stepped = self.step(env).await;
         self.step_ended(env.clock, began, &stepped);
-        let proof = match self.stepped(stepped, now) {
-            Ok((0, Some(proof))) => proof,
+        let (files, proof) = match self.stepped(stepped, now) {
+            Ok((files, Some(proof))) => (files, proof),
             // A reset wal-index gives no proof until the next commit, and
             // nothing new is committed until then: the listing after that
             // commit's upload plans the snapshot again.
@@ -437,8 +433,10 @@ impl Actor {
                 let event = MaintainedEvent::Waiting { held: None };
                 return self.ran_maintained(event, now);
             }
-            Ok((files, _)) => {
-                self.engine.maintain.snapshot_retry = Some(job.clone());
+            // The byte cap cut the step short, or the read transaction was retaken under it.
+            // The other jobs go on, and the snapshot is planned again after its level's wait.
+            Ok((files, None)) => {
+                self.engine.maintain.state.snapshot_unproven(now);
                 return self.ran(Event::Synced { files }, now);
             }
             // A failed step waits on the sync task, and the listing with it:
@@ -457,6 +455,10 @@ impl Actor {
                 self.engine.maintain.state.begins(job, now);
                 let sliced = Sliced::Snapshot(snapshot);
                 self.engine.sliced = Some(SlicedJob::begun(job.clone(), sliced));
+                // What the step staged is this tick's work: the slices begin with the next.
+                if files > 0 {
+                    return self.ran(Event::Synced { files }, now);
+                }
                 match self.sliced_unit(env, now).await {
                     Some(tick) => tick,
                     None => self.ran(Event::Sending { bytes: 0 }, now),
@@ -471,7 +473,8 @@ impl Actor {
     }
 
     /// The next slice of the job part-way (`docs/decisions/D217.md` for a staged file's):
-    /// `None` when there is none, or when it only found its upload's parts in the way.
+    /// `None` when there is none, when it only found its upload's parts in the way, or when it
+    /// is a snapshot that waits for its transaction's level-0 file.
     pub(super) async fn sliced_unit<
         W: WalSource,
         P: PageSource,
@@ -483,6 +486,9 @@ impl Actor {
         env: &mut Env<'_, W, P, C, L, R>,
         now: Timestamp,
     ) -> Option<Tick> {
+        if self.engine.snapshot_held() {
+            return None;
+        }
         let SlicedJob {
             job,
             sliced,
@@ -492,7 +498,10 @@ impl Actor {
         let sliced = match *sliced {
             Sliced::Snapshot(mut snapshot) => {
                 let sources = (&mut *env.wal, &mut *env.db);
-                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
+                let confirmed = self.engine.reach.confirmed();
+                let sliced = snapshot
+                    .slice::<_, _, R>(sources, budget, false, confirmed)
+                    .await;
                 let state = &mut self.engine.maintain.state;
                 match sliced {
                     Ok(None) => Sliced::Snapshot(snapshot),
@@ -552,10 +561,14 @@ impl Actor {
 
     /// Whether a job part-way is work to tick for. One that waits for its upload's parts is
     /// not: a part that ends wakes the task, and the next tick's slice reads on, as for a send.
+    /// Nor is a snapshot that waits for its transaction's level-0 file: that upload's own tick
+    /// makes it ready.
     pub(super) fn sliced_ready(&self) -> bool {
-        self.engine
-            .slicing()
-            .is_some_and(|sliced| !sliced.handoff().waits)
+        !self.engine.snapshot_held()
+            && self
+                .engine
+                .slicing()
+                .is_some_and(|sliced| !sliced.handoff().waits)
     }
 
     /// Whether the job's slice goes first this tick: until [`state::FAIR_SHARE`] slices, its

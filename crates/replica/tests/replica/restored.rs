@@ -14,8 +14,8 @@ use std::time::Duration;
 use common::{Site, assert_same, config, fake, stopped_on_system_clock, wait};
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Config, IfMissing, IntegrityCheck, Replicator, Restore, RestoreError, StartError, StopOutcome,
-    restore, restore_if_missing,
+    Cancel, Config, IfMissing, IntegrityCheck, Replicator, Restore, RestoreError, StartError,
+    StopOutcome, restore, restore_if_missing,
 };
 use rusqlite::Connection;
 
@@ -103,6 +103,24 @@ fn a_restore_to_a_path_with_no_file_name_is_refused_before_writing() {
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     drop(replica);
+}
+
+/// A restore cancelled before it reads anything returns at once and leaves nothing: no database,
+/// no scratch file and none of the directories it made for them.
+#[test]
+fn a_cancelled_restore_leaves_nothing_behind() {
+    let site = Site::new();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("a").join("b").join("restored.db");
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let how = Restore {
+        cancel,
+        ..Restore::default()
+    };
+    let cut = restore(&*site.store(), &to, &how);
+    assert!(matches!(cut, Err(RestoreError::Cancelled)), "{cut:?}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 /// A first deploy against an empty bucket: restore-if-missing says so instead of failing, and
 /// a replicator started with `create_if_missing` creates the database and replicates it from
