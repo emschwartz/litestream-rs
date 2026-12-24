@@ -275,11 +275,11 @@ fn a_journal_file_appearing_after_create_makes_publish_refuse() {
     }
 }
 
-/// A refusal before the link because something is already at a path.
+/// A refusal before the rename because something is already at a path.
 fn already_exists(err: &PublishError) -> bool {
     matches!(
         err,
-        PublishError::NotVisible { step: PublishStep::CheckAbsent, source, .. }
+        PublishError::NotVisible { step: PublishStep::CheckReplaceable, source, .. }
             if source.kind() == io::ErrorKind::AlreadyExists
     )
 }
@@ -352,9 +352,9 @@ fn a_restore_publishes_the_database_and_nothing_else() {
     assert_eq!(names(&dir), BTreeSet::from(["db".to_owned()]));
 }
 
-/// A restore killed after it hard-linked the scratch to the target and before it unlinked the
-/// scratch's name leaves both names on one inode. The next `-force` restore must not write
-/// through the scratch name: that is the live database.
+/// A restore by an lsr that published by hard link, killed after the link and before it
+/// unlinked the scratch's name, left both names on one inode. The next `-force` restore must
+/// not write through the scratch name: that is the live database.
 fn linked_scratch(dir: &TempDir) -> (PathBuf, PathBuf) {
     let target = dir.path().join("db");
     fs::write(&target, vec![0xAA; 1536]).unwrap();
@@ -471,6 +471,7 @@ fn integrity_failure(result: Result<(), RestoreError>) -> IntegrityFailure {
             Ok(failure) => match *failure {
                 PublishError::Integrity(failure) => failure,
                 other @ (PublishError::NotVisible { .. }
+                | PublishError::JournalsRemoved { .. }
                 | PublishError::VisibleNotDurable { .. }) => {
                     panic!("not an integrity failure: {other}")
                 }
@@ -645,7 +646,7 @@ fn only_a_missing_file_counts_as_absent() {
     let target = dir.path().join("db");
     let sink = FileSink::create_over(&target, Existing::Any).unwrap();
     fs::create_dir(suffixed(&target, "-wal")).unwrap();
-    ReplaceFs::remove_journals(&sink).unwrap_err();
+    PublishFs::remove_journals(&sink).1.unwrap_err();
 }
 
 fn page4k(n: u32, fill: u8) -> (PageNo, [u8; 4096]) {
