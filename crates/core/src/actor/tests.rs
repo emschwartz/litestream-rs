@@ -571,6 +571,8 @@ struct Rig {
     /// The latest time any tick of this rig ran at: a test that follows a host past its own
     /// `now` carries on from here, so its clock never runs back.
     reached: i64,
+    /// How far the wall clock reads ahead of the ticks' `now`, in milliseconds.
+    wall_ahead: i64,
 }
 
 impl Rig {
@@ -599,6 +601,7 @@ impl Rig {
             replaced: Vec::new(),
             uncompared: Vec::new(),
             reached: i64::MIN,
+            wall_ahead: 0,
         };
         rig.commit(1);
         rig
@@ -611,13 +614,15 @@ impl Rig {
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
+        let clock = FakeClock::new(ts(now));
+        clock.step_wall(self.wall_ahead);
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,
             ck: &mut self.ck,
             staging: &self.staging,
             remote: &self.remote,
-            clock: &FakeClock::new(ts(now)),
+            clock: &clock,
             notice: &mut |event| {
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
