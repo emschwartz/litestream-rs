@@ -105,7 +105,7 @@
 //! terms are: part size `P` (`S3Config::with_part_size`, 5 MiB by default and 16 MiB on
 //! Tigris), upload concurrency `C` (`S3Config::with_concurrency`, 5), and the compaction fan-in
 //! `F` (`MAX_INPUTS`, 128).
-//! Larger parts or more concurrency raise `C x P`, and nothing else.
+//! Larger parts raise `C x P` and nothing else; more concurrency raises it and a restore's window.
 //!
 //! - **Upload:** `C x P` plus 4 MiB, the parts of the batch being sent. For a file over 10000
 //!   parts of `P` (48.8 GiB at 5 MiB, 977 GiB at 100 MB) the part is the file's length over
@@ -137,6 +137,11 @@
 //!   to four GiB in `crates/core/tests/core/mem_big.rs`). A restore into a file ([`local::FileSink`])
 //!   adds its 1 MiB run of pages (`RUN_BYTES`; `docs/decisions/D453.md`), held once, and
 //!   `consecutive_pages_are_written_in_runs` pins that a run is one write.
+//!   That is one stream a file, which S3 gives at a concurrency of 1. Above it, a restore from
+//!   S3 also holds up to `C` spans of a file of 16 MiB or more, 10 MiB each
+//!   (`docs/decisions/D312.md`, `a_restore_through_a_window_of_spans_holds_the_window`), and up
+//!   to 32 files of at most 1 MiB opened ahead (`docs/decisions/D316.md`): about 82 MiB at the
+//!   default of 5, about 52 MiB on R2 at its 2.
 //! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the HTTP
 //!   client's idle connections: up to 16, 160 KiB of buffers each, which only a 16-wide batch
 //!   leaves open).
@@ -147,6 +152,10 @@
 //!   transaction it was read in
 //!   (`crates/sqlite/tests/sqlite/read_ahead.rs`, `a_sequential_copy_is_one_read_per_run_and_the_pages_are_the_same`;
 //!   `docs/decisions/D454.md`).
+//! - **Scheduled verify:** while one runs, a restore's buffers (above: up to about 82 MiB from S3
+//!   at the defaults; `docs/decisions/D772.md`) and at its peak about 60 bytes a page, 15 MiB at
+//!   1 GiB of 4 KiB pages: a map entry a page for the live database, one for the restored one,
+//!   and the page numbers of both while they are compared. No gate pins the bytes a page.
 //!
 //! Not in these bounds: SQLite's own page cache, hyper's read buffer in the `reqwest`
 //! transport (about 400 KiB a connection at most, `docs/decisions/D589.md`), and what the

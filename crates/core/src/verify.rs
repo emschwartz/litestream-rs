@@ -31,10 +31,12 @@
 //! skipping the second read would need a second code path feeding restore from
 //! the walk's decoder, which is the drift this design removes. The dry run plans
 //! over the walk's listing; a file that went missing meanwhile makes restore
-//! list afresh, as it always does. A file that fits one chunk is one read (a
-//! short chunk is the end of the object); a longer one takes one read per chunk.
-//! [Report::files_read] and [Report::bytes_read] count both walks. Memory is one
-//! decoder and one chunk, plus 8 bytes a page for the dry run's sink.
+//! list afresh, as it always does. The walk takes a file's first chunk by range,
+//! with its created-at time, and the rest of a longer one as one stream; the dry
+//! run reads as a restore does. [Report::files_read] and [Report::bytes_read]
+//! count both. Memory is the walk's one decoder and chunk, then a restore's read
+//! buffers (up to about 82 MiB from S3 at the default `concurrency`,
+//! `docs/decisions/D772.md`) and about 26 bytes a page for the dry run's sink.
 //!
 //! Only what stops the walk is an error ([VerifyError]): a failed listing or a
 //! failed read. A damaged file is a finding, never an error, and a file that
