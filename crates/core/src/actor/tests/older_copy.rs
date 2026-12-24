@@ -112,6 +112,30 @@ fn a_database_with_a_counter_at_or_above_the_replicas_carries_on() {
     }
 }
 
+/// A redeploy reads the replica's newest file for two questions, whether the WAL still holds it
+/// and whether it holds the counter's page, and downloads it once for both.
+#[test]
+fn a_redeploy_reads_the_replicas_newest_file_once() {
+    let mut rig = redeployed();
+    let mark = rig.remote.reads_made();
+    let boot = boot(&mut rig, &mut Actor::new(cfg()));
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::AheadOfReplica { tip: tx(4) })
+        })
+    );
+    // The counter's page is in the file below it.
+    assert_eq!(
+        rig.remote.reads_from(&FileKey::staged(tx(4)), mark).len(),
+        1
+    );
+    assert_eq!(
+        rig.remote.reads_from(&FileKey::staged(tx(3)), mark).len(),
+        1
+    );
+}
+
 /// The snapshot above the replica holds the database as it is: the latest restore reads the
 /// commits the replica never got,.
 #[test]

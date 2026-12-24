@@ -51,16 +51,18 @@ impl NewestStagedFile {
         wal: Option<BootWal<'_, R>>,
         newest: Txid,
     ) -> Result<Option<Self>, Fault> {
-        Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest)).await
+        let read = Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest)).await?;
+        Ok(read.0)
     }
 
     /// [`Self::load_remote`] with each store as its role, for the replica's newest uploaded file
-    /// `key`.
+    /// `key`. A file that one read held whole comes back too, verified, so that a later step of
+    /// the boot that needs its pages does not download it again.
     pub(crate) async fn load_remote_in<S: Role, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,
         key: FileKey,
-    ) -> Result<Option<Self>, Fault> {
+    ) -> Result<(Option<Self>, Option<Vec<u8>>), Fault> {
         let first = remote
             .read(&key, 0, NEWEST_STAGED_READ)
             .await
@@ -75,6 +77,7 @@ impl NewestStagedFile {
             None => None,
         };
         let more = u64::try_from(first.len()).is_ok_and(|len| len >= NEWEST_STAGED_READ.get());
+        let whole = (!more).then(|| first.clone());
         if more && compare.as_ref().is_none_or(Compare::settled) {
             // One small request, against the rest of a file that can be the whole database.
             if read_header(remote, &key, S::fault).await? != Some(header) {
@@ -95,7 +98,8 @@ impl NewestStagedFile {
                     ReadFault::Rejected(never) => match never {},
                 })?;
         }
-        compare.map(|compare| compare.end(&header)).transpose()
+        let view = compare.map(|compare| compare.end(&header)).transpose()?;
+        Ok((view, whole))
     }
 }
 

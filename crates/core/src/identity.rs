@@ -78,7 +78,7 @@ pub(crate) enum ByCounter {
 /// The local counter, read under `committed` with `reader` on the live WAL, against the
 /// counter in the replica's state at `tip`, found by the walk the module doc describes over
 /// `staging` and the replica files `inventory` lists. The boot's own listing is the inventory,
-/// so the walk lists nothing.
+/// so the walk lists nothing, and `held` is the file its recovery read whole.
 ///
 /// # Errors
 /// The [`Fault`] a read met, or the WAL moving under the local reads.
@@ -89,6 +89,7 @@ pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Ro
     db: &mut P,
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
+    held: Option<(FileKey, Vec<u8>)>,
 ) -> Result<ByCounter, Fault> {
     // With no WAL, nothing names the database's page size before page 1 is read, and a file at
     // another size than the replica's refuses a read at that size: no evidence, as an unreadable
@@ -106,7 +107,7 @@ pub(crate) async fn older_by_counter<W: WalSource, P: PageSource, L: Role, R: Ro
     // The replica's counter is read only when the local one was; either way the wal-index is read
     // again after every read, so a WAL that moved under them is `WalMoved` and the boot runs again.
     let theirs = match mine {
-        Mine::Found(root, _) => newest_page((staging, remote, inventory), tip, root).await?,
+        Mine::Found(root, _) => newest_page((staging, remote, inventory), tip, held, root).await?,
         Mine::NoTable | Mine::Unread => None,
     };
     let after = wal.committed().map_err(Fault::from_source)?;
@@ -153,12 +154,14 @@ enum Holds {
 
 /// The bytes of page `root` in the replica's state at `tip`, from the newest file that holds
 /// it: staged files from `tip` down while they follow each other, then the replica's restore
-/// chain to `tip` below what they covered, at most [`COUNTER_FILES`] of its files. `None`
+/// chain to `tip` below what they covered, at most [`COUNTER_FILES`] of its files. `held` is a
+/// file the boot already read whole, which is not asked for again. `None`
 /// when none read holds it, or the walk meets a file that does not verify or is longer than
 /// [`COUNTER_FILE_BYTES`].
 async fn newest_page<L: Role, R: Role>(
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
+    mut held: Option<(FileKey, Vec<u8>)>,
     root: PageNo,
 ) -> Result<Option<Vec<u8>>, Fault> {
     // The lowest transaction the staged files read covered, all of them from `tip` down.
@@ -168,7 +171,8 @@ async fn newest_page<L: Role, R: Role>(
         if want != Some(key.range().max()) {
             break;
         }
-        match holds(staging, key, ReadLen::CHUNK, root, L::fault).await? {
+        let read = LtxRead::new(key, ReadLen::CHUNK);
+        match holds(staging, read, root, L::fault).await? {
             Holds::Page(page) => return Ok(Some(page)),
             Holds::Absent => {}
             Holds::Bad => return Ok(None),
@@ -193,7 +197,11 @@ async fn newest_page<L: Role, R: Role>(
             .ok()
             .and_then(ReadLen::new)
             .unwrap_or(ReadLen::CHUNK);
-        match holds(remote, file.key, len, root, R::fault).await? {
+        let read = match held.take_if(|(key, _)| *key == file.key) {
+            Some((key, bytes)) => LtxRead::with_first(key, ReadLen::CHUNK, bytes),
+            None => LtxRead::new(file.key, len),
+        };
+        match holds(remote, read, root, R::fault).await? {
             Holds::Page(page) => return Ok(Some(page)),
             Holds::Absent => {}
             Holds::Bad => return Ok(None),
@@ -228,17 +236,17 @@ async fn staged_through<L: Role>(staging: &L, tip: Txid) -> Result<Vec<FileKey>,
     }
 }
 
-/// Reads `key` whole through the decoder, `len` bytes a read, and keeps page `root`'s bytes
+/// Takes `read` to its file's end and keeps page `root`'s bytes
 /// for use only once the whole file verified.
 async fn holds<S: ObjectStore>(
     store: &S,
-    key: FileKey,
-    len: ReadLen,
+    mut read: LtxRead,
     root: PageNo,
     store_fault: fn(&crate::store::StoreError) -> Fault,
 ) -> Result<Holds, Fault> {
     let mut page = None;
-    let read = LtxRead::new(key, len)
+    let key = read.key();
+    let verified = read
         .read_verified(store, |event| {
             if let Event::Page(found) = event
                 && found.pgno() == root
@@ -248,7 +256,7 @@ async fn holds<S: ObjectStore>(
             Ok::<(), Infallible>(())
         })
         .await;
-    match read {
+    match verified {
         Ok(summary) if summary.header().txids() == key.range() => {
             Ok(page.map_or(Holds::Absent, Holds::Page))
         }

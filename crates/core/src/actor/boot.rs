@@ -422,12 +422,13 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     // listed in a higher level only.
     let behind = confirmed.filter(|tip| staged.as_ref().map(NewestStagedFile::txid) < Some(*tip));
     let wanted = behind.filter(|tip| staged.is_none() || gate.above(*tip));
-    let tip_file = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
+    let (tip_file, held) = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
         Some(file) => {
             let wal = boot_wal_of(reader.as_deref_mut(), end);
-            NewestStagedFile::load_remote_in(remote, wal, file.key).await?
+            let (view, whole) = NewestStagedFile::load_remote_in(remote, wal, file.key).await?;
+            (view, whole.map(|bytes| (file.key, bytes)))
         }
-        None => None,
+        None => (None, None),
     };
     let view = wal_view(len, reader.as_deref(), committed);
     let vouched = tip_file.as_ref().is_some_and(|file| {
@@ -455,7 +456,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
             Some(page_size) => {
                 let stores = (staging, remote, inventory);
                 let read = (committed, page_size);
-                match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip).await?
+                match identity::older_by_counter(env.wal, reader, read, env.db, stores, tip, held)
+                    .await?
                 {
                     ByCounter::Older | ByCounter::Missing => (Some(tip), None),
                     ByCounter::NotOlder => (None, Some(tip)),
