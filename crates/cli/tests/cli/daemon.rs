@@ -235,7 +235,8 @@ fn a_signal_ends_once_while_a_request_hangs() {
 #[test]
 fn a_signal_during_a_startup_restore_ends_the_run() {
     let dir = TempDir::new().unwrap();
-    let (ready, missing) = (dir.path().join("ready.db"), dir.path().join("missing.db"));
+    let restored = dir.path().join("restored");
+    let (ready, missing) = (dir.path().join("ready.db"), restored.join("missing.db"));
     drop(database(&ready));
     let (addr, asked) = silent_server();
     let cfg = config(
@@ -256,7 +257,9 @@ fn a_signal_during_a_startup_restore_ends_the_run() {
     // Cut, not failed, and nothing had started to replicate.
     assert!(!out.contains("msg=\"restore failed\""), "{out}");
     assert!(!out.contains("msg=\"initialized db\""), "{out}");
-    assert!(!missing.exists());
+    // As Go's cancelled restore removes its scratch file, and the directory made for the
+    // database goes with it.
+    assert!(!restored.exists(), "{out}");
 }
 
 #[test]

@@ -6,14 +6,21 @@
 //! beside the target and publishes it by hard link only after every file verified
 //! ([`crate::local::FileSink`]); an existing target or a stale sidecar is refused, never replaced.
 //! The target's missing directories are made first, and removed again when nothing is published.
+//! A [`Cancel`] ends a restore from another thread by dropping what it waits on, so it cleans up
+//! as after any failure.
 //!
 //! A restore then records a takeover record through the transaction it restored, in the target's
 //! meta directory as the replicator's [`Config`] names it (`Restore::config`; the default
 //! is `.<name>-litestream` beside the target, see `crate::meta`), so a replicator started on
 //! the restored database builds on the replica it came from instead of refusing it.
 
+use std::future::{Future, poll_fn};
 use std::io;
 use std::path::Path;
+use std::pin::pin;
+use std::task::Poll;
+
+use tokio::sync::watch;
 
 use crate::local::{CreateError, FileSink, IntegrityCheck, create_parents, remove_created};
 use lsr_core::{
@@ -27,6 +34,40 @@ use crate::error::{RestoreError, TrustLocalError};
 use crate::exec::block_on_with;
 use crate::meta::write_takeover;
 use crate::store::{DynStore, Erased};
+
+/// Ends the restores holding a clone of it, from any thread: each drops the request it waits
+/// on, removes its scratch file and the directories it made, and returns
+/// [`RestoreError::Cancelled`]. A restore that is between two tries of a request ends once
+/// that wait is over, and one that never waits (a file replica) finishes.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(watch::Sender<bool>);
+
+impl Cancel {
+    /// Cancels them, and any restore that starts with a clone later.
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Whether [`Self::cancel`] was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// The output of `work`, or `None` once cancelled, with `work` dropped.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut seen = self.0.subscribe();
+        let mut cancelled = pin!(seen.wait_for(|cancelled| *cancelled));
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            work.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+}
 
 /// What [`restore`] restores and how. Each field's default is the one a restore without it
 /// gets: `Restore { target, ..Restore::default() }`.
@@ -43,6 +84,8 @@ pub struct Restore {
     /// The configuration the database will be replicated with: the takeover record goes in its
     /// meta directory (`Config::meta_dir`), where the replicator's start reads it.
     pub config: Config,
+    /// Ends the restore from another thread.
+    pub cancel: Cancel,
 }
 
 /// Restores into a new database at `to` what `how` asks for from `store`, then records the
@@ -54,8 +97,8 @@ pub struct Restore {
 /// [`RestoreError::Destination`] when `to` (or a sidecar beside it) exists, or its directory or
 /// the scratch file cannot be made; [`RestoreError::Restore`] when the replica has no exact answer or a read,
 /// a file or the publish fails; [`RestoreError::NoMetaDir`]
-/// when `to` names no file and no meta directory was configured. Nothing is published on these
-/// errors, except a publish failure that says it left the database visible, and
+/// when `to` names no file and no meta directory was configured; [`RestoreError::Cancelled`]
+/// once `how.cancel` is called. Nothing is published on these errors, except a publish failure that says it left the database visible, and
 /// [`RestoreError::TrustRecord`], which carries the restore that succeeded.
 pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
     // A path that names no file has no default meta directory, and is refused before
@@ -83,10 +126,13 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
 /// The database alone, into a directory that exists. A failure leaves no scratch file.
 fn publish(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
     let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
-    Ok(block_on_with(|| async {
-        lsr_core::restore_with(&Erased(store), how.target, how.options, sink).await
+    let restored = block_on_with(|| async {
+        let store = Erased(store);
+        let restore = lsr_core::restore_with(&store, how.target, how.options, sink);
+        how.cancel.unless_cancelled(restore).await
     })
-    .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))??)
+    .map_err(|err| lsr_core::RestoreError::Store(unstarted(&err)))?;
+    Ok(restored.ok_or(RestoreError::Cancelled)??)
 }
 
 /// Records a takeover record through `through` in the meta directory `meta` (created if
@@ -166,6 +212,22 @@ pub fn restore_if_missing(
     to: &Path,
     config: &Config,
 ) -> Result<IfMissing, RestoreError> {
+    let how = Restore {
+        config: config.clone(),
+        ..Restore::default()
+    };
+    restore_if_missing_with(store, to, &how)
+}
+
+/// [`restore_if_missing`] with the rest of [`Restore`], a [`Cancel`] for one.
+///
+/// # Errors
+/// As [`restore_if_missing`].
+pub fn restore_if_missing_with(
+    store: &dyn DynStore,
+    to: &Path,
+    how: &Restore,
+) -> Result<IfMissing, RestoreError> {
     match std::fs::symlink_metadata(to) {
         Ok(_) => return Ok(IfMissing::Exists),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -176,11 +238,7 @@ pub fn restore_if_missing(
             }));
         }
     }
-    let how = Restore {
-        config: config.clone(),
-        ..Restore::default()
-    };
-    match restore(store, to, &how) {
+    match restore(store, to, how) {
         Ok(restored) => Ok(IfMissing::Restored(restored)),
         // Another process restored it between the look and the create.
         Err(RestoreError::Destination(CreateError::TargetExists(_))) => Ok(IfMissing::Exists),

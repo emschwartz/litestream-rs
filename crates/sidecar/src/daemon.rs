@@ -46,9 +46,9 @@ use lsr_config::{DbPlan, Plan, ReplicaPlan};
 use lsr_core::Clock;
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Config, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
-    IfReplicationStops, Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip,
-    Unfinished, lock, restore_if_missing,
+    Cancel, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
+    IfReplicationStops, Replicator, Restore, RestoreError, Runtime, StartError, StopOutcome, Trip,
+    Unfinished, lock, restore_if_missing_with,
 };
 
 use crate::exec::{ChildEnd, Wake};
@@ -198,14 +198,22 @@ pub(crate) struct Restores<'a> {
     pub(crate) wake: &'a Receiver<Wake>,
 }
 
-/// Runs every restore in `jobs`; the ones that failed, by their database's place in the plan.
+/// Runs every restore in `jobs` until `cancel`; the ones that failed, by their database's place
+/// in the plan.
 fn run_restores(
     log: &Logger,
     jobs: Vec<(usize, DbPlan, Arc<dyn DynStore>)>,
+    cancel: &Cancel,
 ) -> Vec<(usize, Failure)> {
     jobs.into_iter()
+        .take_while(|_| !cancel.is_cancelled())
         .filter_map(|(index, db, store)| {
-            let failed = restore(log, db.path(), &store, db.config()).err()?;
+            let how = Restore {
+                config: db.config().clone(),
+                cancel: cancel.clone(),
+                ..Restore::default()
+            };
+            let failed = restore(log, db.path(), &store, &how).err()?;
             Some((index, failed))
         })
         .collect()
@@ -214,18 +222,18 @@ fn run_restores(
 /// Go's `restoreIfNeeded`.
 ///
 /// A restore records a takeover record through what it restored, in the meta directory
-/// `config` names, so the replicator started on it builds on the replica instead of refusing it.
+/// `how.config` names, so the replicator started on it builds on the replica instead of refusing it.
 fn restore(
     log: &Logger,
     path: &Path,
     store: &Arc<dyn DynStore>,
-    config: &Config,
+    how: &Restore,
 ) -> Result<(), Failure> {
     log.info(
         "attempting restore before replication",
         &[("path", path.into())],
     );
-    match restore_if_missing(&**store, path, config) {
+    match restore_if_missing_with(&**store, path, how) {
         Ok(IfMissing::Restored(restored)) => {
             log.info("restore completed", &[("path", path.into())]);
             let msg = format!("takeover recorded through {}", restored.reached());
@@ -342,8 +350,7 @@ impl Daemon {
                 daemon.open(db.clone(), restore)
             })
             .collect();
-        if let Some(signal) = daemon.restore_missing(&mut slots, restores.wake) {
-            signalled(&daemon.log, signal);
+        if daemon.restore_missing(&mut slots, restores.wake) {
             let cut = |slot: Slot| (slot.plan.path().to_owned(), End::DidNotStart);
             return Err(Finished {
                 dbs: slots.into_iter().map(cut).collect(),
@@ -396,10 +403,9 @@ impl Daemon {
 
     /// Restores every missing database that asks for it, before any replicates, as Go's `Run`
     /// does (`replicate.go:305-310`). The restores run on a thread of their own, so that a
-    /// signal on `wake` ends the start at once, as Go cancels it (`replicate.go:106-110`):
-    /// nothing replicates yet, and the next restore reclaims the scratch file this one leaves.
-    /// Returns that signal.
-    fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> Option<i32> {
+    /// signal on `wake` cancels them, as Go cancels its (`replicate.go:106-110`): each removes
+    /// what it made, within the shutdown's time. Returns whether a signal came.
+    fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> bool {
         let jobs: Vec<_> = slots
             .iter()
             .enumerate()
@@ -410,20 +416,35 @@ impl Daemon {
             })
             .collect();
         if jobs.is_empty() {
-            return None;
+            return false;
         }
         let places: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
-        let log = Arc::clone(&self.log);
-        let spawned = lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, jobs));
+        let cancel = Cancel::default();
+        let (log, theirs) = (Arc::clone(&self.log), cancel.clone());
+        let spawned =
+            lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, jobs, &theirs));
         let failures = match spawned {
             Ok(thread) => {
+                let mut cut_at = None;
                 while !thread.is_finished() {
                     match wake.recv_timeout(RESTORE_POLL) {
-                        Ok(Wake::Signal(signal)) => return Some(signal),
+                        Ok(Wake::Signal(signal)) => {
+                            signalled(&self.log, signal);
+                            cancel.cancel();
+                            cut_at = Some(self.now());
+                        }
                         Ok(Wake::ChildExited) | Err(RecvTimeoutError::Timeout) => {}
                         // No sender left, so no signal can come.
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
+                    // A restore that outlasts the shutdown's time, or a second signal, is left
+                    // to end with the process.
+                    if cut_at.is_some_and(|begun| self.left(begun).is_zero()) {
+                        return true;
+                    }
+                }
+                if cut_at.is_some() {
+                    return true;
                 }
                 thread
                     .join()
@@ -446,7 +467,7 @@ impl Daemon {
                 self.failed(slot, failure, false);
             }
         }
-        None
+        false
     }
 
     /// The first start of a database. One whose restore failed stays out.

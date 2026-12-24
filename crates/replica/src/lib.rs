@@ -190,7 +190,8 @@ pub use local::{
 pub use readers::ReaderGuard;
 pub use replicator::{Ready, Replicator, StartOptions, StopFuture};
 pub use restore::{
-    IfMissing, Restore, record_trust, restore, restore_if_missing, trust_local, verify,
+    Cancel, IfMissing, Restore, record_trust, restore, restore_if_missing, restore_if_missing_with,
+    trust_local, verify,
 };
 #[cfg(feature = "testing")]
 pub use runtime::FakeClockHandle;
