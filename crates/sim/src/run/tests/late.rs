@@ -559,14 +559,17 @@ fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
 fn a_wipe_under_an_open_put_excuses_the_id_it_sent() {
     use crate::generate::{AppAt, AppOp, HttpFault, HttpShape};
 
-    let ops = [
+    let mut ops = vec![
         Op::Tick,
         Op::Tick,
         Op::WalDamage {
             op: WalOp::TruncateAtFrame(0),
             ticks: 7,
         },
-        Op::HttpFault(HttpFault::LandsLate(HttpShape::Complete)),
+    ];
+    // The store sends a complete up to eight times: every try is lost, so the put stays open.
+    ops.extend((0..8).map(|_| Op::HttpFault(HttpFault::LandsLate(HttpShape::Complete))));
+    ops.extend([
         Op::Tick,
         Op::WalDamage {
             op: WalOp::TearHeader,
@@ -589,7 +592,7 @@ fn a_wipe_under_an_open_put_excuses_the_id_it_sent() {
             grow: false,
         },
         Op::Tick,
-    ];
+    ]);
     let opts = Opts {
         drawn: true,
         remote_s3: true,

@@ -230,6 +230,24 @@ mod cases {
         assert_eq!(list(&store, 5), Err(refused()));
     }
 
+    /// A page that is not truncated ends the listing, whatever token it carries, the empty one
+    /// included: Go's paginator reads the token only when `IsTruncated` is true.
+    #[test]
+    fn a_token_on_a_page_that_is_not_truncated_is_ignored() {
+        for token in ["t1", ""] {
+            let ends = page(&[file_name(1)], None);
+            let text = String::from_utf8(ends.body().to_vec()).unwrap().replace(
+                "</IsTruncated>",
+                &format!("</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>"),
+            );
+            let response = HttpResponse::new(200, Vec::new(), text.into_bytes(), true);
+            // A second request would find the script empty and fail the listing.
+            let got = list(&scripted(vec![response]), 5);
+            let keys = got.map(|got| (got.files.iter().map(|f| f.key).collect(), got.next));
+            assert_eq!(keys, Ok((vec![key(0, 1, 1)], None)), "token {token:?}");
+        }
+    }
+
     #[test]
     fn a_key_outside_the_level_is_refused() {
         let body = page(&[], None);
