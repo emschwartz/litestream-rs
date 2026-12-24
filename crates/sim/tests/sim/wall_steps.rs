@@ -4,8 +4,9 @@
 //! The files carry the wall clock's times. An engine that compared them with its timers' clock
 //! passed every run before this step existed, because the two clocks were one.
 
-use lsr_core::Level;
-use lsr_sim::run::run_ops;
+use lsr_core::{Event, Level, MaintainedEvent};
+use lsr_sim::run::{Seen, run_ops};
+use lsr_sim::world::EPOCH_MILLIS;
 use lsr_sim::{Op, Opts, RecorderEvent, RunReport, Seed};
 
 const HOUR: i64 = 3_600_000;
@@ -41,6 +42,32 @@ fn puts(report: &RunReport) -> Vec<(Level, i64)> {
         .collect()
 }
 
+/// The time of each level-1 file the run's first process compacted: of its newest input, so of a
+/// commit. The checks that close a run boot the engine again, and a new process starts with both
+/// clocks together. Counted by event and not by the time that passed, because a settle can run
+/// on for several of the engine's wakes.
+fn merged_by_the_first_process(report: &RunReport) -> Vec<i64> {
+    let mut boots = 0_u32;
+    let mut merged = Vec::new();
+    for seen in &report.seen {
+        let Seen::Event(event) = seen else { continue };
+        if matches!(event, Event::Booted { .. }) {
+            boots = boots.saturating_add(1);
+        }
+        if boots > 1 {
+            break;
+        }
+        if let Event::Maintained {
+            event: MaintainedEvent::Compacted(info),
+        } = event
+            && info.key.level().get() == 1
+        {
+            merged.push(info.listed_at().at().unix_millis());
+        }
+    }
+    merged
+}
+
 /// Two days' suspend, then ten windows of level 1. Compared with the timers' clock, the first
 /// level-1 file put after it would close every window of the next two days.
 #[test]
@@ -48,14 +75,9 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(48 * HOUR));
     ops.extend(windows(10));
-    let puts = puts(&run(&ops));
-    let one = Level::new(1).expect("a level");
-    let began = puts.first().expect("a first file").1;
-    // The three windows before the step and the ten after it.
-    let after = |at: i64| (48 * HOUR..48 * HOUR + 13 * WINDOW).contains(&at.saturating_sub(began));
-    let compacted = puts
+    let compacted = merged_by_the_first_process(&run(&ops))
         .iter()
-        .filter(|(level, at)| *level == one && after(*at))
+        .filter(|at| at.saturating_sub(EPOCH_MILLIS) >= 48 * HOUR)
         .count();
     assert!(compacted >= 8, "{compacted} level-1 files in ten windows");
 }
@@ -100,15 +122,8 @@ fn compaction_goes_on_in_the_same_process_once_the_clock_has_passed() {
     ops.push(Op::WallStep(-HOUR));
     ops.extend(windows(5));
     ops.push(Op::ClockJump(HOUR));
-    ops.extend(windows(6));
-    let puts = puts(&run(&ops));
-    let one = Level::new(1).expect("a level");
-    let began = puts.first().expect("a first file").1;
-    // Eight windows had passed when the hour was made up, and six more follow.
-    let after = |at: i64| (8 * WINDOW..14 * WINDOW).contains(&at.saturating_sub(began));
-    let compacted = puts
-        .iter()
-        .filter(|(level, at)| *level == one && after(*at))
-        .count();
-    assert!(compacted >= 4, "{compacted} level-1 files in six windows");
+    ops.extend(windows(8));
+    let compacted = merged_by_the_first_process(&run(&ops)).len();
+    // At most three before the step, none in the pause, and one in each window after it.
+    assert!(compacted >= 8, "{compacted} level-1 files");
 }
