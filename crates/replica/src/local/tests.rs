@@ -471,6 +471,7 @@ fn integrity_failure(result: Result<(), RestoreError>) -> IntegrityFailure {
             Ok(failure) => match *failure {
                 PublishError::Integrity(failure) => failure,
                 other @ (PublishError::NotVisible { .. }
+                | PublishError::JournalsRemoved { .. }
                 | PublishError::VisibleNotDurable { .. }) => {
                     panic!("not an integrity failure: {other}")
                 }
@@ -645,7 +646,7 @@ fn only_a_missing_file_counts_as_absent() {
     let target = dir.path().join("db");
     let sink = FileSink::create_over(&target, Existing::Any).unwrap();
     fs::create_dir(suffixed(&target, "-wal")).unwrap();
-    PublishFs::remove_journals(&sink).unwrap_err();
+    PublishFs::remove_journals(&sink).1.unwrap_err();
 }
 
 fn page4k(n: u32, fill: u8) -> (PageNo, [u8; 4096]) {

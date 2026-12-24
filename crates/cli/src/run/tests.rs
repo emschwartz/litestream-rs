@@ -385,6 +385,14 @@ fn a_publish_failure_says_whether_the_database_is_visible() {
             false,
         ),
         (
+            lsr_replica::local::PublishError::JournalsRemoved {
+                target: output.to_owned(),
+                step: lsr_replica::local::PublishStep::Rename,
+                source: std::io::Error::other("disk full"),
+            },
+            false,
+        ),
+        (
             lsr_replica::local::PublishError::VisibleNotDurable {
                 target: output.to_owned(),
                 step: lsr_replica::local::PublishStep::SyncName,

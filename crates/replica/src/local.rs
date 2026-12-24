@@ -33,26 +33,31 @@
 //!    Otherwise power loss could keep the rename and lose the unlinks, and SQLite would replay
 //!    the old database's WAL into the new one. The other modes need it too: whoever deleted the
 //!    old database and its journal files just before the restore may not have synced that.
-//! 6. Rename the scratch over the target.
-//! 7. Fsync the directory, so the name survives a crash.
+//! 6. Check as in step 3 again. The fsync has no bound on a busy disk, and what another process
+//!    made meanwhile is refused too. The check in step 3 must stay where it is: it comes before
+//!    anything is removed, and only an fsync after it makes what it found absent stay absent.
+//! 7. Rename the scratch over the target.
+//! 8. Fsync the directory, so the name survives a crash.
 //!
 //! A failed publish says which way it left the target ([PublishError], which is core's
 //! `PublishFailure`): a refused check ([PublishError::Integrity]) or a step up to the rename
-//! puts nothing new at the target ([PublishError::NotVisible]); the fsync after the rename
+//! puts nothing new at the target ([PublishError::NotVisible], or
+//! [PublishError::JournalsRemoved] once step 4 removed something); the fsync after the rename
 //! leaves the target in place with its data already fsynced, but the name may not survive a
 //! crash ([PublishError::VisibleNotDurable]). An fsync is never retried: after a failed fsync
 //! the kernel may have dropped the dirty pages, and a second one would report success over lost
 //! data.
 //!
-//! A file another process puts at the target after step 3 is replaced by the rename, unseen.
-//! That window is one directory fsync long; Go's is the whole download
+//! Between steps 6 and 7 there is no I/O, but another process can still create a database at the
+//! target there. The rename replaces its file, unseen, and leaves the journal files it made,
+//! which SQLite can then apply to the restored database. Go's window is the whole download
 //! (docs/decisions/D770.md).
 //!
 //! Replacing ([FileSink::create_over], Go's `restore` over an empty output file, or any
 //! file with `-force`): the existing target is untouched until publish, so a restore that
-//! fails leaves it as it was (Go deletes it before restoring). A crash after step 4 and before
-//! the rename leaves the old database without its journals, which the caller asked to
-//! overwrite; restoring again completes it.
+//! fails before then leaves it as it was (Go deletes it before restoring). A crash or a failure
+//! after step 4 and before the rename leaves the old database without its journals, which the
+//! caller asked to overwrite; restoring again completes it.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -156,6 +161,8 @@ pub enum PublishStep {
     /// The fsync of the directory that makes the journal files' removal durable before the
     /// rename.
     SyncJournals,
+    /// The same check again, just before the rename.
+    CheckAgain,
     /// The rename of the scratch over the target.
     Rename,
     /// The fsync of the directory that makes the target's name durable.
@@ -172,6 +179,7 @@ impl PublishStep {
             | Self::CheckReplaceable
             | Self::RemoveJournals
             | Self::SyncJournals
+            | Self::CheckAgain
             | Self::Rename => false,
             Self::SyncName => true,
         }
@@ -183,9 +191,10 @@ impl std::fmt::Display for PublishStep {
         f.write_str(match self {
             Self::Check => "running SQLite's check of the restored database",
             Self::SyncScratch => "syncing the restored data",
-            Self::CheckReplaceable => "checking the target before the rename",
+            Self::CheckReplaceable => "checking the target before publishing",
             Self::RemoveJournals => "removing the replaced database's journal files",
             Self::SyncJournals => "syncing the directory before the rename",
+            Self::CheckAgain => "checking the target again before the rename",
             Self::Rename => "renaming the restored file to the target",
             Self::SyncName => "syncing the directory after the rename",
         })
@@ -199,10 +208,21 @@ pub enum PublishError {
     /// scratch is removed.
     #[error("{0}; nothing was published")]
     Integrity(IntegrityFailure),
-    /// Nothing new was made visible: the target is as it was, and so are its journal files
-    /// unless the step came after their removal ([Existing::Any]).
+    /// Nothing was made visible: the target and its journal files are as they were.
     #[error("{} was not published ({step}): {source}", .target.display())]
     NotVisible {
+        /// The target.
+        target: PathBuf,
+        /// The step that failed.
+        step: PublishStep,
+        /// The I/O error.
+        source: io::Error,
+    },
+    /// Nothing new was made visible, but journal files beside the target were already removed
+    /// ([Existing::Any] only). A database there has lost what only they held: the commits
+    /// in a `-wal`, or the way back from the half-written transaction of a hot `-journal`.
+    #[error("{} was not published ({step}): {source}; journal files beside it were already removed, and anything only they held is lost", .target.display())]
+    JournalsRemoved {
         /// The target.
         target: PathBuf,
         /// The step that failed.
@@ -224,20 +244,24 @@ pub enum PublishError {
 }
 
 impl PublishError {
-    fn at(target: &Path, step: PublishStep, source: io::Error) -> Self {
+    fn at(target: &Path, step: PublishStep, journals: Journals, source: io::Error) -> Self {
         let target = target.to_path_buf();
-        if step.after_rename() {
-            Self::VisibleNotDurable {
+        match (step.after_rename(), journals) {
+            (true, Journals::Kept | Journals::Removed) => Self::VisibleNotDurable {
                 target,
                 step,
                 source,
-            }
-        } else {
-            Self::NotVisible {
+            },
+            (false, Journals::Kept) => Self::NotVisible {
                 target,
                 step,
                 source,
-            }
+            },
+            (false, Journals::Removed) => Self::JournalsRemoved {
+                target,
+                step,
+                source,
+            },
         }
     }
 }
@@ -245,37 +269,52 @@ impl PublishError {
 impl lsr_core::PublishFailure for PublishError {
     fn left(&self) -> lsr_core::PublishLeft {
         match self {
-            Self::Integrity(_) | Self::NotVisible { .. } => lsr_core::PublishLeft::Nothing,
+            Self::Integrity(_) | Self::NotVisible { .. } | Self::JournalsRemoved { .. } => {
+                lsr_core::PublishLeft::Nothing
+            }
             Self::VisibleNotDurable { .. } => lsr_core::PublishLeft::VisibleNotDurable,
         }
     }
+}
+
+/// Whether a publish has removed any journal file beside the target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Journals {
+    Kept,
+    Removed,
 }
 
 /// The file system steps of a publish, behind a trait so a test can fail each one.
 trait PublishFs {
     fn sync_scratch(&mut self) -> io::Result<()>;
     fn not_replaceable(&self) -> io::Result<Option<PathBuf>>;
-    fn remove_journals(&self) -> io::Result<()>;
+    /// Says whether any was removed even when it fails: it can stop part way.
+    fn remove_journals(&self) -> (Journals, io::Result<()>);
     fn sync_dir(&self) -> io::Result<()>;
     fn rename(&self) -> io::Result<()>;
+}
+
+/// Fails with `AlreadyExists` when something is in the way of the rename.
+fn check_replaceable(fs: &impl PublishFs) -> io::Result<()> {
+    fs.not_replaceable()?.map_or(Ok(()), |path| {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} appeared or changed during the restore", path.display()),
+        ))
+    })
 }
 
 /// The publish steps after the SQLite check, in order (see the module doc), each failure
 /// tagged with its step.
 fn publish_steps(fs: &mut impl PublishFs, target: &Path) -> Result<(), PublishError> {
-    let at = |step| move |source| PublishError::at(target, step, source);
+    let at = |step| move |source| PublishError::at(target, step, Journals::Kept, source);
     fs.sync_scratch().map_err(at(PublishStep::SyncScratch))?;
-    let check = PublishStep::CheckReplaceable;
-    if let Some(path) = fs.not_replaceable().map_err(at(check))? {
-        let source = io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} appeared or changed during the restore", path.display()),
-        );
-        return Err(at(check)(source));
-    }
-    fs.remove_journals()
-        .map_err(at(PublishStep::RemoveJournals))?;
+    check_replaceable(fs).map_err(at(PublishStep::CheckReplaceable))?;
+    let (journals, removal) = fs.remove_journals();
+    let at = |step| move |source| PublishError::at(target, step, journals, source);
+    removal.map_err(at(PublishStep::RemoveJournals))?;
     fs.sync_dir().map_err(at(PublishStep::SyncJournals))?;
+    check_replaceable(fs).map_err(at(PublishStep::CheckAgain))?;
     fs.rename().map_err(at(PublishStep::Rename))?;
     fs.sync_dir().map_err(at(PublishStep::SyncName))
 }
@@ -585,18 +624,19 @@ impl PublishFs for FileSink {
         blocking(&self.target, self.existing)
     }
 
-    fn remove_journals(&self) -> io::Result<()> {
+    fn remove_journals(&self) -> (Journals, io::Result<()>) {
+        let mut journals = Journals::Kept;
         if self.existing != Existing::Any {
-            return Ok(());
+            return (journals, Ok(()));
         }
         for path in journal_files(&self.target) {
             match fs::remove_file(&path) {
-                Ok(()) => {}
+                Ok(()) => journals = Journals::Removed,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+                Err(err) => return (journals, Err(err)),
             }
         }
-        Ok(())
+        (journals, Ok(()))
     }
 
     fn sync_dir(&self) -> io::Result<()> {
@@ -717,12 +757,13 @@ impl DatabaseSink for FileSink {
     fn publish(mut self) -> Result<(), PublishError> {
         let target = self.target.clone();
         // The check opens the scratch by name: it must see every page.
-        self.write_run()
-            .map_err(|source| PublishError::at(&target, PublishStep::Check, source))?;
+        self.write_run().map_err(|source| {
+            PublishError::at(&target, PublishStep::Check, Journals::Kept, source)
+        })?;
         integrity::check(&self.scratch, self.integrity).map_err(|err| match err {
             integrity::CheckError::Refused(failure) => PublishError::Integrity(failure),
             integrity::CheckError::Failed(source) => {
-                PublishError::at(&target, PublishStep::Check, source)
+                PublishError::at(&target, PublishStep::Check, Journals::Kept, source)
             }
         })?;
         publish_steps(&mut self, &target)?;

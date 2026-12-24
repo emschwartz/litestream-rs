@@ -166,7 +166,8 @@ impl std::fmt::Display for SinkOp {
 /// What a failed [DatabaseSink::publish] left at the target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PublishLeft {
-    /// Nothing: the target and anything beside it are as they were.
+    /// Nothing new: what was at the target is still there. The error says so when files beside
+    /// it were already removed.
     Nothing,
     /// A complete, verified database is visible at the target, but the
     /// failed step means it may not survive a crash.

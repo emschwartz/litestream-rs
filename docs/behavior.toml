@@ -1395,7 +1395,7 @@ detected_by = "core::`restore_equals_the_model_at_every_transaction`, core::`app
 table = "Restore"
 id = "REST-2"
 circumstance = "Something is at the output: a file, or a `-wal`, `-shm` or `-journal` beside it"
-response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
+response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A failure in between leaves the old file without its journal files (REST-7). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
 signal = "exit 1, as Go; `AlreadyExists` naming the path"
 at_risk = "None"
 recovery = "Pass `-force`, remove the file, or run `--clear-journal-files`"
@@ -1470,12 +1470,12 @@ notes = "S: restores through a replica store that fails every read or listing fa
 [[row]]
 table = "Restore"
 id = "REST-7"
-circumstance = "Publish fails. Up to the rename: nothing new at the target (`NotVisible`). After it, when the directory's fsync fails: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
+circumstance = "Publish fails. Up to the rename: nothing new at the target (`NotVisible`); with `-force`, once a journal file of the old database was removed, the error says that too (`JournalsRemoved`). After it, when the directory's fsync fails: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
 response = "refuse"
 signal = "exit 1, as Go"
-at_risk = "None"
+at_risk = "None from a restore without `-force`. With it, what only the removed journal files held"
 recovery = "Run again"
-detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`"
+detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`, replica::`a_forced_publish_that_fails_after_removing_a_journal_says_so`"
 
 [[row]]
 table = "Restore"
@@ -1616,13 +1616,13 @@ detected_by = "core::`an_as_of_restore_never_takes_a_planned_file_put_again_afte
 [[row]]
 table = "Restore"
 id = "REST-23"
-circumstance = "Another process creates a file at the restore's target, or fills an empty one, after the publish's last check and before its rename (one fsync of the directory, milliseconds)"
-response = "The rename replaces it (`docs/decisions/D770.md`). A file there at the check is refused (REST-2). Go looks once, before the download, and replaces whatever is there at its rename"
+circumstance = "Another process creates a database at the restore's target after the publish's second check and before its rename, the next system call"
+response = "The rename replaces its file, and any `-wal` or `-journal` it made stays beside the restored database (`docs/decisions/D770.md`). What is there at either check, before and after the fsync of the directory, is refused (REST-2). Go looks once, before the download, and replaces whatever is there at its rename"
 signal = "none"
-at_risk = "The other process's file. A process that still has it open goes on writing to a file with no name"
-recovery = "None. Let one process at a time create the database"
-detected_by = "replica::`a_target_created_after_the_last_check_is_overwritten`, replica::`a_target_created_during_the_restore_is_not_overwritten`, replica::`refuse_mode_refuses_an_empty_file_before_and_during_the_restore`"
-notes = "Accepted limit. Before, the library and the sidecar published by hard link, which refused such a file; `lsr restore` always renamed"
+at_risk = "The other process's file: a process that still has it open goes on writing to a file with no name. The restored database: SQLite can replay the `-wal` over it, or roll it back with the `-journal`"
+recovery = "Stop the other process, delete the database and its journal files, and restore again. Start applications on the database only after the restore"
+detected_by = "replica::`a_target_created_after_the_last_check_is_overwritten_and_its_wal_stays`, replica::`files_created_between_the_two_checks_are_refused_and_kept`, replica::`a_target_created_during_the_restore_is_not_overwritten`, replica::`refuse_mode_refuses_an_empty_file_before_and_during_the_restore`"
+notes = "Accepted limit. The tests show which files are left; what SQLite does with them is read from its rules, not reproduced. Before, the library and the sidecar published by hard link, which refused such a file; `lsr restore` always renamed. With `-force`, a process still using the old database can make a new `-wal` after the removal, and neither check looks for one"
 
 [[row]]
 table = "Verify"

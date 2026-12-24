@@ -3,8 +3,7 @@
 //!
 //! A restore leaves an existing target as it is until it publishes, by rename: without
 //! `-force`, [`FileSink::create_over`] refuses any but an empty file, and any stale journal
-//! file. With
-//! `--clear-journal-files` the stale files are removed first and a failure after that
+//! file. With `--clear-journal-files` the stale files are removed first and a failure after that
 //! still reports what was removed. With `--integrity-check` the sink runs
 //! SQLite's check on the scratch before publishing; a database SQLite finds
 //! invalid is a refused restore ([`CliError::Integrity`]), and nothing is left
@@ -444,6 +443,7 @@ impl From<RestoreError> for CliError {
                 Ok(publish) => match *publish {
                     PublishError::Integrity(failure) => Self::Integrity(failure),
                     other @ (PublishError::NotVisible { .. }
+                    | PublishError::JournalsRemoved { .. }
                     | PublishError::VisibleNotDurable { .. }) => Self::Publish(other),
                 },
                 Err(source) => Self::Restore(RestoreError::Publish { left, source }),
