@@ -6,19 +6,19 @@
 //! bound), so many replicas that fail together do not retry together.
 //!
 //! Boundaries, each deliberate:
-//! - `Upload::write` and `commit` are never retried. The chunk stream cannot
-//!   be replayed, and a failed commit may have published, so the right move
-//!   is the caller's: list, then decide.
+//! - An upload is the inner store's own: `Upload::write` and `commit` are never
+//!   retried. The chunk stream cannot be replayed, and a failed commit may have
+//!   published, so the right move is the caller's: list, then decide. The engine
+//!   checks the size every commit reports (`publish.rs`).
+//! - A held stream is the inner store's own too: only its opening is retried.
+//!   Resuming one would need this store to own the store it wraps, so that
+//!   nothing could read through a borrowed one, and only a compaction holds a
+//!   stream, which the engine runs over the store itself and retries whole.
 //! - A backend-named wait longer than the policy's cap is returned, not slept:
 //!   long waits belong to the caller's schedule, not to a caller holding a
 //!   connection and a lock.
 //! - Every retry has a limit: after `attempts` calls the last error is returned
 //!   as it came.
-//! - The upload checks the bytes it wrote against the size the commit reports.
-//!   A store that acknowledges a different size than was sent has stored
-//!   something else, and a restore would read it as a short file. The wrapper
-//!   deletes that object (through the retry policy) before it reports the
-//!   error, so a listing never shows a file the wrapper called corrupt.
 
 use std::fmt;
 use std::future::Future;
@@ -34,8 +34,8 @@ use crate::env::{Clock, Entropy, Sleeper};
 use crate::layout::CreatedAt;
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::store::{
-    BatchKind, BoxFuture, Flight, ListAt, Listing, ObjectStore, PageLimit, ReadLen, ReadStream,
-    Reread, Rest, StoreError, Upload, WriteMode,
+    BatchKind, BoxFuture, ListAt, Listing, ObjectStore, PageLimit, ReadLen, ReadStream, StoreError,
+    WriteMode,
 };
 
 /// How a [`StoreError`] should be handled.
@@ -109,52 +109,13 @@ impl Default for RetryPolicy {
     }
 }
 
-/// What a [`Retrying`] store has done, for resource properties.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct RetryStats {
-    /// Calls made to the inner store, retries and uploads' writes and commits
-    /// included.
-    pub calls: u64,
-    /// Calls that were repeats of a failed one.
-    pub retries: u64,
-    /// Operations that returned a retryable error because the attempts or the
-    /// cap were used up.
-    pub gave_up: u64,
-    /// The sum of every wait asked of the sleeper.
-    pub waited: Duration,
-}
-
-#[derive(Debug, Default)]
-struct Counters {
-    calls: AtomicU64,
-    retries: AtomicU64,
-    gave_up: AtomicU64,
-    waited_nanos: AtomicU64,
-}
-
-impl Counters {
-    fn bump(counter: &AtomicU64) {
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn add_wait(&self, wait: Duration) {
-        let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
-        self.waited_nanos
-            .update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
-                sum.saturating_add(nanos)
-            });
-    }
-}
-
-/// The store, its policy and its counters, shared by a [`Retrying`] and the
-/// uploads it hands out (a mismatched commit deletes through it).
+/// The store and its retry policy.
 #[derive(Debug)]
 struct Core<S, P, E> {
     inner: S,
     sleeper: P,
     entropy: E,
     policy: RetryPolicy,
-    counters: Counters,
     listing: Option<ListingBudget>,
 }
 
@@ -225,7 +186,7 @@ pub struct ListingExpired {
 /// An [`ObjectStore`] that retries the inner store's transient failures.
 #[derive(Debug)]
 pub struct Retrying<S, P, E> {
-    core: Arc<Core<S, P, E>>,
+    core: Core<S, P, E>,
 }
 
 impl<S, P, E> Retrying<S, P, E> {
@@ -266,14 +227,13 @@ impl<S, P, E> Retrying<S, P, E> {
         listing: Option<ListingBudget>,
     ) -> Self {
         Self {
-            core: Arc::new(Core {
+            core: Core {
                 inner,
                 sleeper,
                 entropy,
                 policy,
-                counters: Counters::default(),
                 listing,
-            }),
+            },
         }
     }
 
@@ -292,19 +252,6 @@ impl<S, P, E> Retrying<S, P, E> {
     #[must_use]
     pub fn inner(&self) -> &S {
         &self.core.inner
-    }
-
-    /// What this store has done so far.
-    #[must_use]
-    pub fn stats(&self) -> RetryStats {
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let counters = &self.core.counters;
-        RetryStats {
-            calls: load(&counters.calls),
-            retries: load(&counters.retries),
-            gave_up: load(&counters.gave_up),
-            waited: Duration::from_nanos(load(&counters.waited_nanos)),
-        }
     }
 }
 
@@ -328,7 +275,6 @@ impl<S, P: Sleeper, E: Entropy> Core<S, P, E> {
         };
         let over_cap = wait.is_some_and(|named| named > self.policy.cap);
         if over_cap || failures >= u32::from(self.policy.attempts.get()) {
-            Counters::bump(&self.counters.gave_up);
             return None;
         }
         Some(wait.unwrap_or_else(|| self.jitter(failures)))
@@ -339,7 +285,6 @@ impl<S, P: Sleeper, E: Entropy> Core<S, P, E> {
         F: FnMut() -> Fut + Send,
         Fut: Future<Output = Result<T, StoreError>> + Send,
     {
-        Counters::bump(&self.counters.calls);
         let first = op().await;
         self.settle(first, op, false).await
     }
@@ -350,7 +295,6 @@ impl<S, P: Sleeper, E: Entropy> Core<S, P, E> {
         F: FnMut() -> Fut + Send,
         Fut: Future<Output = Result<T, StoreError>> + Send,
     {
-        Counters::bump(&self.counters.calls);
         if let Some(budget) = &self.listing {
             budget.calls(1);
         }
@@ -358,8 +302,8 @@ impl<S, P: Sleeper, E: Entropy> Core<S, P, E> {
         self.settle(first, op, true).await
     }
 
-    /// Carries on an operation whose first attempt (already counted as a
-    /// call) returned `first`, under the same policy as [`Self::run`]: an
+    /// Carries on an operation whose first attempt (already made)
+    /// returned `first`, under the same policy as [`Self::run`]: an
     /// item of a batch is retried exactly as a single call would be.
     async fn settle<T, F, Fut>(
         &self,
@@ -390,19 +334,14 @@ impl<S, P: Sleeper, E: Entropy> Core<S, P, E> {
                 }
                 budget.calls(1);
             }
-            self.counters.add_wait(wait);
-            Counters::bump(&self.counters.retries);
             self.sleeper.sleep(wait).await;
-            Counters::bump(&self.counters.calls);
             outcome = op().await;
         }
     }
 }
 
-impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> ObjectStore
-    for Retrying<S, P, E>
-{
-    type Upload = RetryingUpload<S, P, E>;
+impl<S: ObjectStore, P: Sleeper, E: Entropy> ObjectStore for Retrying<S, P, E> {
+    type Upload = S::Upload;
 
     async fn list(
         &self,
@@ -410,13 +349,13 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run_listing(|| core.inner.list(level, after, limit))
             .await
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run(|| core.inner.read(key, offset, len)).await
     }
 
@@ -433,7 +372,6 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
     /// Opens the inner span at once, not at the first piece: a reader opens several to have them
     /// download side by side.
     fn read_span(&self, key: FileKey, start: u64, end: u64) -> Box<dyn ReadStream + '_> {
-        Counters::bump(&self.core.counters.calls);
         Box::new(Resuming {
             core: &self.core,
             key,
@@ -443,25 +381,19 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
         })
     }
 
+    /// The inner store's held stream, its opening retried; a piece of it that
+    /// fails is the caller's (the module doc).
     async fn hold_stream(
         &self,
         key: FileKey,
         offset: u64,
     ) -> Result<Option<Box<dyn ReadStream>>, StoreError> {
-        let core = &*self.core;
-        let Some(held) = core.run(|| core.inner.hold_stream(key, offset)).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Box::new(Holding {
-            core: Arc::clone(&self.core),
-            key,
-            offset,
-            open: Some(held),
-        })))
+        let core = &self.core;
+        core.run(|| core.inner.hold_stream(key, offset)).await
     }
 
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run(|| core.inner.created_at(file)).await
     }
 
@@ -470,7 +402,7 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run(|| core.inner.read_with_created_at(file, len))
             .await
     }
@@ -482,25 +414,18 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
         mode: WriteMode,
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
-        let core = &*self.core;
-        let inner = core
-            .run(|| core.inner.begin_sized_upload(key, created_at, mode, len))
-            .await?;
-        Ok(RetryingUpload {
-            inner,
-            key: *key,
-            written: 0,
-            core: Arc::clone(&self.core),
-        })
+        let core = &self.core;
+        core.run(|| core.inner.begin_sized_upload(key, created_at, mode, len))
+            .await
     }
 
     async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run(|| core.inner.delete(keys)).await
     }
 
     async fn remove_scratch(&self) -> Result<u64, StoreError> {
-        let core = &*self.core;
+        let core = &self.core;
         core.run(|| core.inner.remove_scratch()).await
     }
 
@@ -511,11 +436,10 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
     /// One batch through the inner store, then each failed created-at time read retried
     /// alone under the policy, in order.
     async fn created_at_many(&self, files: &[FileInfo]) -> Vec<Result<CreatedAt, StoreError>> {
-        let core = &*self.core;
+        let core = &self.core;
         let firsts = core.inner.created_at_many(files).await;
         let mut out = Vec::with_capacity(firsts.len());
         for (file, first) in files.iter().zip(firsts) {
-            Counters::bump(&core.counters.calls);
             out.push(
                 core.settle(first, || core.inner.created_at(file), false)
                     .await,
@@ -531,14 +455,13 @@ impl<S: ObjectStore + 'static, P: Sleeper + 'static, E: Entropy + 'static> Objec
         pages: &[ListAt],
         limit: PageLimit,
     ) -> Vec<Result<Listing, StoreError>> {
-        let core = &*self.core;
+        let core = &self.core;
         if let Some(budget) = &core.listing {
             budget.calls(u64::try_from(pages.len()).unwrap_or(u64::MAX));
         }
         let firsts = core.inner.list_many(pages, limit).await;
         let mut out = Vec::with_capacity(firsts.len());
         for (at, first) in pages.iter().zip(firsts) {
-            Counters::bump(&core.counters.calls);
             let settled = core
                 .settle(first, || core.inner.list(at.level, at.after, limit), true)
                 .await;
@@ -574,115 +497,18 @@ impl<S: ObjectStore, P: Sleeper, E: Entropy> ReadStream for Resuming<'_, S, P, E
                 let bytes = fresh.next(len).await?;
                 Ok((fresh, bytes))
             };
-            let (open, bytes) = piece(core, self.open.take(), len, reopen).await?;
-            self.open = Some(open);
-            let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            self.offset = offset.saturating_add(read);
-            Ok(bytes)
-        })
-    }
-}
-
-/// [`Resuming`] for a held stream ([`ObjectStore::hold_stream`]): it holds the store's core,
-/// so it borrows nothing, and a failed piece is asked again of a new held stream.
-struct Holding<S, P, E> {
-    core: Arc<Core<S, P, E>>,
-    key: FileKey,
-    offset: u64,
-    open: Option<Box<dyn ReadStream>>,
-}
-
-impl<S: ObjectStore, P: Sleeper, E: Entropy> ReadStream for Holding<S, P, E> {
-    fn next(&mut self, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
-        Box::pin(async move {
-            let (core, key, offset) = (&*self.core, self.key, self.offset);
-            let reopen = move || async move {
-                // The store held this object once; one that no longer can has lost it.
-                let held = core.inner.hold_stream(key, offset).await?;
-                let mut fresh = held.ok_or(StoreError::NotFound { key })?;
-                let bytes = fresh.next(len).await?;
-                Ok((fresh, bytes))
+            // The open stream, or a new one when there is none, and new ones under the policy
+            // while they fail. A stream that failed is dropped here.
+            let first = match self.open.take() {
+                Some(mut open) => open.next(len).await.map(|bytes| (open, bytes)),
+                None => reopen().await,
             };
-            let (open, bytes) = piece(core, self.open.take(), len, reopen).await?;
+            let (open, bytes) = core.settle(first, reopen, false).await?;
             self.open = Some(open);
             let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             self.offset = offset.saturating_add(read);
             Ok(bytes)
         })
-    }
-}
-
-/// The next piece of a resumed stream: from `open`, or a fresh stream from `reopen` when there
-/// is none, and from fresh ones under the policy while they fail. A stream that failed is
-/// dropped here.
-async fn piece<'a, S, P: Sleeper, E: Entropy, F, Fut>(
-    core: &Core<S, P, E>,
-    open: Option<Box<dyn ReadStream + 'a>>,
-    len: ReadLen,
-    mut reopen: F,
-) -> Result<(Box<dyn ReadStream + 'a>, Vec<u8>), StoreError>
-where
-    F: FnMut() -> Fut + Send,
-    Fut: Future<Output = Result<(Box<dyn ReadStream + 'a>, Vec<u8>), StoreError>> + Send,
-{
-    let first = match open {
-        Some(mut open) => open.next(len).await.map(|bytes| (open, bytes)),
-        None => {
-            Counters::bump(&core.counters.calls);
-            reopen().await
-        }
-    };
-    core.settle(first, reopen, false).await
-}
-
-/// An upload through a [`Retrying`] store: passes writes and the commit
-/// through once, and checks the committed size.
-///
-/// A commit whose stored size differs is reported, never taken as whole, and
-/// nothing is deleted (`crate::publish::settle`, the rule every engine commit
-/// follows); see
-/// [`crate::store::CorruptCause::CommitSizeMismatch`] for what the caller may conclude.
-#[derive(Debug)]
-pub struct RetryingUpload<S: ObjectStore, P, E> {
-    inner: S::Upload,
-    key: FileKey,
-    written: u64,
-    core: Arc<Core<S, P, E>>,
-}
-
-impl<S: ObjectStore, P: Sleeper, E: Entropy> Upload for RetryingUpload<S, P, E> {
-    async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
-        Counters::bump(&self.core.counters.calls);
-        self.inner.write(chunk).await?;
-        let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        self.written = self.written.saturating_add(len);
-        Ok(())
-    }
-
-    async fn write_from(&mut self, chunk: &[u8], again: &dyn Reread) -> Result<(), StoreError> {
-        Counters::bump(&self.core.counters.calls);
-        self.inner.write_from(chunk, again).await?;
-        let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        self.written = self.written.saturating_add(len);
-        Ok(())
-    }
-
-    /// Commits the inner upload and checks the answer against the bytes written.
-    async fn commit(self) -> Result<FileInfo, StoreError> {
-        Counters::bump(&self.core.counters.calls);
-        let info = self.inner.commit().await?;
-        crate::publish::settle(info, self.key, self.written)
-    }
-
-    /// Not a call of its own: it sends nothing, and a part's failure, once the store has sent it
-    /// again as often as it will, is the upload's.
-    async fn flight(&mut self, rest: Rest) -> Result<Flight, StoreError> {
-        self.inner.flight(rest).await
-    }
-
-    async fn abort(self) -> Result<(), StoreError> {
-        Counters::bump(&self.core.counters.calls);
-        self.inner.abort().await
     }
 }
 

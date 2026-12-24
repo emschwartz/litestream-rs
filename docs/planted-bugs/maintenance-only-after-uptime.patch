@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index c2b1e430a..f1a057ebf 100644
+index 68bf01b8c..72beb91a9 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -3038,7 +3038,9 @@ impl Actor {
+@@ -1493,7 +1493,9 @@ impl Actor {
      fn maintain_ready(&self, now: Timestamp) -> bool {
          let maintain = &self.engine.maintain;
-         let turn = self.uploads_idle() || (self.fair_turn() && !maintain.snapshot_waits);
+         let turn = self.uploads_idle() || self.fair_turn();
 +        let up = now.unix_millis().saturating_sub(self.engine.checkpoint.last().unix_millis());
          self.running()
 +            && up >= 30_000

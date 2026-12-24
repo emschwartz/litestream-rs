@@ -2,6 +2,8 @@
 //! link once instead of once per file.
 
 #[cfg(test)]
+mod listing;
+#[cfg(test)]
 mod memory;
 #[cfg(test)]
 mod opens;

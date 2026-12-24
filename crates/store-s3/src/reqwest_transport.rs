@@ -7,7 +7,7 @@
 //!
 //! The futures run on the Tokio runtime that polls the store: the replicator thread's own
 //! (`lsr-replica`), or the application's. A part of an upload is a task spawned on that runtime
-//! ([`Transport::spawn`]); a pause between a part's tries sleeps on its timer.
+//! ([`Transport::spawn`]); a pause between an upload's tries sleeps on its timer.
 //!
 //! The policy: a non-2xx status is a response, nothing is retried, and a body held whole over
 //! `MAX_BODY` is an error. The bounds (D235), each on the runtime's timer:

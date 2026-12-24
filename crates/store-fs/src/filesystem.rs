@@ -87,7 +87,8 @@ impl DirEntryInfo {
 
 /// The filesystem calls [`crate::FsStore`] makes. Each has the meaning of its `std::fs`
 /// namesake, errors included: a caller matches on [`io::ErrorKind`] (`NotFound`,
-/// `AlreadyExists`) exactly as it would on the real call.
+/// `AlreadyExists`), and where one kind covers two answers on the errno, exactly as it would
+/// on the real call.
 pub trait Fs: Clone + Send + Sync + Debug + 'static {
     /// An open file.
     type File: FsFile;
@@ -132,7 +133,8 @@ pub trait Fs: Clone + Send + Sync + Debug + 'static {
     /// is taken.
     ///
     /// # Errors
-    /// As `std::fs::hard_link`; `Unsupported` where the filesystem has no hard links.
+    /// As `std::fs::hard_link`. Where the filesystem has no hard links: `EPERM` on Linux,
+    /// `Unsupported` on macOS and from some drivers.
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Removes the name `path`.

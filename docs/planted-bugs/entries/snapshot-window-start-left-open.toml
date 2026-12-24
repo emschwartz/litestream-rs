@@ -1,0 +1,9 @@
+# A snapshot listed at its window's start is taken as outside it. S3 lists whole seconds, so a
+# snapshot begun in the window's first second is written again at the next commit.
+name = "snapshot-window-start-left-open"
+fix = "claude/snapshot-window-seconds"
+package = "lsr-core"
+tests = [
+    "maintain::tests::a_snapshot_listed_at_its_windows_start_waits_for_the_next_day",
+]
+unaided_miss = "No judge of the simulator counts snapshots a window: the extra one restores as the first does; only the core tests hold the count."
