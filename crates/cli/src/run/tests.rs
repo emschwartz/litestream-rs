@@ -78,14 +78,6 @@ fn bucket_of(staged: &Staged, with_created_at: bool) -> (FakeS3, Vec<FileInfo>) 
     (fake, infos)
 }
 
-/// The files by key, size and time: the origin of a created-at time differs by store.
-fn by_time(files: &[FileInfo]) -> Vec<(lsr_core::FileKey, u64, Option<Timestamp>)> {
-    files
-        .iter()
-        .map(|f| (f.key, f.size, f.created_at().map(|s| s.at())))
-        .collect()
-}
-
 /// The fault layer shared between the store and the test that counts its requests.
 struct Shared(Arc<FaultTransport<FakeS3>>);
 
@@ -101,89 +93,6 @@ impl Transport for Shared {
 
 fn s3_store<T: Transport>(transport: T) -> Remote<T> {
     remote(S3Store::with_transport(config(), creds(), transport, clock()).unwrap())
-}
-
-#[test]
-fn files_over_s3_list_what_the_directory_lists() {
-    for staged in staged_fixtures() {
-        let (fake, infos) = bucket_of(&staged, true);
-        let Done::Files {
-            inventory,
-            created_at_fallbacks,
-            ..
-        } = block_on(files_on_s3(&s3_store(fake), false, true)).unwrap()
-        else {
-            panic!("not files");
-        };
-        assert_eq!(by_time(inventory.files()), by_time(&infos));
-        assert_eq!(created_at_fallbacks, Some(0));
-    }
-}
-
-#[test]
-fn files_over_s3_count_every_created_at_taken_from_last_modified() {
-    let staged = staged_fixtures().remove(0);
-    let (fake, infos) = bucket_of(&staged, false);
-    let Done::Files {
-        created_at_fallbacks,
-        ..
-    } = block_on(files_on_s3(&s3_store(fake), false, true)).unwrap()
-    else {
-        panic!("not files");
-    };
-    assert_eq!(
-        created_at_fallbacks,
-        Some(u64::try_from(infos.len()).unwrap())
-    );
-}
-
-#[test]
-fn files_prints_listed_created_at_without_heads() {
-    let staged = staged_fixtures().remove(0);
-    let (fake, infos) = bucket_of(&staged, true);
-    let wire = Arc::new(FaultTransport::new(fake));
-    let done = block_on(files_on_s3(
-        &s3_store(Shared(Arc::clone(&wire))),
-        false,
-        false,
-    ))
-    .unwrap();
-    let heads = wire
-        .requests()
-        .iter()
-        .filter(|r| r.shape == Some(Shape::Head))
-        .count();
-    assert_eq!(heads, 0);
-    let Done::Files {
-        created_at_fallbacks,
-        ..
-    } = &done
-    else {
-        panic!("not files");
-    };
-    assert_eq!(*created_at_fallbacks, None);
-    let text = crate::render::done(&done);
-    assert_eq!(text.matches("(listed)").count(), infos.len(), "{text}");
-    assert!(!text.contains("LastModified"), "{text}");
-}
-
-#[test]
-fn files_with_created_at_sends_one_head_per_file() {
-    let staged = staged_fixtures().remove(0);
-    let (fake, infos) = bucket_of(&staged, true);
-    let wire = Arc::new(FaultTransport::new(fake));
-    block_on(files_on_s3(
-        &s3_store(Shared(Arc::clone(&wire))),
-        false,
-        true,
-    ))
-    .unwrap();
-    let heads = wire
-        .requests()
-        .iter()
-        .filter(|r| r.shape == Some(Shape::Head))
-        .count();
-    assert_eq!(heads, infos.len());
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,7 +200,7 @@ fn a_403_is_an_environment_error_that_names_no_secret() {
         code: Some("AccessDenied"),
         retry_after: None,
     });
-    let err = block_on(files_on_s3(&s3_store(faults), false, false)).unwrap_err();
+    let err = CliError::from(block_on(Inventory::load(&s3_store(faults))).unwrap_err());
     assert!(matches!(&err, CliError::Inventory(_)), "{err:?}");
     assert_eq!(exit_for_error(&err), Exit::Environment);
     let line = crate::render::error_line(&err);
@@ -364,7 +273,7 @@ fn a_restore_error_with_the_budget_unspent_is_not_renamed() {
     });
     let store = crate::replica::restore_remote(
         S3Store::with_transport(config(), creds(), faults, clock()).unwrap(),
-        crate::replica::RESTORE_LISTING_BUDGET,
+        lsr_replica::RESTORE_LISTING_BUDGET,
     )
     .unwrap();
     let output = staged.output("out.db");
@@ -379,7 +288,7 @@ fn a_restore_error_with_the_budget_unspent_is_not_renamed() {
 #[test]
 fn the_restore_listing_budget_is_two_minutes() {
     assert_eq!(
-        crate::replica::RESTORE_LISTING_BUDGET,
+        lsr_replica::RESTORE_LISTING_BUDGET,
         Duration::from_secs(120)
     );
 }
@@ -411,12 +320,9 @@ fn a_throttled_listing_is_retried() {
         code: Some("SlowDown"),
         retry_after: None,
     });
-    let Done::Files { inventory, .. } =
-        block_on(files_on_s3(&s3_store(faults), false, true)).unwrap()
-    else {
-        panic!("not files");
-    };
-    assert_eq!(by_time(inventory.files()), by_time(&infos));
+    let inventory = block_on(Inventory::load(&s3_store(faults))).unwrap();
+    let keys = |files: &[FileInfo]| files.iter().map(|f| (f.key, f.size)).collect::<Vec<_>>();
+    assert_eq!(keys(inventory.files()), keys(&infos));
 }
 
 /// A dry run reads the exact created-at times an as-of plan needs, as the restore does, and names

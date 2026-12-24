@@ -14,7 +14,7 @@ use lsr_core::conformance::block_on;
 use lsr_core::{FileKey, Level, ObjectStore, Upload, WriteMode};
 use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
 use lsr_replica::{Config, Phase, Replicator, StartError, StopCause, StopOutcome};
-use lsr_replica::{Restore, StartOptions};
+use lsr_replica::{FakeClockHandle, Restore, StartOptions};
 use lsr_store_fs::FsStore;
 
 /// The environment variable that names the meta directory a child holds.
@@ -254,6 +254,80 @@ fn stopped_for_other_writer(health: &lsr_replica::Health) -> bool {
     health.phase == Phase::Stopped(StopCause::OtherWriter)
 }
 
+/// Waits until `replicator` has caught up, puts another writer's file on the replica and waits
+/// for the engine to stop for it.
+fn stop_for_another_writer(
+    site: &Site,
+    replicator: &Replicator,
+    clock: &FakeClockHandle,
+) -> FileKey {
+    let ours = wait(replicator, caught_up)
+        .replicated
+        .map(|(txid, _)| txid)
+        .unwrap();
+    // Well above any id the test commits. `caught_up` can hold while a commit is still
+    // unsynced, so `ours` may trail the engine: an id just past it could be the engine's own
+    // next upload, which replaces the file under the same key, and nothing is left to stop for.
+    let foreign = put_foreign(site, Txid::new(ours.get().saturating_add(100)).unwrap());
+    // An idle engine makes no listing. A commit's upload makes one due, which shows the
+    // file, unless a maintenance listing still owed from the boot shows it first.
+    site.commit(1);
+    clock.advance(Duration::from_secs(1));
+    wait(replicator, |h| {
+        stopped_for_other_writer(h) || h.replicated.map(|(txid, _)| txid) > Some(ours)
+    });
+    clock.advance(Duration::from_secs(600));
+    wait(replicator, stopped_for_other_writer);
+    foreign
+}
+
+/// The defect: a replicator stopped for another writer kept its read transaction, so SQLite
+/// could not restart the WAL, which grew with the application's writes until `lsr` was
+/// restarted or the disk was full. It holds none, after a later turn of its thread too, whose
+/// health reading reads the database again.
+#[test]
+fn a_replicator_stopped_for_another_writer_lets_the_wal_restart() {
+    let site = Site::new();
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        site.store(),
+        StartOptions {
+            config: config(),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    stop_for_another_writer(&site, &replicator, &clock);
+    let wal = site.db.with_file_name("app.db-wal");
+    let commits_then_truncates = || {
+        site.commit(3);
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let busy: i64 = site
+            .app
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "the stopped replicator holds the WAL");
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    };
+    commits_then_truncates();
+    // A command makes the stopped thread take a turn.
+    clock.advance(Duration::from_secs(1));
+    let now = clock.now();
+    replicator.request_snapshot();
+    wait(&replicator, |h| h.reported_at == now);
+    commits_then_truncates();
+    assert!(
+        replicator.health().unreplicated_since.is_some(),
+        "the commits since the stop are not on the replica"
+    );
+    assert_eq!(
+        stopped(&replicator, &clock),
+        StopOutcome::Stopped(StopCause::OtherWriter)
+    );
+}
+
 /// The defect: a restart after a stop for another writer took the other writer's file as
 /// history and snapshotted above it. The stop is recorded in the meta directory, so the
 /// restart stops again and writes nothing; once the operator removes the file, the record
@@ -273,23 +347,7 @@ fn a_stop_for_another_writer_survives_a_restart() {
         },
     )
     .unwrap();
-    let ours = wait(&first, caught_up)
-        .replicated
-        .map(|(txid, _)| txid)
-        .unwrap();
-    // Well above any id this test commits. `caught_up` can hold while a commit is still
-    // unsynced, so `ours` may trail the engine: an id just past it could be the engine's own
-    // next upload, which replaces the file under the same key, and nothing is left to stop for.
-    let foreign = put_foreign(&site, Txid::new(ours.get().saturating_add(100)).unwrap());
-    // An idle engine makes no listing. A commit's upload makes one due, which shows the
-    // file, unless a maintenance listing still owed from the boot shows it first.
-    site.commit(1);
-    clock.advance(Duration::from_secs(1));
-    wait(&first, |h| {
-        stopped_for_other_writer(h) || h.replicated.map(|(txid, _)| txid) > Some(ours)
-    });
-    clock.advance(Duration::from_secs(600));
-    wait(&first, stopped_for_other_writer);
+    let foreign = stop_for_another_writer(&site, &first, &clock);
     assert_eq!(
         stopped(&first, &clock),
         StopOutcome::Stopped(StopCause::OtherWriter)

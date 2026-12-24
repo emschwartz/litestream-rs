@@ -104,7 +104,7 @@ fn missing_credentials_exit_3_and_name_the_variable() {
     ] {
         let run = lsr_with(
             &[
-                "files",
+                "verify",
                 "--replica",
                 "s3://bucket/path",
                 "--endpoint",
@@ -133,7 +133,7 @@ fn credentials_come_from_a_shared_credentials_file() {
     // Past the credentials, the unreachable endpoint is what fails.
     let run = lsr_with(
         &[
-            "files",
+            "verify",
             "--replica",
             "s3://bucket/path",
             "--endpoint",
@@ -148,11 +148,14 @@ fn credentials_come_from_a_shared_credentials_file() {
 
 #[test]
 fn a_bad_replica_url_is_a_usage_error_before_credentials_are_read() {
-    let run = lsr_with(&["files", "--replica", "s3://bucket"], &[]);
+    let run = lsr_with(&["verify", "--replica", "s3://bucket"], &[]);
     assert_eq!((run.code, run.stdout.as_str()), (64, ""));
     // The message says what to write, since Go accepts this URL.
     assert!(run.stderr.contains("`s3://bucket/`"), "{}", run.stderr);
-    let run = lsr_with(&["files", "--replica", "dir", "--region", "eu-west-1"], &[]);
+    let run = lsr_with(
+        &["verify", "--replica", "dir", "--region", "eu-west-1"],
+        &[],
+    );
     assert_eq!(run.code, 64);
 }
 
@@ -162,7 +165,7 @@ fn a_bad_replica_url_is_a_usage_error_before_credentials_are_read() {
 fn a_bare_bucket_replica_reaches_the_endpoint() {
     let run = lsr_with(
         &[
-            "files",
+            "verify",
             "--replica",
             "s3://bucket/",
             "--endpoint",
@@ -179,7 +182,7 @@ fn secret_never_on_stderr_against_an_unreachable_endpoint() {
     // Port 1 on loopback refuses the connection at once.
     let run = lsr_with(
         &[
-            "files",
+            "verify",
             "--replica",
             "s3://bucket/path",
             "--endpoint",
@@ -283,20 +286,23 @@ fn an_empty_bare_bucket_on_a_server_like_minio_is_refused_on_stderr() {
     let dir = tempfile::TempDir::new().expect("dir");
     let out = dir.path().join("out.db");
     let out = out.to_str().expect("utf-8");
-    // A failed `restore` exits 1, as Go's does.
-    for (command, code) in [
-        (&["files"][..], 3),
-        (&["verify"], 3),
-        (&["restore", "-o", out], 1),
-        (&["restore", "-o", out, "-if-replica-exists"], 1),
+    // A failed Go command (`restore`, `ltx`) exits 1, as Go's do.
+    let flags = ["--replica", "s3://bucket/", "--endpoint", &endpoint];
+    let url = format!("s3://bucket/?endpoint={endpoint}");
+    for (args, code) in [
+        ([&["verify"][..], &flags].concat(), 3),
+        (vec!["ltx", "-level", "all", &url], 1),
+        ([&["restore", "-o", out][..], &flags].concat(), 1),
+        (
+            [&["restore", "-o", out, "-if-replica-exists"][..], &flags].concat(),
+            1,
+        ),
     ] {
-        let mut args = command.to_vec();
-        args.extend(["--replica", "s3://bucket/", "--endpoint", &endpoint]);
         let run = lsr_with(&args, &canary_env());
         assert_eq!(
             (run.code, run.stdout.as_str()),
             (code, ""),
-            "{command:?} {}",
+            "{args:?} {}",
             run.stderr
         );
         assert_eq!(
@@ -304,7 +310,7 @@ fn an_empty_bare_bucket_on_a_server_like_minio_is_refused_on_stderr() {
             format!("lsr: listing the replica: {DROPS_SLASH}\n")
         );
         assert_no_canary(&run);
-        assert!(!Path::new(out).exists(), "{command:?}");
+        assert!(!Path::new(out).exists(), "{args:?}");
     }
     server.finish();
 }
@@ -372,18 +378,27 @@ fn refuse(mut stream: TcpStream) {
 fn secret_never_on_stderr_against_a_403() {
     let server = Refuser::start();
     let endpoint = format!("http://{}", server.addr);
-    for command in ["files", "verify"] {
-        let run = lsr_with(
-            &[
-                command,
+    let url = format!("s3://bucket/path?endpoint={endpoint}");
+    for (args, code) in [
+        (
+            vec![
+                "verify",
                 "--replica",
                 "s3://bucket/path",
                 "--endpoint",
                 &endpoint,
             ],
-            &canary_env(),
+            3,
+        ),
+        (vec!["ltx", "-level", "all", &url], 1),
+    ] {
+        let run = lsr_with(&args, &canary_env());
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (code, ""),
+            "{}",
+            run.stderr
         );
-        assert_eq!((run.code, run.stdout.as_str()), (3, ""), "{}", run.stderr);
         assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
         assert!(
             run.stderr.contains("refused: AccessDenied: Access Denied"),

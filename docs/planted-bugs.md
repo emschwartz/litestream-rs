@@ -92,6 +92,7 @@ An entry file's name is its `name` with `.toml` appended; the runner refuses one
 
 Entries that are not in the ledger, each with its reason. A retirement adds a bullet here.
 
+- snapshot-retry-lists-again (retired: a snapshot begins from its own step and keeps no retry to lose, `docs/decisions/D757.md`; snapshot-waits-for-an-empty-step plants the wait that needed one, unproven-snapshot-planned-at-once the listings it saved).
 - short-commit-object-kept, short-commit-object-kept-sim and replace-short-deleted (retired: no commit deletes a short object now, `docs/decisions/D377.md`; short-upload-deleted plants the delete).
 - held-budget-ignored (retired with the 256 MiB cap on the parts a buffered upload holds, `docs/decisions/D309.md`: the parts in flight are the `concurrency` setting whatever the part size; buffered-width-pinned-to-one plants a cut back to one part).
 - databases-scans-dir-entries (retired: `databases` now scans a `dir` entry, D274, so its bug is the behaviour; databases-prints-dir-entries-unscanned plants the opposite).
@@ -129,6 +130,7 @@ Entries that are not in the ledger, each with its reason. A retirement adds a bu
 - failstop-trip-on-degraded-sim and failstop-trip-on-first-failure-sim, retired with the age trip (51c0d33ff, `docs/decisions/D603.md`): that change deleted their patches and the entries of the same names without `-sim`, and left these two aliases behind. `planted-bugs --names` now refuses an entry whose patch is gone.
 - damage-hold-ends-on-an-idle-level, retired when the planner lost its write access to the maintenance state (517507084): `decide` takes `&MaintainState`, so planning a level as idle cannot end a hold over a damaged input. Only `settle_damage`, on what a listing shows, ends one, and `maintain::tests::a_hold_over_a_damaged_input_ends_only_on_what_a_listing_shows` still pins its rules.
 - carried-listing-forgets-an-output, carried-listing-ages-per-hop, carried-listing-decides-a-delete and idle-check-rebooked, retired with the carried listing and the settled flag (`docs/decisions/D614.md`): the code they planted into is gone. level-jumps-to-the-newest-input is retired with them: the carried listing was the only way a pass planned from a listing that knew only the newest file of a level, and the check that the source follows its destination is held by short-pass-plans-past-a-hole and compaction-leaves-a-hole-unchecked.
+- created-at-dropped-beside-a-directory (claude/cli-truth), retired with `lsr files`, the command whose `--created-at` flag it planted into (`docs/decisions/D767.md`).
 - created-at-error-text-doubled (claude/concise-defects), retired with the response parsers it planted into (`docs/decisions/D625.md`): the SDK reads an answer now, and a created-at time that does not parse is `CorruptCause::BadCreatedAt` straight from the object's metadata, whose text lives in lsr-core and names no header. The other plants on the hand-written request layer were re-expressed against the SDK's interceptors and the store's calls.
 
 ## Plants cited by behaviour rows

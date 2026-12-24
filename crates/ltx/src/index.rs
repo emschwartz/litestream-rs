@@ -8,21 +8,12 @@
 //! then the trailer. The streaming decoder checks the index against the
 //! frames it read.
 //!
-//! Reading a file out of order (`PageIndex` and `decode_frame`, where only the
-//! index region and one frame are fetched) yields a page that no checksum
-//! covers: the file checksum spans the whole file. Nothing in production reads
-//! a page that way, so both exist only with the `testing` feature, for the
-//! fuzz targets and the codec's own tests.
+//! Nothing reads one page through the index: the file checksum spans the whole
+//! file, so no checksum would cover a page read that way.
 
 use thiserror::Error;
 
-use crate::{OrderError, TRAILER_LEN};
-
-#[cfg(any(test, feature = "testing"))]
-mod lookup;
-
-#[cfg(any(test, feature = "testing"))]
-pub use lookup::{IndexEntry, PageIndex, decode_frame};
+use crate::TRAILER_LEN;
 
 /// Bytes at the end of a file that locate the index: its size field and the trailer.
 pub const INDEX_TAIL_LEN: usize = 8 + TRAILER_LEN;
@@ -39,25 +30,6 @@ pub enum IndexError {
         /// The varint's value.
         value: u64,
     },
-    /// An entry's page number is out of place.
-    #[error("page index: {0}")]
-    Order(#[from] OrderError),
-    /// An entry's frame starts inside the header or the frame before it.
-    #[error("page {pgno} frame at offset {offset} overlaps what precedes it")]
-    Offset {
-        /// The page number.
-        pgno: u32,
-        /// The frame's offset.
-        offset: u64,
-    },
-    /// An entry's frame length is outside what one page can take.
-    #[error("page {pgno} frame of {size} bytes is impossible at this page size")]
-    FrameSize {
-        /// The page number.
-        pgno: u32,
-        /// The frame length.
-        size: u64,
-    },
     /// The index size field does not match the index.
     #[error("page index size field {found}, index is {expected} bytes")]
     SizeField {
@@ -66,12 +38,6 @@ pub enum IndexError {
         /// The index bytes before it.
         expected: u64,
     },
-    /// The region ends before the index does.
-    #[error("page index truncated")]
-    Truncated,
-    /// Bytes follow the index terminator inside the region.
-    #[error("bytes after the page index terminator")]
-    TrailingBytes,
 }
 
 /// An unsigned LEB128 varint in progress, decoded as Go's `binary.ReadUvarint`.
@@ -108,8 +74,18 @@ pub(crate) fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::lookup::read_uvarint;
     use super::*;
+
+    /// The first varint in `bytes`, or `None` when they end inside it.
+    fn read_uvarint(bytes: impl IntoIterator<Item = u8>) -> Result<Option<u64>, IndexError> {
+        let mut varint = Varint::default();
+        for byte in bytes {
+            if let Some(value) = varint.push(byte)? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
 
     #[test]
     fn varints_match_go() {
@@ -127,30 +103,20 @@ mod tests {
             let mut out = Vec::new();
             put_uvarint(&mut out, value);
             assert_eq!(out, bytes);
-            assert_eq!(read_uvarint(&mut bytes.iter().copied()), Ok(value));
+            assert_eq!(read_uvarint(bytes), Ok(Some(value)));
         }
     }
 
     #[test]
     fn varint_overflow_is_rejected() {
         let eleven = [0xff_u8; 9].into_iter().chain([0x02]);
-        assert_eq!(
-            read_uvarint(&mut eleven.into_iter()),
-            Err(IndexError::Varint)
-        );
+        assert_eq!(read_uvarint(eleven), Err(IndexError::Varint));
         let long = [0x80_u8; 10].into_iter().chain([0x00]);
-        assert_eq!(read_uvarint(&mut long.into_iter()), Err(IndexError::Varint));
+        assert_eq!(read_uvarint(long), Err(IndexError::Varint));
     }
 
     #[test]
     fn non_canonical_varints_decode_as_go_does() {
-        assert_eq!(read_uvarint(&mut [0x80, 0x00].into_iter()), Ok(0));
-    }
-
-    #[test]
-    fn region_len_reads_the_size_field() {
-        let mut tail = [0_u8; INDEX_TAIL_LEN];
-        tail[..8].copy_from_slice(&12_u64.to_be_bytes());
-        assert_eq!(PageIndex::region_len(&tail), 20);
+        assert_eq!(read_uvarint([0x80, 0x00]), Ok(Some(0)));
     }
 }

@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 1af0bc2b8..a75a45343 100644
+index 8b151482f..505ef5087 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -530,7 +530,7 @@ impl Actor {
-         let sliced = match *sliced {
-             Sliced::Snapshot(mut snapshot) => {
+@@ -495,7 +495,7 @@ impl Actor {
                  let sources = (&mut *env.wal, &mut *env.db);
--                let sliced = snapshot.slice::<_, _, R>(sources, budget, false).await;
-+                let sliced = snapshot.slice::<_, _, R>(sources, budget.max(u64::MAX), true).await;
+                 let confirmed = self.engine.reach.confirmed();
+                 let sliced = snapshot
+-                    .slice::<_, _, R>(sources, budget, false, confirmed)
++                    .slice::<_, _, R>(sources, budget.max(u64::MAX), true, confirmed)
+                     .await;
                  let state = &mut self.engine.maintain.state;
                  match sliced {
-                     Ok(None) => Sliced::Snapshot(snapshot),

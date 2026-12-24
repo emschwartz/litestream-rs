@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lsr_core::WriteMode;
 use lsr_core::conformance::{Failure, Harness, block_on};
 use lsr_core::{
-    Again, BoxFuture, Class, Clock, CorruptCause, FileKey, Level, ObjectStore, PageLimit, ReadLen,
-    Reread, StoreError, StoreOp, Upload, classify as classify_error,
+    Again, BoxFuture, Class, Clock, CorruptCause, CreatedAtSource, FileKey, Level, ObjectStore,
+    PageLimit, ReadLen, Reread, StoreError, StoreOp, Upload, classify as classify_error,
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 use lsr_store_s3::{
@@ -626,13 +626,18 @@ pub fn go_created_at_parses(h: &RealHarness) {
         &[(CREATED_AT_HEADER, "2025-01-02T03:04:05.123456789Z")],
     );
     let listing = h.list_all(0, 10);
-    let resolved: Vec<Timestamp> = listing
+    let resolved: Vec<(Timestamp, CreatedAtSource)> = listing
         .files
         .iter()
-        .map(|f| block_on(h.store.created_at(f)).unwrap().at())
+        .map(|f| {
+            let created_at = block_on(h.store.created_at(f)).unwrap();
+            (created_at.at(), created_at.origin())
+        })
         .collect();
-    assert_eq!(resolved, [at("2025-01-02T03:04:05.123Z")]);
-    assert_eq!(h.store.created_at_stats().from_metadata, 1);
+    assert_eq!(
+        resolved,
+        [(at("2025-01-02T03:04:05.123Z"), CreatedAtSource::Metadata)]
+    );
 }
 
 pub fn object_without_metadata_falls_back(h: &RealHarness) {
@@ -643,13 +648,9 @@ pub fn object_without_metadata_falls_back(h: &RealHarness) {
         panic!("one file expected, got {listing:?}");
     };
     let now = WallClock.now().unix_millis();
-    let recorded = block_on(h.store.created_at(file))
-        .unwrap()
-        .at()
-        .unix_millis();
-    assert!(now.abs_diff(recorded) < 600_000);
-    let stats = h.store.created_at_stats();
-    assert_eq!((stats.from_metadata, stats.fell_back), (0, 1));
+    let recorded = block_on(h.store.created_at(file)).unwrap();
+    assert!(now.abs_diff(recorded.at().unix_millis()) < 600_000);
+    assert_eq!(recorded.origin(), CreatedAtSource::Fallback);
 }
 
 pub fn unparseable_created_at_fails_the_reader_not_the_listing(h: &RealHarness) {

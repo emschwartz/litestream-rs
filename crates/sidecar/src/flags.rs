@@ -285,9 +285,10 @@ Arguments:
 \t    Restores the database from the replica if it doesn't exist.
 \t    On first start with no backup, proceeds normally.
 
-SIGINT, SIGTERM and SIGHUP stop replication after a final sync, bounded by
+SIGINT and SIGTERM stop replication after a final sync, bounded by
 shutdown-sync-timeout for all databases together; a second signal cuts it short.
-With -exec the signal goes to the child first, and the drain waits for it.
+With -exec the signal goes to the child first, and the drain waits for it, within
+shutdown-timeout.
 
 The config's addr serves /metrics (Prometheus) and /healthz (JSON) on exactly
 the address given; an empty host is every interface.

@@ -54,7 +54,8 @@ go-checksum-parse = "Go-only: parsing a checksum from its 16-digit hex text, use
 go-cache = "Go-only: an in-memory cache of a file or page Go read before. Rust caches nothing without a measurement (AGENTS.md design rules) and reads what each decision needs."
 go-warn-once = "Go-only: a log warning Go repeats at most once per process when compaction or position calculation passes a gap that a snapshot covers. The Rust library has no logger; it reports through EventSink events (docs/PLAN.md section 3), and verify reports a hole behind the newest snapshot as older history, not a finding (lsr-core::verify::tests::a_hole_behind_the_newest_snapshot_is_older_history_and_the_newest_staged_file_is_fine)."
 go-failed-open = "Go-only: a failed DB.Open must drop the half-built local state it kept (file handle, read transaction, page size). A Rust replicator builds nothing until its meta directory and database open, a database path that is a directory is refused at load (lsr-config::config::map::a_path_entry_that_is_a_directory_is_refused), and a meta directory that cannot be used fails the start (lsr-replica::meta::tests::a_meta_directory_that_cannot_hold_the_lock_file_fails)."
-go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads the index by the size field in exact ranged reads (lsr-ltx::index::tests::region_len_reads_the_size_field; lsr-core::maintain::ends::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
+go-fetch-page-index = "Go-only: Go's FetchPageIndex guesses a tail size, then fetches again at the exact offset when the guess fell short. Rust reads no page through the index: it reads the index as part of the whole file, or only the fixed-size tail past it (lsr-core::maintain::ends::tests::the_reads_are_a_header_and_the_tail_past_the_index), and a size field that lies is refused (lsr-ltx::ltx::errors::index_size_field)."
+go-page-index-map = "Go-only: ltx.Decoder builds a page index map for callers that read pages through it (SetRetainPageIndex drops it). Rust keeps no map and reads no page through the index; the decoder checks each entry against the frame it decoded (lsr-ltx::ltx::errors::index_mismatch)."
 go-doctor = "Go's `litestream doctor` (a diagnosis of the config file and, with its live checks, of the S3 bucket and credentials, and a -fix that rewrites the file) is not a command in v1. `lsr config check` loads the config and refuses what it cannot run, unknown and duplicate keys included (docs/differences-from-go.md); our first listing at boot reports a provider's refusal in the provider's words (D611)."
 go-goroutine = "Go-only: a producer goroutine that an encoder or compaction must join when its consumer fails. The Rust core is sans-IO and reads and writes in one task, so there is no producer to leak."
 go-l9-ladder = "Go's replica and compaction ladder around a level-9 snapshot (upstream #1514, v0.5.21): files below a snapshot are skipped, a file that straddles it is carried up, and a boundary snapshot's staging copy is kept until the next file is uploaded. lsr compacts each level from its own newest file, past a range no lower level holds (lsr-core maintain.rs), and restores by its own planner, so it has no such rules to test; the replica shapes a real v0.5.21 leaves are covered by lsr-compat handover::live::process::lsr_takes_over_a_replica_holding_only_a_level_9_snapshot and ::lsr_takes_over_and_maintains_a_replica_after_a_boundary_snapshot, and by the verify tests over the Go fixtures."
@@ -205,10 +206,10 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestListCommand_Run/TooManyArguments" = { reason = "@control-socket-cli" }
 
 ["litestream/cmd/litestream/ltx_test.go"]
-"TestLTXCommand_Run_EmptyJSONOutput" = { reason = "Rust deliberately differs: `lsr files` on a directory with no LTX files is an environment error, not an empty listing (lsr-cli::cli verify_and_files_refuse_a_directory_without_ltx), so a wrong path is never read as an empty replica. `lsr restore` reads such a path as an empty replica, as Go does." }
-"TestLTXCommand_Run_JSONOutput" = { counterpart = "lsr-cli::cli::cli::files_json_agrees_with_the_inventory_and_text_lists_the_same" }
+"TestLTXCommand_Run_EmptyJSONOutput" = { counterpart = "lsr-cli::cli::cli::a_directory_without_ltx_is_refused_by_verify_and_empty_to_ltx" }
+"TestLTXCommand_Run_JSONOutput" = { counterpart = "lsr-cli::cli::cli::ltx_level_all_lists_every_file_the_inventory_holds" }
 "TestLTXCommand_UsageOmitsReplicaFlag" = { counterpart = "lsr-cli::bin/lsr::args::tests::help_documents_every_flag_command_and_exit_code" }
-"TestLevelVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::tests::files_takes_replica_and_json" }
+"TestLevelVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::inspect::tests::levels_as_go_reads_them" }
 "TestLevelVarString" = { reason = "Go-only: the String method of the -level flag type in Go's CLI." }
 "TestTXIDVarParsing" = { counterpart = "lsr-cli::bin/lsr::args::tests::txid_as_go_reads_it" }
 "TestTXIDVarString" = { counterpart = "lsr-ltx::ids::tests::display_is_the_object_key_form" }
@@ -227,7 +228,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReplicateCommandUsageMentionsControlSocketConfig" = { reason = "@control-socket-server" }
 "TestReplicateShutdown" = { counterpart = ["lsr-cli::cli::daemon::two_databases_from_one_config_drain_on_sigterm_and_restore", "lsr-cli::cli::daemon::a_second_signal_cuts_the_drain", "lsr-cli::cli::sidecar::a_signal_is_forwarded_and_the_drain_waits_for_the_child", "lsr-cli::cli::sidecar::a_child_that_ignores_the_signal_is_killed_at_the_deadline", "lsr-cli::cli::sidecar::a_child_dying_by_a_signal_is_clean_in_a_shutdown_and_exits_1_outside_one", "lsr-cli::cli::sidecar::a_child_failing_after_the_forwarded_signal_exits_1"] }
 "TestShutdownExecHelper" = { counterpart = ["lsr-cli::cli::sidecar::exec_child", "lsr-cli::cli::sidecar::the_child_runs_after_the_read_lock_and_its_exit_drains_then_exits_0_or_1_as_go"] }
-"TestShutdownTimeoutConfig" = { reason = "`shutdown-timeout` has no effect in v1, which bounds shutdown by `shutdown-sync-timeout` alone: any value is accepted with one warning (lsr-config::config::classes::no_effect_knobs_warn_once_each), and the deadline is lsr-config::config::map::shutdown_sync_timeout_is_the_drain_grace_and_the_shared_deadline." }
+"TestShutdownTimeoutConfig" = { counterpart = "lsr-config::config::map::shutdown_timeout_is_read_as_go_reads_it" }
 "TestReplicateCLI_StartupLogNoDuplicateLevelKey" = { counterpart = "lsr-sidecar::logging::tests::no_line_repeats_a_key" }
 
 ["litestream/cmd/litestream/main_test.go"]
@@ -1092,7 +1093,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestNewRestoreDecoder" = { reason = "Go-only: restore's decoder options (page-index retention off to save memory). Rust's decoder has one mode and checks the index against every frame (lsr-ltx::ltx errors::index_mismatch)." }
 "TestNewRestoreDecoder/DefaultDecoderRetainsPageIndex" = { reason = "Go-only: the decoder's retention option; see TestNewRestoreDecoder." }
 "TestNewRestoreDecoder/DoesNotRetainPageIndex" = { reason = "Go-only: the decoder's retention option; see TestNewRestoreDecoder." }
-"TestNewRestoreDecoder/StillValidatesCorruptPageIndex" = { counterpart = "lsr-ltx::ltx::errors::page_index_errors" }
+"TestNewRestoreDecoder/StillValidatesCorruptPageIndex" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestNewRestoreDecoder/StillValidatesIndexStructure" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestNewRestoreDecoder/StillValidatesPostApplyChecksum" = { counterpart = "lsr-ltx::ltx::errors::post_apply_mismatch" }
 "TestReplica_ApplyLTXFile_VerifiesChecksumOnClose" = { reason = "@restore-follow" }
@@ -1925,22 +1926,22 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestCompactor_Spill/OutputIdenticalWithSpill" = { reason = "@go-ltx-spill" }
 
 ["ltx/decoder_index_test.go"]
-"TestDecoder_PageIndexRetention" = { counterpart = "lsr-ltx::ltx::fixtures::page_index_reads_every_page_out_of_order" }
-"TestDecoder_PageIndexRetention/Discarded" = { reason = "Go-only option: ltx.Decoder.SetRetainPageIndex(false), which drops the decoded index to save memory. Rust's decoder never keeps an index map; it checks each index entry against the frame it decoded (lsr-ltx::ltx errors::decode_frame_checks_the_entry_and_clears_out_on_error)." }
-"TestDecoder_PageIndexRetention/RetainedByDefault" = { counterpart = "lsr-ltx::ltx::fixtures::page_index_reads_every_page_out_of_order" }
-"TestDecoder_PageIndexRetention/SameChecksumEitherWay" = { reason = "Go-only option: SetRetainPageIndex has no Rust counterpart (see Discarded); the decoder has one mode." }
+"TestDecoder_PageIndexRetention" = { reason = "@go-page-index-map" }
+"TestDecoder_PageIndexRetention/Discarded" = { reason = "@go-page-index-map" }
+"TestDecoder_PageIndexRetention/RetainedByDefault" = { reason = "@go-page-index-map" }
+"TestDecoder_PageIndexRetention/SameChecksumEitherWay" = { reason = "@go-page-index-map" }
 "TestDecoder_PageIndexStreamValidation" = { counterpart = "lsr-ltx::ltx::errors::index_size_field" }
 "TestDecoder_PageIndexStreamValidation/SizeMismatch" = { counterpart = "lsr-ltx::ltx::errors::index_size_field" }
-"TestDecoder_PageIndexStreamValidation/TrailingGarbage" = { counterpart = "lsr-ltx::ltx::errors::page_index_errors" }
+"TestDecoder_PageIndexStreamValidation/TrailingGarbage" = { counterpart = "lsr-ltx::ltx::errors::trailing_bytes" }
 "TestDecoder_PageIndexStreamValidation/Truncated" = { counterpart = "lsr-ltx::ltx::errors::truncated_in_every_section" }
 "TestDecoder_PageIndexStructure" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
-"TestDecoder_PageIndexStructure/BeyondCommitRejected" = { counterpart = "lsr-ltx::ltx::errors::page_index_errors" }
+"TestDecoder_PageIndexStructure/BeyondCommitRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestDecoder_PageIndexStructure/DeletionFile" = { counterpart = "lsr-ltx::encoder::tests::commit_zero_file_decodes_to_a_verified_empty_file" }
-"TestDecoder_PageIndexStructure/ExportedDecodePageIndexValidates" = { counterpart = "lsr-ltx::ltx::errors::page_index_errors" }
+"TestDecoder_PageIndexStructure/ExportedDecodePageIndexValidates" = { reason = "Go-only: the exported DecodePageIndex decodes an index apart from its file. Rust reads an index only as part of its file, where entries out of order are refused (lsr-ltx::ltx::errors::index_mismatch)." }
 "TestDecoder_PageIndexStructure/MissingEntryRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestDecoder_PageIndexStructure/NoChecksumSnapshot" = { counterpart = "lsr-ltx::ltx::fixtures::go_fixtures_decode_to_what_go_read" }
-"TestDecoder_PageIndexStructure/OverflowRejected" = { counterpart = "lsr-ltx::ltx::errors::page_index_rejects_offset_past_i64_max" }
-"TestDecoder_PageIndexStructure/OverlapRejected" = { counterpart = "lsr-ltx::ltx::errors::page_index_errors" }
+"TestDecoder_PageIndexStructure/OverflowRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
+"TestDecoder_PageIndexStructure/OverlapRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestDecoder_PageIndexStructure/PhantomEntryRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
 "TestDecoder_PageIndexStructure/RebuiltIndexStillVerifies" = { counterpart = "lsr-ltx::ltx::errors::hand_built_files_decode" }
 "TestDecoder_PageIndexStructure/RenamedEntryRejected" = { counterpart = "lsr-ltx::ltx::errors::index_mismatch" }
@@ -1957,7 +1958,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestDecoder_Decode_CommitZero" = { counterpart = "lsr-ltx::encoder::tests::commit_zero_file_decodes_to_a_verified_empty_file" }
 
 ["ltx/encoder_golden_test.go"]
-"TestEncoder_PageIndexChunkBoundaries" = { counterpart = ["lsr-ltx::encoder::tests::bytes_drained_between_pages_reassemble_into_the_same_verified_file", "lsr-ltx::ltx::fixtures::page_index_reads_every_page_out_of_order"] }
+"TestEncoder_PageIndexChunkBoundaries" = { counterpart = "lsr-ltx::encoder::tests::bytes_drained_between_pages_reassemble_into_the_same_verified_file" }
 "TestEncoder_PageIndexGolden" = { counterpart = ["lsr-ltx::index::tests::varints_match_go", "lsr-compat::compat::matrix::reencoding_keeps_every_header_and_page"] }
 "TestEncoder_PageIndexGolden/Snapshot" = { counterpart = "lsr-ltx::ltx::fixtures::re_encoded_fixtures_decode_to_the_same_pages" }
 "TestEncoder_PageIndexGolden/SparseNonSnapshot" = { counterpart = "lsr-compat::compat::pinned::go_verifies_every_file_rust_encoded" }

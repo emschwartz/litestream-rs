@@ -55,8 +55,9 @@ pub(crate) struct State {
     pub(crate) tick_began: Option<Timestamp>,
     /// What is not on the replica, as of the last tick.
     pub(crate) left: Unfinished,
-    /// A stop was asked for, so a `start` on the same file may wait for this one.
-    pub(crate) stopping: bool,
+    /// The earliest deadline a stop was asked with, when one was: every wait for the stop ends
+    /// by it, and a `start` on the same file may wait for this replicator.
+    pub(crate) stop_by: Option<Timestamp>,
 }
 
 /// The commands waiting for the thread.
@@ -88,6 +89,9 @@ pub(crate) struct Shared {
     /// suppress redundant unparks until this clock timestamp (unix millis); `i64::MIN` when
     /// wakes are not suppressed.
     pub(crate) coalesce_until: AtomicI64,
+    /// Listings of staging this thread made to count what a stop would leave.
+    #[cfg(test)]
+    pub(crate) staged_listings: AtomicUsize,
     pid: u32,
     state: Mutex<State>,
     changed: Condvar,
@@ -122,6 +126,8 @@ impl Shared {
             writes_held: WritesHeld::new(),
             connections: OpenConnections::new(),
             coalesce_until: AtomicI64::new(i64::MIN),
+            #[cfg(test)]
+            staged_listings: AtomicUsize::new(0),
             pid: std::process::id(),
             state: Mutex::new(State {
                 health: Health::new(now),
@@ -134,7 +140,7 @@ impl Shared {
                     unsynced_wal_bytes: Some(0),
                     staged_not_uploaded: None,
                 },
-                stopping: false,
+                stop_by: None,
             }),
             changed: Condvar::new(),
             commands: Mutex::new(Commands::default()),
@@ -169,7 +175,9 @@ impl Shared {
     }
 
     fn ask_stop(&self, deadline: Timestamp) {
-        self.update(|state| state.stopping = true);
+        self.update(|state| {
+            state.stop_by = Some(state.stop_by.map_or(deadline, |was| was.min(deadline)));
+        });
         self.command(|commands| {
             let earlier = commands.stop.map_or(deadline, |was| was.min(deadline));
             commands.stop = Some(earlier);
@@ -294,7 +302,7 @@ fn register(shared: &Arc<Shared>) -> Result<(), StartError> {
                 Some(previous) => Arc::clone(previous),
             }
         };
-        if !lock(&previous.state).stopping {
+        if lock(&previous.state).stop_by.is_none() {
             return Err(StartError::AlreadyReplicated);
         }
         let deadline = later(previous.clock.now(), previous.grace);
@@ -533,8 +541,10 @@ impl Replicator {
         self.shared.wait_for_health(deadline, done)
     }
 
-    /// Stops after syncing and uploading everything committed. The deadline is the earlier of
-    /// this call's and any earlier stop's, so a second stop with a zero wait shortens a drain.
+    /// Stops after syncing and uploading everything committed when the drain begins; commits
+    /// made while it runs are left for the next start. The deadline is the earlier of
+    /// this call's and any earlier stop's, so a second stop with a zero wait shortens a drain,
+    /// and ends the earlier call's wait with it.
     /// The future needs no runtime: `.await` it or call [`StopFuture::wait`]. It resolves at the
     /// deadline on the caller's side even if the thread is still inside a request (which can
     /// take up to that request's own deadline); the thread then finishes in the background.
@@ -571,7 +581,7 @@ impl Replicator {
         self.shared.command(|commands| commands.snapshot = true);
     }
 
-    /// Makes the next stop end with a retention pass once everything committed is uploaded, as
+    /// Makes the next stop end with a retention pass once what the drain owes is uploaded, as
     /// Go's `replicate -once -enforce-retention` does: the daemon's retention rules with level-0
     /// deletion off, until nothing more is to be deleted. [`Health::final_retention`] says how it
     /// ended. Ask before calling [`Replicator::stop`].
@@ -710,6 +720,8 @@ fn stop_answer(state: &State, died: bool, now: Timestamp, deadline: Timestamp) -
     if died {
         return Some(Answer::Ended(StopOutcome::Gone(Gone::ThreadDied)));
     }
+    // A later, shorter stop ends this wait too: the thread may never get to see it.
+    let deadline = state.stop_by.map_or(deadline, |by| by.min(deadline));
     // Only a tick that began before the deadline and is still running is cut off: the thread
     // is inside a request. One that began at or after it does no store I/O and ends at once.
     let stuck = state.tick_began.is_some_and(|began| began < deadline);
@@ -920,7 +932,7 @@ mod tests {
                 unsynced_wal_bytes: Some(7),
                 staged_not_uploaded: Some(2),
             },
-            stopping: true,
+            stop_by: None,
         }
     }
 
@@ -955,6 +967,55 @@ mod tests {
             forked.stop(Duration::from_secs(60)).wait().outcome,
             StopOutcome::Gone(Gone::Forked)
         );
+    }
+
+    /// The defect: every tick of an engine that had not booted listed the staging directory to
+    /// count what a stop would leave, though no stop had been asked for. After an outage it
+    /// holds tens of thousands of files. A stop's report shows the count, so from a stop on the
+    /// ticks list it.
+    #[test]
+    fn an_engine_that_has_not_booted_lists_staging_only_once_a_stop_is_asked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("app.db");
+        let app = rusqlite::Connection::open(&db).unwrap();
+        app.query_row("PRAGMA journal_mode = wal", [], |_row| Ok(()))
+            .unwrap();
+        app.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        // A file where the replica's directory should be: every listing fails, so no boot does.
+        let replica = dir.path().join("replica");
+        std::fs::write(&replica, b"").unwrap();
+        let (runtime, clock) = Runtime::fake(at(1_700_000_000_000), 7);
+        let replicator = Replicator::start(
+            &db,
+            Arc::new(lsr_store_fs::FsStore::new(&replica)),
+            StartOptions {
+                runtime: Some(runtime),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..20 {
+            clock.advance(Duration::from_secs(1));
+            let now = clock.now();
+            let parked = |_: &Health| clock.seen_by_park() == Some(now);
+            assert!(
+                replicator
+                    .wait_until(Duration::from_secs(600), parked)
+                    .is_some()
+            );
+        }
+        let health = replicator.health();
+        assert_eq!(health.phase, Phase::Booting);
+        assert!(health.counters.ticks > 10, "{health:?}");
+        let listed = || replicator.shared.staged_listings.load(Ordering::Relaxed);
+        assert_eq!(listed(), 0);
+        let outcome = replicator.stop(Duration::ZERO).wait().outcome;
+        assert!(
+            matches!(outcome, StopOutcome::DeadlineReached(_)),
+            "{outcome:?}"
+        );
+        assert!(listed() > 0);
     }
 
     /// A predicate may read the handle: it runs with no lock held, so `health()` inside it
