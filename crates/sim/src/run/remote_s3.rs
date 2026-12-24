@@ -592,7 +592,7 @@ impl Runner {
         // the request each fault met.
         // With it, whether that upload told the engine of its answers since.
         let landing = self.w.remote_s3.as_ref().and_then(|s3| s3.landing());
-        let refused: Vec<(CarriedPart, bool)> = (new.iter().zip(new_paths).enumerate())
+        let parts_told: Vec<(CarriedPart, bool)> = (new.iter().zip(new_paths).enumerate())
             .filter(|(_, (fault, _))| {
                 fault.on() == Shape::UploadPart && crate::remote::refuses(fault)
             })
@@ -602,8 +602,8 @@ impl Runner {
                 (CarriedPart { path: path.clone() }, told)
             })
             .collect();
-        let unpolled = unseen_by_an_idle_tick(&refused);
-        let refused_parts = refused.into_iter().map(|(part, _)| part).collect();
+        let unpolled = unseen_by_an_idle_tick(&parts_told);
+        let refused_parts = parts_told.into_iter().map(|(part, _)| part).collect();
         let refusals = denials.len().saturating_add(usize::from(deletes_refused));
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
