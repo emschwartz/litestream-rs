@@ -277,8 +277,10 @@ fn redeployed_over_a_large_file(local: u32) -> (Rig, u64) {
     rig.wal.append_tx(&pages, nz(2_400));
     rig.settle(&mut actor, T0 + 1);
     let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
-    let walked = ONE_READ + 1..=crate::identity::COUNTER_FILE_BYTES;
-    assert!(walked.contains(&size), "{size}");
+    assert!(
+        size > ONE_READ && size <= crate::identity::COUNTER_FILE_BYTES,
+        "{size}"
+    );
     for (n, page) in &pages {
         rig.db.write_page(*n, page);
     }

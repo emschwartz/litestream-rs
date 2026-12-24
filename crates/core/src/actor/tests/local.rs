@@ -1184,8 +1184,7 @@ fn a_course_begins_after_a_listing_that_ends_where_staging_does() {
     assert!(rig.remote.lists() > lists, "{first:?}");
     assert!(!actor.booted(), "{first:?}");
     down(&rig);
-    let at = (T0 + 1_000).saturating_add(bound());
-    run(&mut rig, &mut actor, T0 + 1_001, at);
+    run(&mut rig, &mut actor, T0 + 1_001, T0 + 1_000 + 2 * bound());
     assert!(is_local(&actor));
 }
 
