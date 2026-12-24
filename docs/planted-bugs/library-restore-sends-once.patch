@@ -1,0 +1,13 @@
+diff --git a/crates/replica/src/restore.rs b/crates/replica/src/restore.rs
+index a9ce2990e..7758e1d7c 100644
+--- a/crates/replica/src/restore.rs
++++ b/crates/replica/src/restore.rs
+@@ -119,7 +119,7 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
+ /// The database alone, into a directory that exists. A failure leaves no scratch file.
+ fn publish(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
+     let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
+-    let store = retried_for_restore(Erased(store), RESTORE_LISTING_BUDGET);
++    let store = Erased(store);
+     Ok(block_on_with(|| async {
+         lsr_core::restore_with(&store, how.target, how.options, sink).await
+     })
