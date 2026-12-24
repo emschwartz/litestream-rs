@@ -1089,7 +1089,7 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use lsr_core::conformance::block_on;
-    use lsr_core::{ObjectStore, Upload, WriteMode};
+    use lsr_core::{ObjectStore, StoreError, Upload, WriteMode};
 
     use super::*;
     use crate::testkit::fkey;
@@ -1107,6 +1107,15 @@ mod tests {
             answered_seq,
             bytes: 100,
         }
+    }
+
+    /// Commits `upload`, which the store must refuse for its create-only condition.
+    fn assert_refused(upload: impl Upload) {
+        let refused = block_on(upload.commit()).unwrap_err();
+        assert!(
+            matches!(refused, StoreError::CreateOnlyUnsupported { .. }),
+            "{refused:?}"
+        );
     }
 
     /// The ids [`unforeseen`] gives, each with whether it is the process's first.
@@ -1191,13 +1200,13 @@ mod tests {
         };
         let merged = begin(&runner, fkey(1, 1, 2));
         let sent = begin(&runner, staged(3));
-        assert!(block_on(merged.commit()).is_err());
+        assert_refused(merged);
         assert_eq!(runner.newest_refusal_unforeseen(), Some(true));
         let after = begin(&runner, staged(4));
-        assert!(block_on(sent.commit()).is_err());
+        assert_refused(sent);
         let in_flight = runner.newest_refusal_unforeseen();
         assert_eq!(in_flight, Some(false));
-        assert!(block_on(after.commit()).is_err());
+        assert_refused(after);
         let foreseen = runner.newest_refusal_unforeseen();
         assert_eq!(foreseen, None, "begun after the first answer");
 
