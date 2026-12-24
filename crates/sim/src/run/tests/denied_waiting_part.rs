@@ -139,3 +139,34 @@ fn an_idle_tick_that_polled_the_refused_part_owes_the_report() {
         Err(Violation::DenialMisreported { .. })
     ));
 }
+
+/// The live engine lands its own refused part when it asks, and reports the refusal in that tick:
+/// an engine that drops the answer ends the tick idle and fails there.
+#[test]
+fn a_refusal_met_at_a_poll_is_reported_in_that_tick() {
+    let mut runner = waiting_on_a_level_zero_part();
+    let denied = HttpFault::Denied(HttpShape::UploadPart, DenialCode::NoSuchBucket);
+    apply(&mut runner, &Op::HttpFault(denied));
+    apply(&mut runner, &Op::Parts(PartsOp::BySeed));
+    // A question may land nothing, never twice running.
+    for _ in 0..10 {
+        apply(&mut runner, &Op::Tick);
+        if runner
+            .w
+            .remote_raw
+            .wire()
+            .is_some_and(|wire| !wire.fired().is_empty())
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        runner.report.reach.get("http_fault.denial_reported"),
+        1,
+        "{:#?}",
+        runner.report.trace
+    );
+    runner
+        .finish()
+        .unwrap_or_else(|violation| panic!("{violation}"));
+}

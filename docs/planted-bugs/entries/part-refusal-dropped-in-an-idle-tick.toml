@@ -1,0 +1,9 @@
+# An upload asked about its parts is told that one was refused; the engine drops the answer, reports
+# nothing and goes on to its other work, so the tick ends idle (docs/decisions/D780.md).
+name = "part-refusal-dropped-in-an-idle-tick"
+fix = "claude/refused-unreported-seed"
+package = "lsr-sim"
+tests = [
+    "run::tests::denied_waiting_part::a_refusal_met_at_a_poll_is_reported_in_that_tick",
+]
+unaided = 300
