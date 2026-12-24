@@ -3,6 +3,7 @@
 
 use super::local::run;
 use super::*;
+use crate::RestoreError;
 use crate::identity::counter::build::{counter_page, empty_schema_page, schema_page};
 use crate::store::WriteMode;
 
@@ -494,52 +495,171 @@ fn damage_halfway(rig: &Rig, key: &FileKey) {
     super::second_writer::put_whole(&rig.remote.inner, key, &bytes);
 }
 
-/// Restores the latest state.
-fn latest(rig: &Rig) -> Result<MemSink, crate::restore::RestoreError> {
+/// Transaction 4 waits in staging, whose copy of 3, the replica's newest file, does not verify.
+/// The copy of 2 does.
+fn pending_above_a_torn_copy() -> Rig {
+    let (mut rig, mut actor) = caught_up();
+    for n in 2..=3 {
+        commit_and_settle(&mut rig, &mut actor, n, T0 + 1);
+    }
+    stage_held(&mut rig, &mut actor, &[4], T0 + 1);
+    tear(&rig, 3, flipped);
+    assert_eq!(staged(&rig), [2, 3, 4]);
+    rig
+}
+
+/// As [`pending_above_a_missing_copy`] one transaction on, with a level-1 file that ends at 2:
+/// right below 3, the replica's newest file, whose staged copy is gone.
+fn pending_above_level_one() -> Rig {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    // A start lists at once, and an empty level 1 waits for no window.
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0 + 2);
+    assert_eq!(level_one_max(&rig), Some(2));
+    commit_and_settle(&mut rig, &mut actor, 3, T0 + 3);
+    stage_held(&mut rig, &mut actor, &[4], T0 + 3);
+    let copies: Vec<_> = staged(&rig)
+        .into_iter()
+        .filter(|n| *n < 4)
+        .map(|n| FileKey::staged(Txid::new(n).unwrap()))
+        .collect();
+    block_on(rig.staging.inner.delete(&copies)).unwrap();
+    assert_eq!(staged(&rig), [4]);
+    assert_eq!(ranges(&rig.remote).last(), Some(&(3, 3)));
+    assert_eq!(level_one_max(&rig), Some(2));
+    rig
+}
+
+fn restored_to(rig: &Rig, target: RestoreTarget) -> Result<MemSink, RestoreError> {
     let sink = MemSink::new();
-    let target = RestoreTarget::Latest;
     block_on(restore(&rig.remote.inner, target, sink.clone())).map(|_| sink)
+}
+
+/// Asserts that a restore to each transaction from `key`'s to `through` is refused, naming
+/// `key`: never a wrong state, never a shorter one.
+fn refused_for(rig: &Rig, key: FileKey, through: u64) {
+    let from = key.range().max().get();
+    assert!(from <= through, "no transaction from {from} to {through}");
+    for n in from..=through {
+        let target = RestoreTarget::Txid(Txid::new(n).unwrap());
+        let Err(RestoreError::File { key: refused, .. }) = restored_to(rig, target) else {
+            panic!("the restore to transaction {n} was not refused for a file");
+        };
+        assert_eq!(refused, key, "the restore to transaction {n}");
+    }
+}
+
+/// What the tasks report.
+fn reported(actor: &Actor) -> Vec<(Task, DegradedCause)> {
+    let cause = |task| actor.degraded(task).map(|degraded| (task, degraded.cause));
+    TASKS.into_iter().filter_map(cause).collect()
 }
 
 /// Starts over a replica whose newest file, `key`, is damaged where the start does not read it
 /// (docs/decisions/D766.md). The start goes on: every commit reaches the replica, and the tasks
-/// report no more than `reports`. A restore of the latest state is refused, naming the file, never
-/// wrong. The next level-9 snapshot, within a day, makes it work again and ends the report, with no
-/// operator.
-fn a_start_passes_over_damage(mut rig: Rig, key: FileKey, reports: &[(Task, DegradedCause)]) {
+/// report no more than `before`. A restore of the latest state is refused, naming the file, never
+/// wrong. The next level-9 snapshot, within a day, makes it work again with no operator, and the
+/// tasks then report `after`. A restore to a transaction from the damaged one up to that snapshot
+/// stays refused.
+fn a_start_passes_over_damage(
+    mut rig: Rig,
+    key: FileKey,
+    before: &[(Task, DegradedCause)],
+    after: &[(Task, DegradedCause)],
+) -> (Rig, Actor) {
     damage_halfway(&rig, &key);
-    let reported = |actor: &Actor| -> Vec<(Task, DegradedCause)> {
-        let cause = |task| actor.degraded(task).map(|degraded| (task, degraded.cause));
-        TASKS.into_iter().filter_map(cause).collect()
-    };
 
     let mut actor = Actor::new(cfg());
     no_stop(&run(&mut rig, &mut actor, T0 + 1_000, T0 + 30_000));
     rig.commit(40);
     no_stop(&run(&mut rig, &mut actor, T0 + 30_001, T0 + 60_000));
-    let sent = ranges(&rig.remote).last().map(|(_, newest)| *newest);
-    assert_eq!(staged(&rig).last().copied(), sent);
-    assert_eq!(reported(&actor), reports);
-    let Err(crate::restore::RestoreError::File { key: refused, .. }) = latest(&rig) else {
-        panic!("the restore of the latest state was not refused for a file");
-    };
-    assert_eq!(refused, key);
+    let (_, sent) = *ranges(&rig.remote).last().unwrap();
+    assert_eq!(staged(&rig).last().copied(), Some(sent));
+    assert_eq!(reported(&actor), before);
+    refused_for(&rig, key, sent);
+    let latest = restored_to(&rig, RestoreTarget::Latest).map(|_| ());
+    assert!(
+        matches!(&latest, Err(RestoreError::File { key: refused, .. }) if *refused == key),
+        "{latest:?}"
+    );
 
     no_stop(&run(&mut rig, &mut actor, T0 + 86_000_000, T0 + 86_400_000));
     assert_eq!(restored(&rig), 40);
-    assert_eq!(reported(&actor), []);
+    assert_eq!(reported(&actor), after);
+    let snapshot = snapshot_ends(&rig).last().copied().unwrap();
+    refused_for(&rig, key, snapshot.saturating_sub(1));
+    (rig, actor)
+}
+
+/// The last transaction of each level-9 snapshot on the replica.
+fn snapshot_ends(rig: &Rig) -> Vec<u64> {
+    Rig::files(&rig.remote, Level::SNAPSHOT)
+        .iter()
+        .map(|info| info.key.range().max().get())
+        .collect()
 }
 
 /// A later transaction's file: the first level-1 merge reads it, so maintenance reports it until
-/// the snapshot.
+/// the snapshot. Level 1 holds nothing, so it then starts above the snapshot.
 #[test]
 fn a_start_goes_on_past_damage_it_does_not_read_and_maintenance_reports_it() {
     let reports = [(Task::Maintenance, DegradedCause::RemoteCorrupt)];
     let two = newest_staged_file_key();
-    a_start_passes_over_damage(pending_above_a_missing_copy(), two, &reports);
+    a_start_passes_over_damage(pending_above_a_missing_copy(), two, &reports, &[]);
     let (rig, _, _) = wiped_over_a_large_file();
     rig.wal.force_restart();
-    a_start_passes_over_damage(rig, two, &reports);
+    a_start_passes_over_damage(rig, two, &reports, &[]);
+}
+
+/// The staged copy of the damaged file is there and does not verify. The start drops it with the
+/// files after it, reads no more of the replica's file than its end, and takes a copy of the
+/// database above it. What follows is the same as with no copy at all.
+#[test]
+fn a_start_goes_on_past_damage_under_a_torn_staged_copy() {
+    let reports = [(Task::Maintenance, DegradedCause::RemoteCorrupt)];
+    let three = FileKey::staged(Txid::new(3).unwrap());
+    a_start_passes_over_damage(pending_above_a_torn_copy(), three, &reports, &[]);
+}
+
+/// Level 1 ends right below the damaged file, so its next merge starts at that file whatever
+/// snapshots come after. A snapshot heals the restore of the latest state and nothing else: the
+/// report stays, level 1 gains nothing and retention keeps the file, two days on and a retained
+/// snapshot above it, until an operator removes it.
+#[test]
+fn damage_right_above_level_one_is_reported_until_an_operator_removes_the_file() {
+    let reports = [(Task::Maintenance, DegradedCause::RemoteCorrupt)];
+    let three = FileKey::staged(Txid::new(3).unwrap());
+    let rig = pending_above_level_one();
+    let (mut rig, mut actor) = a_start_passes_over_damage(rig, three, &reports, &reports);
+    assert_eq!(level_one_max(&rig), Some(2));
+    assert_eq!(snapshot_ends(&rig), [1, 5]);
+
+    rig.commit(41);
+    no_stop(&run(
+        &mut rig,
+        &mut actor,
+        T0 + 172_800_000,
+        T0 + 173_000_000,
+    ));
+    // Retention ran: it deleted the snapshot of the day before. The first one is part of the
+    // restore point it keeps while a task is degraded.
+    assert_eq!(snapshot_ends(&rig), [1, 6]);
+    assert_eq!(restored(&rig), 41);
+    assert_eq!(reported(&actor), reports);
+    assert_eq!(level_one_max(&rig), Some(2));
+    assert!(ranges(&rig.remote).contains(&(3, 3)));
+
+    block_on(rig.remote.inner.delete(&[three])).unwrap();
+    no_stop(&run(
+        &mut rig,
+        &mut actor,
+        T0 + 173_000_001,
+        T0 + 173_060_000,
+    ));
+    assert_eq!(reported(&actor), []);
+    assert_eq!(level_one_max(&rig), Some(6));
+    assert_eq!(restored(&rig), 41);
 }
 
 /// The replica's first snapshot, the only file it holds: no merge reads it, so nothing reports it,
@@ -550,7 +670,7 @@ fn a_start_goes_on_past_damage_in_the_first_snapshot_and_nothing_reports_it() {
     let (mut rig, mut actor) = caught_up();
     stage_held(&mut rig, &mut actor, &[2], T0 + 1);
     block_on(rig.staging.inner.delete(&[FileKey::staged(Txid::MIN)])).unwrap();
-    a_start_passes_over_damage(rig, one, &[]);
+    a_start_passes_over_damage(rig, one, &[], &[]);
 
     let mut rig = Rig::new();
     let pages: Vec<_> = (1..=2_400).map(|n| (pg(n), noise(n))).collect();
@@ -559,7 +679,7 @@ fn a_start_goes_on_past_damage_in_the_first_snapshot_and_nothing_reports_it() {
     assert_eq!(ranges(&rig.remote), [(1, 1)]);
     rig.staging = Counting::default();
     rig.wal.force_restart();
-    a_start_passes_over_damage(rig, one, &[]);
+    a_start_passes_over_damage(rig, one, &[], &[]);
 }
 
 /// The first snapshot of a larger database, under the copy of the whole database that a start
@@ -590,12 +710,12 @@ fn a_whole_copy_above_a_damaged_first_snapshot_restores_when_the_snapshot_is_lar
             T0 + 10_000,
         ));
         assert_eq!(ranges(&rig.remote), [(1, 1), (2, 2)]);
-        match latest(&rig) {
+        match restored_to(&rig, RestoreTarget::Latest) {
             Ok(sink) => {
                 assert!(large, "the restore did not read the snapshot");
                 assert_eq!(sink.published().unwrap().page(2), Some(noise(2)));
             }
-            Err(crate::restore::RestoreError::File { key: refused, .. }) => {
+            Err(RestoreError::File { key: refused, .. }) => {
                 assert_eq!((refused, large), (one, false));
             }
             Err(other) => panic!("{other:?}"),
