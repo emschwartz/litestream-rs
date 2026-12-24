@@ -10,17 +10,19 @@
 //! deadline is on the injected clock too; since a fake clock signals nobody when it moves, the
 //! caller reads the clock again at least every [`CALLER_SLICE`] of real time.
 //!
-//! Not covered here: an `S3Store` signs with its own clock (`S3Store::with_transport` takes
-//! it), and HTTP request deadlines run on real time inside the HTTP client.
+//! Not covered here: the retry waits of a restore are real ([`ThreadSleeper`]), an `S3Store`
+//! signs with its own clock (`S3Store::with_transport` takes it), and HTTP request deadlines
+//! run on real time inside the HTTP client.
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lsr_core::{Clock, Entropy};
+use lsr_core::{Clock, Entropy, Sleeper};
 use lsr_ltx::Timestamp;
 
 /// How long a caller's wait goes without reading the clock again.
@@ -115,7 +117,7 @@ pub(crate) fn later(at: Timestamp, wait: Duration) -> Timestamp {
 /// so a step of the wall clock never reaches a timer, as in Go's `time.Now()`. Stamps read the
 /// wall clock itself ([`Clock::wall`]).
 #[derive(Debug)]
-struct SystemClock {
+pub(crate) struct SystemClock {
     wall: Timestamp,
     began: Instant,
 }
@@ -125,7 +127,7 @@ impl SystemClock {
         clippy::disallowed_methods,
         reason = "this is the real clock every other site takes as a `Clock`"
     )]
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let began = Instant::now();
         Self {
             wall: wall_now(),
@@ -220,6 +222,21 @@ impl Park for SystemPark {
     fn unpark(&self) {
         *lock(&self.woken) = true;
         self.signal.notify_all();
+    }
+}
+
+/// Sleeps by blocking the thread, so the futures it returns never yield: the retry layer's
+/// sleeper in a call that runs on its caller's thread, a restore or an `lsr` command.
+#[derive(Debug)]
+pub struct ThreadSleeper;
+
+impl Sleeper for ThreadSleeper {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the real sleeper the retry layer takes as a `Sleeper`"
+    )]
+    async fn sleep(&self, wait: Duration) {
+        thread::sleep(wait);
     }
 }
 

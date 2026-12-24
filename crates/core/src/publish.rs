@@ -28,8 +28,7 @@
 //! No other module of the engine calls a store's `begin_upload`, `commit` or
 //! `delete` (`publish::guard`, run by `just check`, counts them); store
 //! implementations and the wrappers that pass calls through are the
-//! exceptions it lists. [`crate::Retrying`] settles its own commits with the
-//! same [`settle`].
+//! exceptions it lists.
 
 use std::num::NonZeroU64;
 
@@ -426,11 +425,7 @@ pub(crate) async fn remove_staged<L: ObjectStore>(
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] with [`CorruptCause::CommitSizeMismatch`].
-pub(crate) const fn settle(
-    info: FileInfo,
-    key: FileKey,
-    written: u64,
-) -> Result<FileInfo, StoreError> {
+const fn settle(info: FileInfo, key: FileKey, written: u64) -> Result<FileInfo, StoreError> {
     if info.size == written {
         return Ok(info);
     }

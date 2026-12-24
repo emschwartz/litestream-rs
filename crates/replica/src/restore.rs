@@ -9,6 +9,10 @@
 //! A [`Cancel`] ends a restore from another thread by dropping what it waits on, so it cleans up
 //! as after any failure.
 //!
+//! A restore reads through the retry layer ([`retried_for_restore`]), the `lsr restore`
+//! command's too: a request that fails for a passing reason is sent again, up to the policy's
+//! five tries, and all the listing together is held to [`RESTORE_LISTING_BUDGET`].
+//!
 //! A restore then records a takeover record through the transaction it restored, in the target's
 //! meta directory as the replicator's [`Config`] names it (`Restore::config`; the default
 //! is `.<name>-litestream` beside the target, see `crate::meta`), so a replicator started on
@@ -18,14 +22,16 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::path::Path;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use tokio::sync::watch;
 
 use crate::local::{CreateError, FileSink, IntegrityCheck, create_parents, remove_created};
 use lsr_core::{
-    Depth, Report, RestoreOptions, RestoreTarget, Restored, StoreError, StoreOp, TakeoverRecord,
-    VerifyError,
+    Depth, ObjectStore, Report, RestoreOptions, RestoreTarget, Restored, RetryPolicy, Retrying,
+    StoreError, StoreOp, TakeoverRecord, VerifyError,
 };
 use lsr_ltx::Txid;
 
@@ -33,6 +39,7 @@ use crate::config::Config;
 use crate::error::{RestoreError, TrustLocalError};
 use crate::exec::block_on_with;
 use crate::meta::write_takeover;
+use crate::runtime::{OsEntropy, SystemClock, ThreadSleeper};
 use crate::store::{DynStore, Erased};
 
 /// Ends the restores holding a clone of it, from any thread: each drops the request it waits
@@ -64,6 +71,35 @@ impl Cancel {
     }
 }
 
+/// How long a restore keeps listing the replica before it gives up. Someone is waiting on it,
+/// so an endpoint that takes connections and never answers must fail in minutes, not the
+/// policy's five tries of a minute each for every level (about half an hour). The longest a
+/// listing phase can take is this plus one request's deadline, since a request in flight is not
+/// cut short. Go tries each S3 request up to 8 times and bounds no phase
+/// (`docs/decisions/D211.md`, `docs/decisions/D764.md`).
+#[doc(hidden)]
+pub const RESTORE_LISTING_BUDGET: Duration = Duration::from_secs(120);
+
+/// The store a restore reads through, built here alone so that [`restore`], and with it the
+/// sidecar's restore at start, and the `lsr restore` command cannot differ: `store` under the
+/// retry policy, so that one 503 or lost connection costs a request and not the restore, with
+/// every listing held to `budget` ([`RESTORE_LISTING_BUDGET`]; a test gives less). A restore
+/// that meets no failure sends `store` what it would send it bare.
+#[doc(hidden)]
+pub fn retried_for_restore<S: ObjectStore>(
+    store: S,
+    budget: Duration,
+) -> Retrying<S, ThreadSleeper, OsEntropy> {
+    Retrying::with_listing_budget(
+        store,
+        ThreadSleeper,
+        OsEntropy::default(),
+        RetryPolicy::DEFAULT,
+        Arc::new(SystemClock::start()),
+        budget,
+    )
+}
+
 /// What [`restore`] restores and how. Each field's default is the one a restore without it
 /// gets: `Restore { target, ..Restore::default() }`.
 #[derive(Clone, Debug, Default)]
@@ -90,10 +126,11 @@ pub struct Restore {
 ///
 /// # Errors
 /// [`RestoreError::Destination`] when `to` (or a sidecar beside it) exists, or its directory or
-/// the scratch file cannot be made; [`RestoreError::Restore`] when the replica has no exact answer or a read,
-/// a file or the publish fails; [`RestoreError::NoMetaDir`]
+/// the scratch file cannot be made; [`RestoreError::Restore`] when the replica has no exact answer,
+/// a read still fails after its retries, or a file or the publish fails; [`RestoreError::NoMetaDir`]
 /// when `to` names no file and no meta directory was configured; [`RestoreError::Cancelled`]
-/// once `how.cancel` is called. Nothing is published on these errors, except a publish failure that says it left the database visible, and
+/// once `how.cancel` is called. Nothing is published on these errors, except a publish failure
+/// that says it left the database visible, and
 /// [`RestoreError::TrustRecord`], which carries the restore that succeeded.
 pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
     // A path that names no file has no default meta directory, and is refused before
@@ -121,8 +158,8 @@ pub fn restore(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restore
 /// The database alone, into a directory that exists. A failure leaves no scratch file.
 fn publish(store: &dyn DynStore, to: &Path, how: &Restore) -> Result<Restored, RestoreError> {
     let sink = FileSink::create(to)?.with_integrity_check(how.integrity);
+    let store = retried_for_restore(Erased(store), RESTORE_LISTING_BUDGET);
     let restored = block_on_with(|| async {
-        let store = Erased(store);
         let restore = lsr_core::restore_with(&store, how.target, how.options, sink);
         how.cancel.unless_cancelled(restore).await
     })

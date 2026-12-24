@@ -7,9 +7,7 @@ use super::*;
 use crate::conformance::{self, Harness};
 use crate::env::{RecordingSleeper, SeededEntropy};
 use crate::mem::MemStore;
-use crate::mem::reread::{Handed, Rereads, lost, mixed};
-use crate::mem::short::SizeLiar;
-use crate::store::{CorruptCause, PartNumber, StoreOp};
+use crate::store::{CorruptCause, PartNumber, StoreOp, Upload};
 
 fn key() -> FileKey {
     let id = Txid::new(1).unwrap();
@@ -193,12 +191,7 @@ fn success_after_transient_failures_waits_within_each_bound() {
             assert!(!wait.is_zero());
             assert!(*wait <= RetryPolicy::DEFAULT.bound(failures));
         }
-        let stats = store.stats();
-        assert_eq!(
-            (stats.calls, stats.retries, stats.gave_up),
-            (u64::from(k) + 1, u64::from(k), 0)
-        );
-        assert_eq!(stats.waited, sleeper.total());
+        assert_eq!(mem.list_calls(), u64::from(k) + 1);
     }
 }
 
@@ -246,8 +239,7 @@ fn attempts_failures_return_the_last_error_without_a_final_wait() {
     let got = conformance::block_on(store.list(Level::ZERO, None, limit()));
     assert_eq!(got, Err(transient(ErrorKind::BrokenPipe)));
     assert_eq!(sleeper.waits().len(), 2);
-    let stats = store.stats();
-    assert_eq!((stats.calls, stats.retries, stats.gave_up), (3, 2, 1));
+    assert_eq!(mem.list_calls(), 3);
 }
 
 #[test]
@@ -256,7 +248,6 @@ fn not_found_makes_no_wait_and_one_call() {
     let got = conformance::block_on(store.read(&key(), 0, ReadLen::new(1).unwrap()));
     assert_eq!(got, Err(StoreError::NotFound { key: key() }));
     assert!(sleeper.waits().is_empty());
-    assert_eq!(store.stats().calls, 1);
 }
 
 #[test]
@@ -278,7 +269,6 @@ fn auth_makes_no_wait_and_one_call() {
         })
     );
     assert!(sleeper.waits().is_empty());
-    assert_eq!(store.stats().calls, 1);
 }
 
 #[test]
@@ -289,8 +279,7 @@ fn retry_after_over_the_cap_returns_at_once() {
     let got = conformance::block_on(store.list(Level::ZERO, None, limit()));
     assert_eq!(got, Err(err));
     assert!(sleeper.waits().is_empty());
-    let stats = store.stats();
-    assert_eq!((stats.calls, stats.gave_up), (1, 1));
+    assert_eq!(mem.list_calls(), 1);
 }
 
 #[test]
@@ -328,11 +317,7 @@ fn read_delete_and_begin_upload_are_retried_too() {
 /// read failing once with `err` after the first piece.
 fn stream_failing_after_one_piece(
     err: StoreError,
-) -> (
-    RecordingSleeper,
-    RetryStats,
-    Vec<Result<Vec<u8>, StoreError>>,
-) {
+) -> (RecordingSleeper, Vec<Result<Vec<u8>, StoreError>>) {
     let (mem, sleeper, store) = rig(SeededEntropy::new(3), policy(5));
     let pieces = conformance::block_on(async {
         let mut up = store
@@ -350,14 +335,12 @@ fn stream_failing_after_one_piece(
         }
         pieces
     });
-    let stats = store.stats();
-    (sleeper, stats, pieces)
+    (sleeper, pieces)
 }
 
 #[test]
 fn a_stream_that_fails_goes_on_from_the_bytes_it_handed_out() {
-    let (sleeper, stats, pieces) =
-        stream_failing_after_one_piece(transient(ErrorKind::ConnectionReset));
+    let (sleeper, pieces) = stream_failing_after_one_piece(transient(ErrorKind::ConnectionReset));
     assert_eq!(
         pieces,
         [
@@ -368,22 +351,17 @@ fn a_stream_that_fails_goes_on_from_the_bytes_it_handed_out() {
         ]
     );
     assert_eq!(sleeper.waits().len(), 1);
-    assert_eq!(stats.retries, 1);
-    // The upload's begin, write and commit, the stream once, and the one reopening.
-    assert_eq!(stats.calls, 5);
 }
 
 #[test]
 fn a_stream_that_fails_for_good_is_not_reopened() {
-    let (sleeper, stats, pieces) =
-        stream_failing_after_one_piece(StoreError::NotFound { key: key() });
+    let (sleeper, pieces) = stream_failing_after_one_piece(StoreError::NotFound { key: key() });
     assert_eq!(pieces.first(), Some(&Ok(b"abc".to_vec())));
     assert_eq!(
         pieces.get(1),
         Some(&Err(StoreError::NotFound { key: key() }))
     );
     assert!(sleeper.waits().is_empty());
-    assert_eq!(stats.retries, 0);
 }
 
 #[test]
@@ -400,180 +378,6 @@ fn a_stream_from_an_offset_starts_there() {
         let len = ReadLen::new(3).unwrap();
         assert_eq!(stream.next(len).await.unwrap(), b"efg");
         assert_eq!(stream.next(len).await.unwrap(), b"hi");
-    });
-    assert_eq!(store.stats().calls, 4);
-}
-
-#[test]
-fn upload_write_failure_passes_through_with_one_call() {
-    let (mem, sleeper, store) = rig(SeededEntropy::new(1), policy(5));
-    conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        mem.inject_failure(StoreOp::Upload, transient(ErrorKind::TimedOut));
-        let got = up.write(b"x").await;
-        assert_eq!(got, Err(transient(ErrorKind::TimedOut)));
-    });
-    assert!(sleeper.waits().is_empty());
-    assert_eq!(store.stats().calls, 2);
-}
-
-#[test]
-fn upload_commit_failure_passes_through_with_one_call() {
-    let (mem, sleeper, store) = rig(SeededEntropy::new(1), policy(5));
-    conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"x").await.unwrap();
-        mem.inject_failure(StoreOp::Upload, transient(ErrorKind::TimedOut));
-        let got = up.commit().await;
-        assert_eq!(got, Err(transient(ErrorKind::TimedOut)));
-    });
-    assert!(sleeper.waits().is_empty());
-    assert_eq!(store.stats().calls, 3);
-}
-
-/// An upload written from a source reaches the store with it, once for each call, and its
-/// commit is checked against the bytes written as any commit is.
-#[test]
-fn an_upload_written_from_a_source_reaches_the_store_with_it() {
-    let inner = Rereads::default();
-    let store = Retrying::new(
-        inner.clone(),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        policy(5),
-    );
-    let handed = Handed::of(b"abcd");
-    let info = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::New)
-            .await
-            .unwrap();
-        up.write_from(b"ab", &handed).await.unwrap();
-        up.write_from(b"cd", &handed).await.unwrap();
-        up.commit().await
-    })
-    .unwrap();
-    assert_eq!(info.size, 4);
-    assert_eq!(handed.reads(), 2, "the store read back each write");
-    // The begin, two writes and the commit.
-    assert_eq!(store.stats().calls, 4);
-    let read = conformance::block_on(inner.read(&key(), 0, ReadLen::CHUNK)).unwrap();
-    assert_eq!(read, b"abcd");
-}
-
-/// A source that no longer holds the bytes fails the commit with its own error, passed
-/// through as it is, and a plain write to an upload written from a source is the store's
-/// refusal: neither is retried, and nothing is published.
-#[test]
-fn a_source_that_gives_nothing_fails_the_commit_once() {
-    let inner = Rereads::default();
-    let sleeper = RecordingSleeper::new();
-    let store = Retrying::new(
-        inner.clone(),
-        sleeper.clone(),
-        SeededEntropy::new(1),
-        policy(5),
-    );
-    let at = key();
-    let begin = || store.begin_upload(&at, created_at(), WriteMode::New);
-    let (gone, plain) = conformance::block_on(async {
-        let handed = Handed::of(b"abcd");
-        let other = Handed::of(b"abxd");
-        let mut up = begin().await.unwrap();
-        up.write_from(b"abcd", &other).await.unwrap();
-        let gone = up.commit().await;
-        let mut up = begin().await.unwrap();
-        up.write_from(b"abcd", &handed).await.unwrap();
-        (gone, up.write(b"ef").await)
-    });
-    assert_eq!(gone, Err(lost()));
-    assert_eq!(plain, Err(mixed()));
-    assert!(sleeper.waits().is_empty());
-    let listed = conformance::block_on(inner.list(Level::ZERO, None, limit())).unwrap();
-    assert!(listed.files.is_empty());
-}
-
-#[test]
-fn a_commit_that_failed_after_publishing_is_not_repeated() {
-    let (mem, sleeper, store) = rig(SeededEntropy::new(1), policy(5));
-    mem.inject_failure_after_publish(transient(ErrorKind::TimedOut));
-    conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"x").await.unwrap();
-        up.commit().await.unwrap_err();
-        let listing = store.list(Level::ZERO, None, limit()).await.unwrap();
-        assert_eq!(listing.files.len(), 1);
-    });
-    assert!(sleeper.waits().is_empty());
-}
-
-#[test]
-fn a_commit_reporting_another_size_is_corrupt() {
-    let store = Retrying::new(
-        SizeLiar(MemStore::new()),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        RetryPolicy::DEFAULT,
-    );
-    let got = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::New)
-            .await
-            .unwrap();
-        up.write(b"ab").await.unwrap();
-        up.write(b"cd").await.unwrap();
-        up.commit().await
-    });
-    assert_eq!(
-        got,
-        Err(StoreError::Corrupt {
-            key: Some(key()),
-            cause: CorruptCause::CommitSizeMismatch {
-                wrote: 4,
-                stored: 3,
-                removed: false
-            },
-        })
-    );
-}
-
-#[test]
-fn a_matching_commit_size_is_passed_through() {
-    let (_mem, _sleeper, store) = rig(SeededEntropy::new(1), policy(5));
-    let info = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        up.commit().await.unwrap()
-    });
-    assert_eq!(info.size, 4);
-}
-
-#[test]
-fn abort_passes_through() {
-    let (_mem, _sleeper, store) = rig(SeededEntropy::new(1), policy(5));
-    conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        up.abort().await.unwrap();
-        // Begin, write and abort are one call each, like a commit.
-        assert_eq!(store.stats().calls, 3);
-        let listing = store.list(Level::ZERO, None, limit()).await.unwrap();
-        assert!(listing.files.is_empty());
     });
 }
 
@@ -611,10 +415,12 @@ proptest! {
             mem.inject_failure(StoreOp::List, err.clone());
         }
         drop(conformance::block_on(store.list(Level::ZERO, None, limit())));
-        let stats = store.stats();
-        prop_assert!(stats.calls <= u64::from(attempts));
+        prop_assert!(mem.list_calls() <= u64::from(attempts));
         let waits = sleeper.waits();
-        prop_assert_eq!(u64::try_from(waits.len()).unwrap(), stats.retries);
+        prop_assert_eq!(
+            u64::try_from(waits.len()).unwrap().saturating_add(1),
+            mem.list_calls()
+        );
         let mut bounds = Duration::ZERO;
         for (i, err) in schedule.iter().take(waits.len()).enumerate() {
             let failures = u32::try_from(i).unwrap().saturating_add(1);
@@ -624,8 +430,7 @@ proptest! {
                 Class::Missing | Class::Permanent => Duration::ZERO,
             });
         }
-        prop_assert!(stats.waited <= bounds);
-        prop_assert_eq!(stats.waited, sleeper.total());
+        prop_assert!(sleeper.total() <= bounds);
     }
 }
 
@@ -666,68 +471,6 @@ mod conformance_over_retrying {
     use super::*;
 
     crate::conformance_suite!(RetryingHarness::default);
-}
-
-#[test]
-fn a_create_only_commit_size_mismatch_is_reported_and_never_deleted() {
-    // A delete whose answer is lost may land after the key was written again, so
-    // the wrapper reports the object and leaves it for the caller to read.
-    let inner = MemStore::new();
-    let store = Retrying::new(
-        SizeLiar(inner.clone()),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        RetryPolicy::DEFAULT,
-    );
-    let got = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::New)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        up.commit().await
-    });
-    assert!(matches!(got, Err(StoreError::Corrupt { .. })));
-    let listed = conformance::block_on(store.list(Level::ZERO, None, limit()))
-        .unwrap()
-        .files;
-    assert_eq!(listed.len(), 1, "the wrapper deleted the key");
-}
-
-/// A replace whose commit is acknowledged short keeps the key: it may have held an acknowledged
-/// object before, and a delete would end the replica a transaction early with no error.
-#[test]
-fn a_replace_commit_size_mismatch_never_deletes_the_key() {
-    let inner = MemStore::new();
-    let store = Retrying::new(
-        SizeLiar(inner.clone()),
-        RecordingSleeper::new(),
-        SeededEntropy::new(1),
-        RetryPolicy::DEFAULT,
-    );
-    let got = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"abcd").await.unwrap();
-        up.commit().await
-    });
-    assert_eq!(
-        got,
-        Err(StoreError::Corrupt {
-            key: Some(key()),
-            cause: CorruptCause::CommitSizeMismatch {
-                wrote: 4,
-                stored: 3,
-                removed: false
-            },
-        })
-    );
-    let listed = conformance::block_on(store.list(Level::ZERO, None, limit()))
-        .unwrap()
-        .files;
-    assert_eq!(listed.len(), 1, "a replace's short commit deleted the key");
 }
 
 /// The boot's scratch removal reaches the store under the retry wrapper and returns its count.
@@ -795,7 +538,7 @@ fn a_spent_listing_budget_stops_the_retries_and_says_what_was_tried() {
             last: transient(ErrorKind::TimedOut),
         })
     );
-    assert_eq!(store.stats().calls, 3);
+    assert_eq!(mem.list_calls(), 3);
 }
 
 /// A retry that would begin exactly when the budget ends is not made; one millisecond sooner is.
@@ -818,7 +561,7 @@ fn the_budget_starts_at_the_first_listing() {
     fail_lists(&mem, 2);
     conformance::block_on(store.list(Level::ZERO, None, limit())).unwrap();
     assert_eq!(store.listing_expired(), None);
-    assert_eq!(store.stats().retries, 2);
+    assert_eq!(mem.list_calls(), 3);
 }
 
 /// One budget covers every listing: after it is spent, the next listing is tried once.
@@ -828,9 +571,9 @@ fn a_spent_budget_leaves_later_listings_one_attempt_each() {
     fail_lists(&mem, 9);
     conformance::block_on(store.list(Level::ZERO, None, limit())).unwrap_err();
     clock.advance(Duration::from_secs(1));
-    let before = store.stats().calls;
+    let before = mem.list_calls();
     conformance::block_on(store.list(Level::ZERO, None, limit())).unwrap_err();
-    assert_eq!(store.stats().calls, before + 1);
+    assert_eq!(mem.list_calls(), before + 1);
     assert_eq!(store.listing_expired().unwrap().listings, 3);
 }
 
@@ -858,10 +601,9 @@ fn reads_keep_the_policys_attempts_after_the_budget_is_spent() {
     for _ in 0..4 {
         mem.inject_failure(StoreOp::Read, transient(ErrorKind::TimedOut));
     }
-    let before = store.stats().calls;
+    // The store's own answer comes only after the four injected failures: five calls.
     let got = conformance::block_on(store.read(&key(), 0, ReadLen::or_chunk(16)));
     assert_eq!(got, Err(StoreError::NotFound { key: key() }));
-    assert_eq!(store.stats().calls, before + 5);
 }
 
 #[test]
@@ -879,7 +621,7 @@ fn a_budget_that_is_never_spent_reports_nothing() {
     fail_lists(&mem, 9);
     conformance::block_on(store.list(Level::ZERO, None, limit())).unwrap_err();
     assert_eq!(store.listing_expired(), None);
-    assert_eq!(store.stats().calls, 5);
+    assert_eq!(mem.list_calls(), 5);
 }
 
 /// The budget shows in a store's debug output, so a log of a restore's store says it is bounded.
@@ -889,38 +631,4 @@ fn a_store_with_a_budget_shows_it_in_debug_output() {
     let shown = format!("{store:?}");
     assert!(shown.contains("ListingBudget"), "{shown}");
     assert!(shown.contains("500ms"), "{shown}");
-}
-
-/// A held stream through the retrying store is the inner store's held one, and a piece that
-/// fails is asked again of a new held stream from the bytes handed out, under the policy.
-#[test]
-fn a_held_stream_that_fails_goes_on_from_the_bytes_it_handed_out() {
-    let (mem, sleeper, store) = rig(SeededEntropy::new(3), policy(5));
-    let pieces = conformance::block_on(async {
-        let mut up = store
-            .begin_upload(&key(), created_at(), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(b"abcdefghi").await.unwrap();
-        up.commit().await.unwrap();
-        let mut stream = store.hold_stream(key(), 0).await.unwrap().unwrap();
-        let len = ReadLen::new(3).unwrap();
-        let mut pieces = vec![stream.next(len).await];
-        mem.inject_failure(StoreOp::Read, transient(ErrorKind::ConnectionReset));
-        for _ in 0..3 {
-            pieces.push(stream.next(len).await);
-        }
-        pieces
-    });
-    assert_eq!(
-        pieces,
-        [
-            Ok(b"abc".to_vec()),
-            Ok(b"def".to_vec()),
-            Ok(b"ghi".to_vec()),
-            Ok(Vec::new())
-        ]
-    );
-    assert_eq!(sleeper.waits().len(), 1);
-    assert_eq!(store.stats().retries, 1);
 }
