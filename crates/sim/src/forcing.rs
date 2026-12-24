@@ -424,8 +424,10 @@ impl Forcings {
         self.restarted_in_tick = false;
     }
 
-    /// The engine read the committed end in the tick that just ran: it follows every change made
-    /// before the tick. Told before anything is noted of the tick itself.
+    /// The engine read the committed end in the tick that just ran, so it could follow every
+    /// change made before the tick: none of them counts any more, though the engine may not have
+    /// acted on what it read (docs/decisions/D777.md). Told before anything is noted of the tick
+    /// itself.
     pub fn committed_read(&mut self) {
         self.changes = 0;
     }

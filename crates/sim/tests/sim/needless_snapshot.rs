@@ -529,13 +529,19 @@ fn two_wal_header_changes_around_a_tick_that_only_uploads_justify_a_snapshot() {
             failure.step, failure.violation, failure.trace
         ),
     };
+    let trace = &report.trace;
+    assert!(only_sent(trace, "7: Tick"), "{trace:#?}");
     assert!(
         report
             .reach
             .get("needless_snapshot.forced.GenerationChanged")
             > 0,
-        "{:#?}",
-        report.trace
+        "{trace:#?}"
+    );
+    assert_eq!(
+        report.reach.get("snapshot.GenerationChanged"),
+        1,
+        "{trace:#?}"
     );
 }
 
