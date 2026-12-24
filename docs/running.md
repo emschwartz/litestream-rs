@@ -98,11 +98,12 @@ SIGINT or SIGTERM stops `lsr`. Every database syncs and uploads what is committe
 
 - The whole shutdown gets the longer of `shutdown-timeout` (30 seconds by default) and `shutdown-sync-timeout`. Under `-exec` the signal goes to the command first and its stop comes out of the same time, so set `shutdown-timeout` above what your application takes to stop.
 - A second signal kills the command and gives up on the uploads.
-- A signal while a database is still being restored at start ends the run with exit 1, before anything replicates.
-- `shutdown-sync-timeout: 0` makes the final sync one try: the first failure ends it.
+- A stop uploads what was committed when it began. Commits made while it uploads wait for the next start.
+- A signal while a database is still being restored at start cancels the restore, removes what it made, and ends the run with exit 1, before anything replicates.
+- `shutdown-sync-timeout: 0` makes the final sync one try instead of a time: it gives up once a database is degraded, which is after eight failures in a row, or at once for a failure that waiting will not fix.
 - SIGHUP is not caught, as in Go. It ends the process with no final sync, unless it is ignored (`nohup`).
 
-`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up at its first failure, and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
+`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up once it is degraded (against a store that stays broken, after about two minutes at the default `sync-interval`), and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
 
 ## Restore
 

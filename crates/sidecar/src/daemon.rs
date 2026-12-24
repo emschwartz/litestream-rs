@@ -25,8 +25,8 @@
 //! `shutdown-timeout` from that moment (of the sync timeout when that is longer), which also
 //! bounds the `-exec` child's stop: all drain at once, so N databases take the time once,
 //! not N times (Go closes them in turn). Under `-once` the drain has no deadline until a
-//! signal, as Go's `runOnce`, and each database gives up at its first failure, as Go returns its
-//! first error. A second signal cuts every
+//! signal, as Go's `runOnce`, and each database gives up once it is degraded, where Go returns
+//! the error of a request that failed eight times. A second signal cuts every
 //! drain to nothing, and the cut is a state, not a one-off action: a database the waiter
 //! starts after it, and every drain the stop asks for after it, gets no time either.
 //! Each database's outcome is one log line.
@@ -273,7 +273,7 @@ pub(crate) enum Mode {
     /// `-once`: no waiter, so such a start is a failed start, as is a database that does not
     /// exist (it would end clean without replicating otherwise), and no replicator runs
     /// maintenance, as Go switches its monitors off before it opens the store
-    /// (`docs/decisions/D221.md`). Each replicator's one drain ends at its first failure.
+    /// (`docs/decisions/D221.md`). Each replicator's one drain gives up once it is degraded.
     Once,
 }
 
@@ -519,8 +519,8 @@ impl Daemon {
         config.if_replication_stops = self.if_replication_stops;
         if self.mode == Mode::Once {
             config.maintenance = config.maintenance.one_off();
-            // Go's `runOnce` syncs once and returns at the first error, so the drain tries once
-            // too: with no deadline, one that retried would not end.
+            // Go's `runOnce` returns at an error, after its client's attempts, so the drain is
+            // one try: with no deadline, one that retried for ever would not end.
             config.shutdown_grace = Duration::ZERO;
         }
         let started = Replicator::start(
@@ -784,7 +784,7 @@ impl Daemon {
 
     /// What each database's drain gets of the shutdown begun at `begun`. A zero
     /// `shutdown-sync-timeout` is Go's one try with no retries (`db.go:1438`): all of what is
-    /// left bounds it, and the replicator ends it at its first failure.
+    /// left bounds it, and the replicator ends it once the database is degraded.
     fn window(&self, begun: lsr_ltx::Timestamp) -> Duration {
         let left = self.left(begun);
         if self.grace.is_zero() {

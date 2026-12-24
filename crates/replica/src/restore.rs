@@ -37,8 +37,9 @@ use crate::store::{DynStore, Erased};
 
 /// Ends the restores holding a clone of it, from any thread: each drops the request it waits
 /// on, removes its scratch file and the directories it made, and returns
-/// [`RestoreError::Cancelled`]. A restore that is between two tries of a request ends once
-/// that wait is over, and one that never waits (a file replica) finishes.
+/// [`RestoreError::Cancelled`]. It takes effect where the restore next waits: a pause between
+/// two tries of a request runs out first, and a restore that never waits (from a file replica)
+/// finishes.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(watch::Sender<bool>);
 

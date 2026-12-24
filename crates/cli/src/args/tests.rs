@@ -701,7 +701,7 @@ fn follow_mode_is_refused_as_not_built() {
 }
 
 /// Go accepts `-follow-lock-timeout` without `-f`, and refuses a value that is not positive as
-/// soon as it has its argument (`restore.go:48,67`).
+/// soon as it has its argument (`restore.go:48,60`).
 #[test]
 fn restore_takes_follow_lock_timeout_as_go_does() {
     let line = |value: &str| format!("restore --replica r --output o -follow-lock-timeout {value}");
