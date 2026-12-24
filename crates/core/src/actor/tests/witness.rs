@@ -137,8 +137,8 @@ fn a_boot_reads_each_pending_staged_file_once() {
 }
 
 /// With a file the replica confirmed and staging no longer holds, the boot reads each
-/// pending file once from staging, and the confirmed file once from the replica, for the
-/// link the first pending file must follow.
+/// pending file once from staging, and only the confirmed file's header from the replica, for
+/// the link the first pending file must follow.
 #[test]
 fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     let (mut rig, mut actor) = caught_up();
@@ -163,9 +163,7 @@ fn a_boot_after_a_confirmed_upload_reads_each_pending_staged_file_once() {
     assert_eq!(again, vec![1, 1]);
     let size: u64 = staged.iter().map(|info| info.size).sum();
     assert_eq!(rig.staging.read_bytes() - before, size);
-    // The listing verifies the replica's newest file and the pass reads it for its link:
-    // neither is a read of staging.
-    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 2);
+    assert_eq!(rig.remote.reads_of(&tail) - tail_reads, 1);
 }
 
 /// A pending file that is torn, with a whole file after it, is never uploaded: the boot

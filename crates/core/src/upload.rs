@@ -20,7 +20,8 @@
 //! reports [`Did::Diverged`] for the actor to drop the staged files from it on
 //! and snapshot above it. A key with no staged counterpart (staging is dropped once a
 //! file is confirmed) must decode and verify as LTX naming that key, else the
-//! replica is corrupt. The read-back runs at boot and after an ambiguous commit
+//! replica is corrupt; a boot leaves it to its own later steps, which read what they need of
+//! it, once ([`Uncopied`]). The read-back runs at boot and after an ambiguous commit
 //! only. A listing is also
 //! never trusted to move the position backwards or past the local position: either
 //! is a persistent fault for the actor's configured response, not a guess.
@@ -338,7 +339,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
         (UploadPlan::List, _) => {
             let ids = (reach.vouched(), own_bound(reach));
             let (listed, _, inventory) =
-                list_step(state, staging, remote, newest_staged, ids).await?;
+                list_step(state, staging, remote, newest_staged, ids, Uncopied::Verify).await?;
             reach.listed(listed.state, inventory.newest());
             Ok(Some(listed))
         }
@@ -442,6 +443,28 @@ pub(crate) fn inventory_fault<R: Role>(err: &InventoryError) -> Fault {
     }
 }
 
+/// What a listing makes of the replica's newest file when staging holds no copy of it that
+/// verifies, so there is nothing to compare it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uncopied {
+    /// It is read whole and must verify, else the replica is corrupt.
+    Verify,
+    /// It is confirmed unread. A boot's later steps read what they decide from: read here as
+    /// well, a file that can be the whole database was downloaded twice
+    /// (`docs/decisions/D766.md`).
+    Leave,
+}
+
+impl Uncopied {
+    async fn judge<S: Role>(self, remote: &S, key: &FileKey) -> Result<TailVerdict, Fault> {
+        match self {
+            Self::Verify => remote_decodes(remote, key).await?,
+            Self::Leave => {}
+        }
+        Ok(TailVerdict::Sound)
+    }
+}
+
 /// The uploader's listing of every level, what it showed of which levels 1 to 8 are
 /// empty (the boot keeps that for maintenance, `EmptyLevels`), and the listing itself (the
 /// boot judges its staged copies against it, [`staged_replaced`]).
@@ -451,6 +474,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
     remote: &S,
     newest_staged: Option<Txid>,
     (vouched, own): (Option<Txid>, Option<Txid>),
+    uncopied: Uncopied,
 ) -> Result<(Uploaded, EmptyLevels, Inventory), UploadFailed> {
     let starts = Level::ALL.map(ListAt::first);
     let inventory = Inventory::load_from(remote, &starts)
@@ -470,7 +494,7 @@ pub(crate) async fn list_step<L: Role, S: Role>(
         Some(tail) if newest > confirmed => {
             let listed = listed_tail(&inventory, tail);
             let verdict = match listed {
-                Some(info) => judge_tail((staging, remote), info.key, info.size, own)
+                Some(info) => judge_tail((staging, remote), (info.key, info.size), own, uncopied)
                     .await
                     .map_err(|fault| fail(state, fault))?,
                 // The newest transaction is in a higher level only: nothing
@@ -619,8 +643,8 @@ fn diverged(confirmed: Txid) -> Uploaded {
 /// What a listing's read-back found at the replica's newest level-0 key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TailVerdict {
-    /// Equal to the staged file, or with no usable staged file, a verified
-    /// LTX file naming the key: confirmed.
+    /// Equal to the staged file, or with no usable staged file, what [`Uncopied`] takes:
+    /// confirmed.
     Sound,
     /// Not a whole LTX file naming the key, beside a staged file that is: the
     /// staged file is uploaded over it (nothing could have compacted it).
@@ -635,9 +659,9 @@ enum TailVerdict {
 /// be a whole replica scan.
 async fn judge_tail<L: Role, S: Role>(
     (staging, remote): (&L, &S),
-    key: FileKey,
-    size: u64,
+    (key, size): (FileKey, u64),
     own: Option<Txid>,
+    uncopied: Uncopied,
 ) -> Result<TailVerdict, Fault> {
     let tail = key.range().max();
     let staged_key = FileKey::staged(tail);
@@ -648,9 +672,7 @@ async fn judge_tail<L: Role, S: Role>(
         .await
         .map_err(|err| L::fault(&err))?;
     let Some(staged) = page.files.first().filter(|staged| staged.key == staged_key) else {
-        return remote_decodes(remote, &key)
-            .await
-            .map(|()| TailVerdict::Sound);
+        return uncopied.judge(remote, &key).await;
     };
     // Equal ends at the listed size are the same file (D405): the body is not read, so a
     // snapshot at the tip costs a restart one request of a few bytes, not the database.
@@ -664,9 +686,7 @@ async fn judge_tail<L: Role, S: Role>(
         if Some(tail) > own {
             return Err(Fault::RemoteAheadOfLocal);
         }
-        return remote_decodes(remote, &key)
-            .await
-            .map(|()| TailVerdict::Sound);
+        return uncopied.judge(remote, &key).await;
     };
     let Some(theirs) = verified(remote, &key, CHUNK, S::fault).await? else {
         return Ok(TailVerdict::Replace);
@@ -1262,6 +1282,7 @@ async fn taken<L: Role, S: Role>(
         remote,
         bound,
         (reach.vouched(), own_bound(reach)),
+        Uncopied::Verify,
     )
     .await?;
     reach.listed(listed.state, inventory.newest());

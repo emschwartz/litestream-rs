@@ -167,6 +167,7 @@ pub(super) async fn boot_listing<L: Role, R: Role>(
         remote,
         Some(Txid::MAX),
         (None, Some(Txid::MAX)),
+        crate::upload::Uncopied::Leave,
     )
     .await;
     let (upload, diverged, empty, inventory) = match listed {
@@ -261,7 +262,7 @@ pub(super) struct BootStaged {
 /// transaction the replica holds, so the snapshot goes above it.
 async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
     (staging, remote): (&L, &R),
-    listed: Listed,
+    listed: &Listed,
     suspect: &mut Option<FileKey>,
     mut wal: Option<BootWal<'_, W>>,
     unsent: &Unsent<'_>,
@@ -270,10 +271,13 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         mut upload,
         diverged,
         gate,
-        empty: _,
-        inventory: _,
-    } = listed;
+        ref inventory,
+        ..
+    } = *listed;
     let tip = upload.confirmed();
+    let tip_file = tip
+        .and_then(|tip| crate::upload::listed_tail(inventory, tip))
+        .map(|info| info.key);
     // The staged files from `from` on cannot continue the replica: unless
     // the replica's object is another writer's, they go, and recovery
     // snapshots above what the replica holds.
@@ -290,7 +294,7 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         scanned,
     } = scan(
         staging,
-        Base::Replica(remote, tip),
+        Base::Replica(remote, tip, tip_file),
         wal.as_mut().map(BootWal::reborrow),
     )
     .await?;
@@ -307,7 +311,11 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             (Some(from), None)
         }
         Some(refused @ (key, Bad::Unchained)) => {
-            if scan(staging, Base::Replica(remote, tip), wal).await?.bad != Some(refused) {
+            if scan(staging, Base::Replica(remote, tip, tip_file), wal)
+                .await?
+                .bad
+                != Some(refused)
+            {
                 return Err(Fault::LocalIo.into());
             }
             let from = key.range().min();
@@ -354,7 +362,7 @@ pub(super) struct Judged {
 /// one reader opened after it, and no range past that committed end.
 pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
-    mut listed: Listed,
+    listed: Listed,
     suspect: &mut Option<FileKey>,
     unsent: &Unsent<'_>,
 ) -> Result<Judged, BootStep> {
@@ -363,17 +371,19 @@ pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>
     let len = env.wal.len().map_err(Fault::from_source)?;
     let committed = env.wal.committed().map_err(Fault::from_source)?;
     let mut reader = open_reader(env.wal)?;
-    let gate = listed.gate;
-    let inventory = std::mem::take(&mut listed.inventory);
     let wal = boot_wal_of(reader.as_mut(), committed.end());
     let stores = (env.staging, env.remote);
-    let staged = boot_staged(stores, listed, suspect, wal, unsent).await?;
+    let staged = boot_staged(stores, &listed, suspect, wal, unsent).await?;
     let booted = boot_recover(
         env,
         reader.as_mut(),
         (len, committed),
-        (staged.upload.confirmed(), &staged.scanned, &inventory),
-        gate,
+        (
+            staged.upload.confirmed(),
+            &staged.scanned,
+            &listed.inventory,
+        ),
+        listed.gate,
     )
     .await?;
     Ok(Judged { staged, booted })
@@ -404,22 +414,18 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let end = committed.end();
     let wal = boot_wal_of(reader.as_deref_mut(), end);
     let staged = NewestStagedFile::load_in(staging, wal, scanned).await?;
-    // The replica's newest level-0 file stands in for an empty staging
-    // directory (a fault reading it is the boot's), and is read for the WAL's
-    // word when it is above the local position (one that does not decode
-    // gets none).
+    // The replica's newest uploaded file stands in for an empty staging
+    // directory, and is read for the WAL's word when it is above the local
+    // position. A fault reading it is the boot's: nothing has read it before
+    // this, so a file that does not verify is a corrupt replica
+    // (docs/decisions/D766.md). None is read when the newest transaction is
+    // listed in a higher level only.
     let behind = confirmed.filter(|tip| staged.as_ref().map(NewestStagedFile::txid) < Some(*tip));
     let wanted = behind.filter(|tip| staged.is_none() || gate.above(*tip));
-    let tip_file = match wanted {
-        Some(tip) => {
+    let tip_file = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
+        Some(file) => {
             let wal = boot_wal_of(reader.as_deref_mut(), end);
-            let key = crate::upload::listed_tail(inventory, tip)
-                .map_or(FileKey::staged(tip), |info| info.key);
-            match NewestStagedFile::load_remote_in(remote, wal, key).await {
-                Ok(file) => file,
-                Err(Fault::RemoteCorrupt) if staged.is_some() => None,
-                Err(fault) => return Err(fault.into()),
-            }
+            NewestStagedFile::load_remote_in(remote, wal, file.key).await?
         }
         None => None,
     };

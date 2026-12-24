@@ -39,9 +39,7 @@
 use std::io::{Read, Seek};
 use std::num::NonZeroU32;
 
-use lsr_ltx::{
-    Event, HEADER_LEN, Header, PageChecksum, PageNo, PageSize, Timestamp, Txid, WalOrigin,
-};
+use lsr_ltx::{HEADER_LEN, Header, PageChecksum, PageNo, PageSize, Timestamp, Txid, WalOrigin};
 use lsr_wal::{
     CommittedEnd, FrameCursor, FrameRef, ResumeError, Salts, WalHeader, WalOffset, WalReader,
 };
@@ -51,7 +49,6 @@ use lsr_wal::{ScanLimit, TxOutcome};
 use crate::fault::role::{Role, Staging};
 use crate::fault::{Fault, SnapshotCause, StopCause};
 use crate::layout::{FileInfo, FileKey, Level};
-use crate::ltx_read::{LtxRead, ReadFault};
 use crate::position::{Continuity, LastPage, Position, ReadLockHold, WalFileLen};
 use crate::source::CommittedRead;
 use crate::store::{ListAt, ObjectStore, PageLimit, ReadLen, StoreError};
@@ -207,49 +204,9 @@ impl NewestStagedFile {
         };
         Ok(Some(view))
     }
-
-    /// Checks the newest staged file whose header names a WAL origin against `wal`: the frame
-    /// before its end ([`Compare`]). `first`, when
-    /// given, is the file's first [`NEWEST_STAGED_READ`] bytes, already read. `None` when
-    /// the file does not decode and verify whole.
-    ///
-    /// `header` (and `at`, taken from it) may come from a read of its own that no checksum
-    /// covered. The verdict rests on it, so it must be the header this read verified: one
-    /// that differs means one of the two reads returned other bytes than the file holds, and
-    /// the step fails as a local read fault and is tried again, never judged.
-    async fn checked<S: ObjectStore, R: Read + Seek>(
-        store: &S,
-        key: FileKey,
-        fault: fn(&StoreError) -> Fault,
-        first: Option<Vec<u8>>,
-        header: &Header,
-        at: Origin,
-        wal: Option<BootWal<'_, R>>,
-    ) -> Result<Option<Self>, Fault> {
-        let mut compare = Compare::begin(at, wal)?;
-        let mut read = match first {
-            Some(bytes) => LtxRead::with_first(key, NEWEST_STAGED_READ, bytes),
-            None => LtxRead::new(key, NEWEST_STAGED_READ),
-        };
-        let verified: Result<_, ReadFault> = read
-            .read_verified(store, |event| {
-                if let Event::Page(page) = event {
-                    compare.page(page.pgno(), page.checksum());
-                }
-                Ok(())
-            })
-            .await;
-        match verified {
-            Ok(_) if read.header() != Some(header) => Err(Fault::LocalIo),
-            Ok(_) => compare.end(header).map(Some),
-            Err(ReadFault::Store(err)) => Err(fault(&err)),
-            Err(ReadFault::Decode(_)) => Ok(None),
-            Err(ReadFault::Rejected(never)) => match never {},
-        }
-    }
 }
 
-/// One staged file being checked against the WAL on the read that verifies it: begun once its
+/// One file being checked against the WAL on the read that verifies it: begun once its
 /// header is known, fed every page as the decoder yields it, and ended once the file verified
 /// whole. The WAL is read before the pages (the frame before the file's end) and once after them
 /// (the resume point), so the file itself is read once.
@@ -291,6 +248,15 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
                 last: None,
             },
         })
+    }
+
+    /// Whether no page of the file can change what [`Self::end`] says: there is no WAL, or it
+    /// does not hold the frame the file ended on.
+    pub(crate) const fn settled(&self) -> bool {
+        match &self.frame {
+            None | Some((_, FrameCheck::Miss(Miss::Truncated | Miss::Moved))) => true,
+            Some((_, FrameCheck::Miss(Miss::NotACommit) | FrameCheck::Frame(_))) => false,
+        }
     }
 
     /// Takes in the file's next page.

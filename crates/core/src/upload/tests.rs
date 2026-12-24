@@ -1765,6 +1765,7 @@ fn a_tail_that_fails_two_reads_beside_a_vouched_id_is_not_written_over() {
             &Replica(&remote),
             Some(txid(2)),
             (vouched, Some(Txid::MAX)),
+            Uncopied::Verify,
         ))
         .unwrap()
         .0
@@ -1850,6 +1851,7 @@ fn a_torn_staged_copy_at_the_own_bound_does_not_stop_the_listing() {
             &Replica(&remote),
             Some(txid(3)),
             (None, Some(txid(own))),
+            Uncopied::Verify,
         ))
         .map(|(listed, _, _)| listed.state)
         .map_err(|failed| failed.fault)

@@ -982,9 +982,9 @@ fn restored_pages(rig: &Rig, target: RestoreTarget) -> Vec<u8> {
     (1..=3).map(|n| db.page(n).unwrap()[0]).collect()
 }
 
-/// An outside hand deleted the staged 3, and every replica file reads back torn. The boot cannot
-/// chain the staged 4 to anything, records a takeover through it, deletes it and then fails, so
-/// staging ends at 2. No course may begin there: its files would be a second 3 and 4, and a boot
+/// The staged 3 is torn, and every replica file reads back torn. The boot cannot upload the staged
+/// 3 or anything after it, records a takeover through 4, deletes both and then fails, so
+/// staging ends at 2. The store then goes down for as long as a course waits for. No course may begin there: its files would be a second 3 and 4, and a boot
 /// that read only the replica's 4 torn would put the second 4 over it, on top of the first 3.
 /// A restore to 4 would then exit 0 with a page 2 and a page 3 no commit left side by side. The
 /// boot that reads the replica snapshots above 4 instead (docs/decisions/D643.md).
@@ -1002,9 +1002,11 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
         rig.wal.append_tx(&pages, nz(3));
         rig.settle(&mut actor, T0 + 1);
     }
-    block_on(rig.staging.inner.delete(&[l0(3)])).unwrap();
+    let mut three = block_on(rig.remote.inner.read(&l0(3), 0, all)).unwrap();
+    *three.last_mut().unwrap() ^= 0xFF;
+    super::second_writer::put_whole(&rig.staging.inner, &l0(3), &three);
     super::second_writer::put_whole(&rig.staging.inner, &l0(2), &two);
-    assert_eq!(staged(&rig), vec![2, 4]);
+    assert_eq!(staged(&rig), vec![2, 3, 4]);
     let listed = block_on(Inventory::load(&rig.remote.inner)).unwrap();
     let read = |rig: &Rig, key: FileKey| block_on(rig.remote.inner.read(&key, 0, all)).unwrap();
     let files: Vec<(FileKey, Vec<u8>, Vec<u8>)> = (listed.files().iter())
@@ -1023,12 +1025,16 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     }
 
     let mut actor = Actor::new(cfg());
-    let at = (T0 + 1_000).saturating_add(bound());
-    run(&mut rig, &mut actor, T0 + 1_000, at);
+    run(&mut rig, &mut actor, T0 + 1_000, T0 + 5_000);
+    assert_eq!(staged(&rig), vec![2]);
     assert_eq!(
         rig.takeover.map(|record| record.txid()),
         Some(Txid::new(4).unwrap())
     );
+    down(&rig);
+    let at = (T0 + 5_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 5_000, at);
+    up(&rig);
     let course = is_local(&actor);
     rig.wal.append_tx(&[(pg(3), fill(50))], nz(3));
     rig.settle(&mut actor, at);

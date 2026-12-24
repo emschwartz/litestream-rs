@@ -22,7 +22,7 @@ fn newest_staged_file_key() -> FileKey {
 #[test]
 fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
     let (mut rig, mut actor) = wiped();
-    // Under one read's length, so the newest staged file's one read is the whole object.
+    // Under one read's length, so the boot's one read of the file is the whole object.
     let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
     assert!(size < 1 << 20, "{size}");
     let before = rig.remote.calls();
@@ -30,13 +30,13 @@ fn with_staging_gone_boot_continues_from_the_replicas_newest_staged_file() {
     let boot = rig.tick(&mut actor, T0 + 2);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
     let calls = rig.remote.calls() - before;
-    // The upload task's listing (one page per level) and its read-back of the newest file,
-    // then one read of that file as the newest staged file, from byte 0.
+    // The upload task's listing (one page per level), then one read of the newest file, which
+    // verifies it and compares it with the WAL.
     let levels = u32::try_from(Level::ALL.len()).unwrap();
-    assert_eq!(calls, levels + 2);
+    assert_eq!(calls, levels + 1);
     assert_eq!(
         rig.remote.reads_of(&newest_staged_file_key()) - reads_before,
-        2
+        1
     );
     rig.commit(3);
     let seen = rig.settle(&mut actor, T0 + 2);
@@ -133,20 +133,25 @@ fn with_staging_gone_a_replica_newest_staged_file_naming_another_transaction_sto
     );
 }
 
-/// Staging is gone and the replica's newest staged file reads well for the upload task's
-/// read-back, then badly for the boot's own read of it: with nothing staged, the corrupt
-/// read is the boot's fault.
+/// Staging is gone and the boot's one read of the replica's newest file comes back bad: the
+/// boot fails on it and decides nothing, and the next one reads it well and continues.
 #[test]
-fn with_nothing_staged_a_replica_newest_staged_file_that_reads_badly_at_boot_stops_corrupt() {
+fn with_nothing_staged_a_bad_read_of_the_replicas_newest_file_fails_the_boot_and_no_more() {
     let (mut rig, mut actor) = wiped();
     rig.remote
-        .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
+        .other_bytes_on_read(newest_staged_file_key(), 1, vec![0x5a; 200]);
     let boot = rig.tick(&mut actor, T0 + 2);
     assert!(
         super::degraded_by(&boot, DegradedCause::RemoteCorrupt),
         "{boot:?}"
     );
-    assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 2);
+    assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 1);
+    let seen = rig.follow(&mut actor, T0 + 2, 10);
+    assert!(
+        seen.iter()
+            .any(|tick| event(tick) == Some(&Event::Booted { cause: None })),
+        "{seen:?}"
+    );
 }
 
 /// Caught up through transaction 2, then staging as an older backup of it holds it:
@@ -174,20 +179,166 @@ fn staging_put_back() -> Rig {
     rig
 }
 
-/// The replica is a transaction past the newest staged file and that file reads well for the
-/// upload task's read-back, then badly for the boot's own read: the boot goes on without the
-/// WAL's word on it, and the staged file's position gives the verdict.
+/// The replica is a transaction past the newest staged file, the WAL still holds that
+/// transaction, and the boot's one read of its file comes back bad. That read says nothing of
+/// whose file it is: the boot fails on it, where a stop for another writer would be final, and
+/// the next one reads it well and continues.
 #[test]
-fn with_a_staged_file_a_replica_newest_staged_file_that_reads_badly_at_boot_does_not_fail_the_boot()
-{
+fn with_staging_behind_a_bad_read_of_the_replicas_newest_file_is_never_another_writer() {
     let mut rig = staging_put_back();
     rig.remote
-        .other_bytes_on_read(newest_staged_file_key(), 2, vec![0x5a; 200]);
+        .other_bytes_on_read(newest_staged_file_key(), 1, vec![0x5a; 200]);
     let mut actor = Actor::new(cfg());
     let boot = rig.tick(&mut actor, T0 + 2);
-    // The read-back, the boot's read (the lie), then the page size's header read.
-    assert_eq!(rig.remote.reads_of(&newest_staged_file_key()), 3);
-    assert_eq!(boot, Tick::Stopped(StopCause::OtherWriter), "{boot:?}");
+    assert!(
+        super::degraded_by(&boot, DegradedCause::RemoteCorrupt),
+        "{boot:?}"
+    );
+    assert_eq!(staged(&rig), vec![1]);
+    let seen = rig.follow(&mut actor, T0 + 2, 10);
+    no_stop(&seen);
+    assert!(
+        seen.iter()
+            .any(|tick| event(tick) == Some(&Event::Booted { cause: None })),
+        "{seen:?}"
+    );
+}
+
+/// Page `n`'s bytes, which no compressor shrinks.
+fn noise(n: u32) -> Vec<u8> {
+    let mut state = u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..PS.bytes())
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_be_bytes()[0]
+        })
+        .collect()
+}
+
+/// One read of a file the boot verifies.
+const ONE_READ: u64 = 1 << 20;
+
+/// [`wiped`] over a transaction 2 whose file is longer than one read; its size.
+fn wiped_over_a_large_file() -> (Rig, Actor, u64) {
+    let (mut rig, mut actor) = caught_up();
+    let pages: Vec<_> = (1..=2_400).map(|n| (pg(n), noise(n))).collect();
+    rig.wal.append_tx(&pages, nz(2_400));
+    rig.settle(&mut actor, T0 + 1);
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2)]);
+    let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
+    assert!(size > ONE_READ, "{size}");
+    rig.staging = Counting::default();
+    (rig, Actor::new(cfg()), size)
+}
+
+/// The bytes read of the replica's newest file from the `from`th read on.
+fn bytes_of_newest(rig: &Rig, from: usize) -> u64 {
+    rig.remote
+        .reads_from(&newest_staged_file_key(), from)
+        .iter()
+        .map(|(_, len)| len)
+        .sum()
+}
+
+/// Staging is gone and the WAL holds no frame of the replica's newest file, since it restarted
+/// or was removed: no page of that file can change what the boot decides, so a file that can be
+/// the whole database is not downloaded for it. The boot reads its first piece and its header
+/// once more.
+#[test]
+fn a_large_newest_file_the_wal_no_longer_holds_is_not_read_whole_at_boot() {
+    for lose_the_wal in [FakeWal::force_restart, FakeWal::remove_file] {
+        let (mut rig, mut actor, _) = wiped_over_a_large_file();
+        lose_the_wal(&rig.wal);
+        let mark = rig.remote.reads_made();
+        let boot = rig.tick(&mut actor, T0 + 2);
+        assert_eq!(
+            event(&boot),
+            Some(&Event::Booted {
+                cause: Some(SnapshotCause::AheadOfReplica {
+                    tip: Txid::new(2).unwrap()
+                })
+            })
+        );
+        let read = bytes_of_newest(&rig, mark);
+        assert!(read <= ONE_READ + 100, "{read} bytes read");
+    }
+}
+
+/// The same file with the WAL still holding it: the boot reads it whole, once, to compare it
+/// with the WAL, and continues.
+#[test]
+fn a_large_newest_file_the_wal_still_holds_is_read_whole_once_at_boot() {
+    let (mut rig, mut actor, size) = wiped_over_a_large_file();
+    let mark = rig.remote.reads_made();
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
+    assert_eq!(bytes_of_newest(&rig, mark), size);
+}
+
+/// The first read of the large file comes back with another WAL generation in its header, which
+/// no checksum covers until the whole file is read. Taken at its word, the boot would find that
+/// the WAL does not hold the file and snapshot above it. A second read of the header disagrees,
+/// so the boot fails and runs again, and continues.
+#[test]
+fn one_wrong_header_read_of_a_large_newest_file_decides_nothing() {
+    let (mut rig, mut actor, _) = wiped_over_a_large_file();
+    let piece = ReadLen::new(u32::try_from(ONE_READ).unwrap()).unwrap();
+    let mut wrong = block_on(rig.remote.inner.read(&newest_staged_file_key(), 0, piece)).unwrap();
+    // The header's first WAL salt.
+    wrong[64] ^= 1;
+    rig.remote
+        .other_bytes_on_read(newest_staged_file_key(), 1, wrong);
+    let seen = rig.follow(&mut actor, T0 + 2, 10);
+    no_stop(&seen);
+    let booted = seen.iter().find_map(|tick| match event(tick) {
+        Some(Event::Booted { cause }) => Some(*cause),
+        Some(_) | None => None,
+    });
+    assert_eq!(booted, Some(None), "{seen:?}");
+}
+
+/// Transaction 3 waits in staging and the replica's newest file, 2, was pruned from it. The
+/// boot needs only where file 2 ends in the WAL, which its header says.
+#[test]
+fn a_pending_file_above_a_pruned_newest_file_costs_one_header_read() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
+    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    assert_eq!(staged(&rig).last(), Some(&3));
+    let mark = rig.remote.reads_made();
+    let mut actor = Actor::new(cfg());
+    let boot = rig.tick(&mut actor, T0 + 2);
+    assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
+    assert_eq!(
+        rig.remote.reads_from(&newest_staged_file_key(), mark),
+        [(0, 100)]
+    );
+    no_stop(&rig.settle(&mut actor, T0 + 2));
+    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
+    assert_eq!(restored(&rig), 3);
+}
+
+/// The same with file 2's header unreadable on the replica: nothing says whether file 3 follows
+/// it, so the boot waits, and deletes nothing it could not judge.
+#[test]
+fn a_pending_file_above_a_newest_file_that_does_not_read_stays_staged() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
+    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    super::witness::put_l0(&rig.remote.inner, 2, &[0x5a; 200]);
+    let before = staged(&rig);
+    let mut actor = Actor::new(cfg());
+    let seen = rig.follow(&mut actor, T0 + 2, 6);
+    assert!(
+        seen.iter()
+            .any(|tick| super::degraded_by(tick, DegradedCause::RemoteCorrupt)),
+        "{seen:?}"
+    );
+    assert_eq!(staged(&rig), before);
 }
 
 /// Staging put back from before the replica's newest file, over a WAL that restarted, under a

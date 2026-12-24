@@ -6,13 +6,10 @@ use super::super::tests::{
 };
 use super::*;
 use crate::fault::SnapshotCause;
-use crate::layout::{FileKey, Level};
 use crate::mem::MemStore;
 use crate::recover::BootWal;
 use crate::recover::{LastPageCheck, PositionSource, Recovered};
 use crate::source::FakeWal;
-use crate::store::WriteMode;
-use crate::store::{ObjectStore, Upload};
 
 /// The decision alone: these tests judge verdicts, and the events have tests of their own.
 fn recover(
@@ -143,26 +140,14 @@ fn a_replica_newest_staged_file_that_does_not_verify_is_corrupt() {
     assert_eq!(newest_replica_file(&cut, &wal), Err(Fault::RemoteCorrupt));
 }
 
+/// The boot reads only a file its listing showed, so one that is gone by then is the replica's
+/// fault and the boot lists again.
 #[test]
-fn no_level_zero_file_at_the_newest_transaction_is_no_newest_staged_file() {
-    // The replica's newest file is above level 0: its level-0 files were
-    // retained away, so there is no position, and boot takes a first sync.
-    let wal = fresh();
-    let remote = MemStore::new();
-    let bytes = encode_newest_staged(&wal, 2, &[(1, 1), (2, 2), (3, 3)], 3);
-    let key = FileKey::new(
-        Level::new(1).unwrap(),
-        lsr_ltx::TxidRange::new(txid(1), txid(2)).unwrap(),
+fn a_newest_file_that_is_gone_is_a_fault() {
+    assert_eq!(
+        newest_replica_file(&MemStore::new(), &fresh()),
+        Err(Fault::RemoteObjectMissing)
     );
-    crate::conformance::block_on(async {
-        let mut up = remote
-            .begin_upload(&key, ts(7), WriteMode::Replace)
-            .await
-            .unwrap();
-        up.write(&bytes).await.unwrap();
-        up.commit().await.unwrap();
-    });
-    assert_eq!(newest_replica_file(&remote, &wal), Ok(None));
 }
 
 #[test]
