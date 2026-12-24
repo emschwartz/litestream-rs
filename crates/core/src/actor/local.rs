@@ -137,7 +137,7 @@ async fn agree<W: WalSource, L: Role, R: Role>(
     let verdict = recover_traced(newest.as_ref().map(PositionSource::Boot), &view, None);
     Ok(match verdict.recovered {
         Recovered::Continue(position) => Some(Agreed { position }),
-        Recovered::WalRestarted(_) | Recovered::Snapshot { .. } | Recovered::Stop(_) => None,
+        Recovered::WalRestarted(_) | Recovered::Snapshot { .. } | Recovered::Fail(_) => None,
     })
 }
 

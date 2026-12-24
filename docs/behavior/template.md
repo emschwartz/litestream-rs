@@ -466,12 +466,17 @@ Every `SnapshotCause` variant (`core/src/fault.rs`). A snapshot reads every page
 
 Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). Its replicator ends the read transaction while it holds no writes, so the WAL can restart (FS-1). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
 
-Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve never do (`docs/decisions/D610.md`).
+These two are the whole enum: every other persistent cause keeps the engine trying (`docs/decisions/D610.md`, `docs/decisions/D774.md`), and the table after this one says what to do about each.
 
 | `StopCause` | Stops the engine? | Why continuing is unsafe | What the operator does |
 |---|---|---|---|
 | `OtherWriter` | **Yes** | Two writers on one prefix give one transaction id two contents, and each one's retention can delete the other's files. Continuing would damage a history this engine does not own | Find the other replicator. Stop one. If this database is the right one, run `lsr trust-local <db> --replica <url>` (or remove the other's files) and start again. If the replica is the right one, restore from it with `lsr restore`. A restart alone stops again (BOOT-21, BOOT-22) |
 | `Shutdown` | **Yes** | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
+
+Causes that keep trying. None of them stops the engine:
+
+| Cause | Stops the engine? | Why continuing is unsafe | What the operator does |
+|---|---|---|---|
 | `StoreDenied` | No | Not unsafe. Health says so | Fix what the store's words name (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
 | `StoreRefused` | No | Not unsafe | Read the status in the log; fix the request's cause; restart |
 | `RemoteCorrupt` | No | Building on a corrupt object would make files that depend on it | Remove or replace the object named in the log; restart. A snapshot follows if the chain is broken |

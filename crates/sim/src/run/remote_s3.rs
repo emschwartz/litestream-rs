@@ -128,7 +128,7 @@ impl Runner {
                     None => self.w.remote_raw.deny_deletes(),
                 }
                 if refuses(fault) {
-                    self.expect(StopCause::StoreDenied);
+                    self.expect(DegradedCause::StoreDenied);
                 }
                 true
             }
@@ -314,7 +314,8 @@ impl Runner {
             .filter_map(|task| self.actor.degraded(*task).map(|degraded| degraded.cause))
             .collect();
         if let TickEnd::Done(Tick::Stopped(cause)) = ended {
-            reported.extend(DegradedCause::of(*cause));
+            reported
+                .extend((*cause == StopCause::OtherWriter).then_some(DegradedCause::OtherWriter));
         }
         // A task standing degraded on the WAL or the database says nothing of a request the
         // store refused in this tick.
@@ -1009,14 +1010,10 @@ fn published_over(event: &Event, part: &CarriedPart) -> bool {
 }
 
 /// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
-/// report that overtakes a refusal still in flight. The shutdown deadline and a bug tell an
-/// operator nothing of a refused part, and a finished drain is no stop at all.
+/// report that overtakes a refusal still in flight. The shutdown deadline tells an operator
+/// nothing of a refused part, and a finished drain is no stop at all.
 fn stops_for_an_operator(ended: &TickEnd<Tick>) -> bool {
-    matches!(
-        ended,
-        TickEnd::Done(Tick::Stopped(cause))
-            if !matches!(cause, lsr_core::StopCause::Shutdown | lsr_core::StopCause::Bug)
-    )
+    matches!(ended, TickEnd::Done(Tick::Stopped(StopCause::OtherWriter)))
 }
 
 /// The refusals one tick met, as [`Runner::judge_denials`] weighs them.
