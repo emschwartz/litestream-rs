@@ -365,7 +365,9 @@ impl Runner {
         // published. That holds for the upload task's own sends: a maintenance job's upload goes
         // on past a level-0 publish, so its refused parts stay owed (docs/decisions/D752.md).
         // No upload step polls a job's upload, whether or not it published, so those parts stay
-        // owed past one that did not too (docs/decisions/D768.md).
+        // owed past one that did not too. The tick may have polled the job, in its slice before
+        // the upload step (`crates/core/src/actor/drive.rs`): the event does not say
+        // (docs/decisions/D768.md).
         if owed.parts_only
             && !failed
             && let TickEnd::Done(Tick::Ran {
@@ -378,7 +380,7 @@ impl Runner {
                 Did::Put(_) if live.is_empty() => "http_fault.denial_ended_upload",
                 Did::Put(_) => "http_fault.denial_in_flight.past_publish",
                 Did::Nothing | Did::Listed { .. } | Did::AlreadyPut(_) | Did::Diverged { .. } => {
-                    "http_fault.denial_in_flight.other_step"
+                    "http_fault.denial_in_flight.past_no_publish"
                 }
             });
             self.denial_in_flight.extend(live);
@@ -424,8 +426,11 @@ impl Runner {
         let others = self.other_failures();
         // A job that ends before its step met a part's answer aborts the part's upload: a drain,
         // which runs no maintenance (`end_sliced` in `crates/core/src/actor/maintain.rs`), a failure of
-        // the job on something else, or a replan. The S3 store sends no abort for an upload whose
-        // failure the engine already collected, so an abort is never a refusal met and dropped.
+        // the job on something else, or a replan. An abort does not prove that. The S3 store sends
+        // none when a job ends on a failure it already collected, but the next upload's begin
+        // aborts that upload as an orphan (`crates/store-s3/src/orphans.rs`), and this judge
+        // cannot tell the two aborts apart: an engine that collects a job's refusal and drops it,
+        // or tries again without a report, can pass here (docs/decisions/D768.md).
         let aborted: Vec<String> = match self.w.remote_raw.wire() {
             Some(wire) => wire
                 .requests_from(self.requests_seen)
