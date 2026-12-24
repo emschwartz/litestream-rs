@@ -715,8 +715,8 @@ pub(crate) enum Action {
 pub enum Backoff {
     /// [`retry_wait`] from the attempt count.
     Doubling,
-    /// A wait the store named: the retry waits at least this long, and at
-    /// least the doubling one ([`backoff_wait`]).
+    /// A wait the store named: the retry waits at least this long, up to
+    /// [`MAX_BACKOFF`], and at least the doubling one ([`backoff_wait`]).
     After(Duration),
 }
 
@@ -794,15 +794,16 @@ pub fn retry_wait(attempt: NonZeroU32, interval: Duration) -> Duration {
 }
 
 /// The wait before retry `attempt`: the later of the doubling
-/// [`retry_wait`] and the store's named wait, never shorter than either. The
-/// one throttle rule: every actor task and every `MaintainState` level waits
-/// this long. The count, not the last wait, drives the doubling.
+/// [`retry_wait`] and the store's named wait, at most [`MAX_BACKOFF`] as every retry wait is,
+/// so a `Retry-After` of a day holds nothing for a day. The one throttle rule: every actor task
+/// and every `MaintainState` level waits this long. The count, not the last wait, drives the
+/// doubling.
 #[must_use]
 pub fn backoff_wait(backoff: Backoff, attempt: NonZeroU32, interval: Duration) -> Duration {
     let doubling = retry_wait(attempt, interval);
     match backoff {
         Backoff::Doubling => doubling,
-        Backoff::After(named) => doubling.max(named),
+        Backoff::After(named) => doubling.max(named.min(MAX_BACKOFF)),
     }
 }
 

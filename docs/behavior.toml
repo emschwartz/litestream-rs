@@ -894,11 +894,11 @@ notes = "Go reports `no space left on device` for a full replica directory as fo
 table = "Upload"
 id = "UP-3"
 circumstance = "429 or `SlowDown`"
-response = "retry, waiting the later of the store's `Retry-After` and the doubling wait"
+response = "retry, waiting the later of the store's `Retry-After` and the doubling wait, neither longer than five minutes"
 signal = "\"retrying\""
 at_risk = "Lag"
 recovery = "Automatic"
-detected_by = "sim::`store_429_retry_after`, core::`throttle_retry_after_honored`, core::`a_throttled_retention_delete_waits_the_later_of_both`"
+detected_by = "sim::`store_429_retry_after`, core::`throttle_retry_after_honored`, core::`a_throttled_retention_delete_waits_the_later_of_both`, core::`backoff_wait_is_the_later_of_doubling_and_the_named_wait_up_to_the_cap`"
 recovered_by = "sim::`store_429_retry_after`"
 
 [[row]]

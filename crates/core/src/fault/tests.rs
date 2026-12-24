@@ -828,8 +828,10 @@ fn from_source_maps_every_variant() {
     }
 }
 
+/// No retry waits longer than [`MAX_BACKOFF`], whoever named the wait: a `Retry-After` of a day
+/// is not a day.
 #[test]
-fn backoff_wait_is_the_later_of_doubling_and_the_named_wait() {
+fn backoff_wait_is_the_later_of_doubling_and_the_named_wait_up_to_the_cap() {
     let interval = Duration::from_secs(1);
     let third = NonZeroU32::new(3).unwrap();
     let wait = |backoff| backoff_wait(backoff, third, interval);
@@ -839,8 +841,12 @@ fn backoff_wait_is_the_later_of_doubling_and_the_named_wait() {
         Duration::from_secs(4)
     );
     assert_eq!(
-        wait(Backoff::After(Duration::from_secs(600))),
-        Duration::from_secs(600)
+        wait(Backoff::After(Duration::from_secs(200))),
+        Duration::from_secs(200)
+    );
+    assert_eq!(
+        wait(Backoff::After(Duration::from_secs(86_400))),
+        MAX_BACKOFF
     );
 }
 
