@@ -81,7 +81,8 @@
 //! without the job. Everything else is retained by the rules above, so the
 //! history after the kept restore point keeps rolling: it keeps one restore point and
 //! never freezes every delete. A kept restore point that does not plan on the listing is a
-//! hold.
+//! hold. A store without create-only writes degrades the upload task and keeps none
+//! (`docs/decisions/D779.md`).
 //!
 //! The candidates are sorted by key and cut to [`MAX_DELETE`]. Key order puts
 //! levels 0 to 8 before the snapshots, so the floor's snapshot is still listed
