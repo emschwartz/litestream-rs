@@ -33,7 +33,7 @@ fn checkpointing() -> ActorConfig {
     }
 }
 
-fn run(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> Vec<Tick> {
+pub(super) fn run(rig: &mut Rig, actor: &mut Actor, from: i64, until: i64) -> Vec<Tick> {
     let mut seen = Vec::new();
     let mut now = from;
     for _ in 0..10_000 {

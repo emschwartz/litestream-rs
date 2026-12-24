@@ -1,6 +1,7 @@
 //! A boot whose staging directory holds no level-0 file continues from the replica's newest
 //! level-0 file when the WAL still matches it.
 
+use super::local::run;
 use super::*;
 use crate::identity::counter::build::empty_schema_page;
 use crate::store::WriteMode;
@@ -303,10 +304,7 @@ fn one_wrong_header_read_of_a_large_newest_file_decides_nothing() {
 /// boot needs only where file 2 ends in the WAL, which its header says.
 #[test]
 fn a_pending_file_above_a_pruned_newest_file_costs_one_header_read() {
-    let (mut rig, mut actor) = caught_up();
-    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
-    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    let mut rig = pending_above_a_missing_copy();
     assert_eq!(staged(&rig).last(), Some(&3));
     let mark = rig.remote.reads_made();
     let mut actor = Actor::new(cfg());
@@ -325,10 +323,7 @@ fn a_pending_file_above_a_pruned_newest_file_costs_one_header_read() {
 /// it, so the boot waits, and deletes nothing it could not judge.
 #[test]
 fn a_pending_file_above_a_newest_file_that_does_not_read_stays_staged() {
-    let (mut rig, mut actor) = caught_up();
-    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
-    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    let mut rig = pending_above_a_missing_copy();
     super::witness::put_l0(&rig.remote.inner, 2, &[0x5a; 200]);
     let before = staged(&rig);
     let mut actor = Actor::new(cfg());
@@ -346,10 +341,7 @@ fn a_pending_file_above_a_newest_file_that_does_not_read_stays_staged() {
 /// own, so only the whole file, which does not verify, may refuse file 3.
 #[test]
 fn a_replica_header_with_other_salts_refuses_no_pending_file() {
-    let (mut rig, mut actor) = caught_up();
-    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
-    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
-    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    let mut rig = pending_above_a_missing_copy();
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let mut bytes = block_on((rig.remote.inner).read(&newest_staged_file_key(), 0, all)).unwrap();
     // The first byte of the first salt.
@@ -412,4 +404,136 @@ fn a_boot_that_drops_staged_files_lists_each_level_once_an_attempt() {
         rig.remote.lists() - lists,
         2 * u32::try_from(Level::ALL.len()).unwrap()
     );
+}
+
+/// Transaction 3 waits in staging, which no longer holds 2, the replica's newest file.
+fn pending_above_a_missing_copy() -> Rig {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
+    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    rig
+}
+
+/// Changes one bit of the replica's `key` halfway from its header to its end.
+fn damage_halfway(rig: &Rig, key: &FileKey) {
+    let mut bytes = Vec::new();
+    loop {
+        let at = u64::try_from(bytes.len()).unwrap();
+        let piece = block_on(rig.remote.inner.read(key, at, ReadLen::CHUNK)).unwrap();
+        bytes.extend_from_slice(&piece);
+        if u64::try_from(piece.len()).unwrap() < ReadLen::CHUNK.get() {
+            break;
+        }
+    }
+    let body = bytes.len().midpoint(lsr_ltx::HEADER_LEN);
+    bytes[body] ^= 1;
+    super::second_writer::put_whole(&rig.remote.inner, key, &bytes);
+}
+
+/// Restores the latest state, or the file the restore refused.
+fn latest(rig: &Rig) -> Result<MemSink, FileKey> {
+    let sink = MemSink::new();
+    let target = RestoreTarget::Latest;
+    match block_on(restore(&rig.remote.inner, target, sink.clone())) {
+        Ok(_) => Ok(sink),
+        Err(crate::restore::RestoreError::File { key, .. }) => Err(key),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// Starts over a replica whose newest file, `key`, is damaged where the start does not read it
+/// (docs/decisions/D766.md). The start goes on: every commit reaches the replica, and the tasks
+/// report no more than `reports`. A restore of the latest state is refused, naming the file, never
+/// wrong. The next level-9 snapshot, within a day, makes it work again and ends the report, with no
+/// operator.
+fn a_start_passes_over_damage(mut rig: Rig, key: FileKey, reports: &[(Task, DegradedCause)]) {
+    damage_halfway(&rig, &key);
+    let reported = |actor: &Actor| -> Vec<(Task, DegradedCause)> {
+        let cause = |task| actor.degraded(task).map(|degraded| (task, degraded.cause));
+        TASKS.into_iter().filter_map(cause).collect()
+    };
+
+    let mut actor = Actor::new(cfg());
+    no_stop(&run(&mut rig, &mut actor, T0 + 1_000, T0 + 30_000));
+    rig.commit(40);
+    no_stop(&run(&mut rig, &mut actor, T0 + 30_001, T0 + 60_000));
+    let sent = ranges(&rig.remote).last().map(|(_, newest)| *newest);
+    assert_eq!(staged(&rig).last().copied(), sent);
+    assert_eq!(reported(&actor), reports);
+    assert_eq!(latest(&rig).unwrap_err(), key);
+
+    no_stop(&run(&mut rig, &mut actor, T0 + 86_000_000, T0 + 86_400_000));
+    assert_eq!(restored(&rig), 40);
+    assert_eq!(reported(&actor), []);
+}
+
+/// A later transaction's file: the first level-1 merge reads it, so maintenance reports it until
+/// the snapshot.
+#[test]
+fn a_start_goes_on_past_damage_it_does_not_read_and_maintenance_reports_it() {
+    let reports = [(Task::Maintenance, DegradedCause::RemoteCorrupt)];
+    let two = newest_staged_file_key();
+    a_start_passes_over_damage(pending_above_a_missing_copy(), two, &reports);
+    let (rig, _, _) = wiped_over_a_large_file();
+    rig.wal.force_restart();
+    a_start_passes_over_damage(rig, two, &reports);
+}
+
+/// The replica's first snapshot, the only file it holds: no merge reads it, so nothing reports it,
+/// as nothing does under Go.
+#[test]
+fn a_start_goes_on_past_damage_in_the_first_snapshot_and_nothing_reports_it() {
+    let one = FileKey::snapshot(Txid::MIN);
+    let (mut rig, mut actor) = caught_up();
+    stage_held(&mut rig, &mut actor, &[2], T0 + 1);
+    block_on(rig.staging.inner.delete(&[FileKey::staged(Txid::MIN)])).unwrap();
+    a_start_passes_over_damage(rig, one, &[]);
+
+    let mut rig = Rig::new();
+    let pages: Vec<_> = (1..=2_400).map(|n| (pg(n), noise(n))).collect();
+    rig.wal.append_tx(&pages, nz(2_400));
+    rig.settle(&mut Actor::new(cfg()), T0);
+    assert_eq!(ranges(&rig.remote), [(1, 1)]);
+    rig.staging = Counting::default();
+    rig.wal.force_restart();
+    a_start_passes_over_damage(rig, one, &[]);
+}
+
+/// The first snapshot of a larger database, under the copy of the whole database that a start
+/// takes when the WAL no longer continues the replica. Above a snapshot of 16 MiB or more a restore
+/// looks for such a copy and starts from it, so the latest state restores at once; Go's restore
+/// always starts from the snapshot. Below that size the restore reads the snapshot and is refused.
+#[test]
+fn a_whole_copy_above_a_damaged_first_snapshot_restores_when_the_snapshot_is_large() {
+    let one = FileKey::snapshot(Txid::MIN);
+    for (pages, large) in [(28_000, false), (33_000, true)] {
+        let mut rig = Rig::new();
+        let database: Vec<_> = (1..=pages).map(|n| (pg(n), noise(n))).collect();
+        rig.wal.append_tx(&database, nz(pages));
+        no_stop(&run(&mut rig, &mut Actor::new(cfg()), T0, T0));
+        let size = Rig::files(&rig.remote, Level::SNAPSHOT)[0].size;
+        assert_eq!(size >= crate::plan::WHOLE_BASE_MIN_BYTES, large, "{size}");
+        for (n, page) in &database {
+            rig.db.write_page(*n, page);
+        }
+        rig.staging = Counting::default();
+        rig.wal.force_restart();
+        damage_halfway(&rig, &one);
+
+        no_stop(&run(
+            &mut rig,
+            &mut Actor::new(cfg()),
+            T0 + 1_000,
+            T0 + 10_000,
+        ));
+        assert_eq!(ranges(&rig.remote), [(1, 1), (2, 2)]);
+        match latest(&rig) {
+            Ok(sink) => {
+                assert!(large, "the restore did not read the snapshot");
+                assert_eq!(sink.published().unwrap().page(2), Some(noise(2)));
+            }
+            Err(refused) => assert_eq!((refused, large), (one, false)),
+        }
+    }
 }

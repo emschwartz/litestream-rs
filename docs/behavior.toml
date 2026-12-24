@@ -43,7 +43,7 @@ recovered_by = "compat::`rust_resumes_from_go_meta`"
 [[row]]
 table = "Boot"
 id = "BOOT-4"
-circumstance = "Staged files above the replica's newest transaction exist (pending uploads). Each is read whole and verified, and must start where the file before it ended in the WAL (the replica's newest file, for the first), or at a WAL generation's first frame (`witness.rs`, D175)"
+circumstance = "Staged files above the replica's newest transaction exist (pending uploads). Each is read whole and verified, and must start where the file before it ended in the WAL, or at a WAL generation's first frame (`witness.rs`, D175). For the first, the file before it is the replica's newest: its staged copy says where it ended, or, when that copy is gone, the 100-byte header of the replica's object, the only part of it the boot reads (`docs/decisions/D766.md`)"
 response = "continue: each is uploaded as staged, as Go uploads it"
 signal = "none"
 at_risk = "None"
@@ -168,7 +168,7 @@ at_risk = "Replication does not start. Lag grows without bound"
 recovery = "An operator removes or replaces the object"
 detected_by = "sim::`remote_bitrot_on_list_read`, core::`with_nothing_staged_a_bad_read_of_the_replicas_newest_file_fails_the_boot_and_no_more`, core::`with_staging_behind_a_bad_read_of_the_replicas_newest_file_is_never_another_writer`, core::`a_pending_file_above_a_newest_file_that_does_not_read_stays_staged`"
 recovered_by = "sim::`remote_bitrot_on_list_read`"
-notes = "The scenario flips one byte on one read of a sound object, which heals by itself. The operator recovery is **untested**. Damage in a part the boot does not read is not reported: the boot goes on, and the restore or merge that reads the object refuses it (`docs/decisions/D766.md`)"
+notes = "The scenario flips one byte on one read of a sound object, which heals by itself. The operator recovery is **untested**. Damage in a part the boot does not read is BOOT-32's"
 
 [[row]]
 table = "Boot"
@@ -353,6 +353,18 @@ recovery = "Grant the two actions or add an `AbortIncompleteMultipartUpload` lif
 detected_by = "core::`a_refused_scratch_sweep_does_not_hold_the_boot`, core::`a_refused_scratch_sweep_is_not_asked_again`, core::`only_a_refusal_of_the_scratch_sweep_is_skipped`, sim::`a_refused_scratch_sweep_never_holds_the_boot`, sim::`a_permission_refusal_of_the_boot_sweep_is_skipped_and_reports_no_refusal`, sim::`only_a_refusal_of_the_sweep_is_exempt`, compat::`s3::over_s3_lsr_runs_on_the_policy_litestreams_guide_publishes`, plant::`scratch-sweep-refusal-stops-boot`, plant::`boot-swallows-a-denied-listing`, plant::`boot-sweep-skip-not-noted`"
 recovered_by = "sim::`a_refused_scratch_sweep_never_holds_the_boot`"
 notes = "Go sweeps nothing, so a drop-in replacement must start under Go's policy. Found by a review of what a first start under that policy does; a refusal here said nothing about the replica's contents, yet it held the application's writes under `hold-start`. The simulator's refusal judge exempts exactly this: any refusal of ListMultipartUploads or an abort while the engine has not judged its boot, counted as `http_fault.sweep_denied`, and then demands the engine noted the skip; every other refusal, a refused listing of the replica included, is still owed a report"
+
+[[row]]
+table = "Boot"
+id = "BOOT-32"
+circumstance = "The replica's newest file (level 0, or the first snapshot `0009/1-1` when that is the newest) is damaged in a part the boot does not read. Either later files wait in staging and its staged copy is gone: the boot reads its 100-byte header, or nothing when the first waiting file starts a WAL generation. Or staging is gone, the WAL restarted or is missing, and the file is over 1 MiB: the boot reads its first 1 MiB and its header, unless the counter walk (BOOT-22) reads it whole"
+response = "continue, as Go does: new files go up above the damaged one. The engine does not repair it, and takes no snapshot of its own for it (`docs/decisions/D173.md`, `docs/decisions/D423.md`, `docs/decisions/D766.md`)"
+signal = "`remote_corrupt` on the maintenance task, from the first level-1 merge (about 30 s) to the first pass after the next level-9 snapshot; `/healthz` stays 200, and sync and upload are healthy. None when the damaged file is the first snapshot, which no merge reads: `lsr verify` and the scheduled verify (`validation.interval`, off by default) are the checks for damage at rest"
+at_risk = "Restores of the latest state are refused with an error that names the file, never wrong, until the next level-9 snapshot (up to 24 h by default). They work sooner when the start took a copy of the whole database above a snapshot of 16 MiB or more: a restore starts from that copy, where Go's starts from the snapshot. The damaged transaction itself does not restore"
+recovery = "Automatic at the next level-9 snapshot, or an operator requests one"
+detected_by = "core::`a_start_goes_on_past_damage_it_does_not_read_and_maintenance_reports_it`, core::`a_start_goes_on_past_damage_in_the_first_snapshot_and_nothing_reports_it`, core::`a_whole_copy_above_a_damaged_first_snapshot_restores_when_the_snapshot_is_large`"
+recovered_by = "core::`a_start_goes_on_past_damage_it_does_not_read_and_maintenance_reports_it`, core::`a_start_goes_on_past_damage_in_the_first_snapshot_and_nothing_reports_it`"
+notes = "Damage in a part the boot does read is BOOT-14"
 
 [[row]]
 table = "Running"
@@ -1168,12 +1180,11 @@ id = "MAINT-3"
 circumstance = "A merge input does not decode"
 response = "degraded, `RemoteCorrupt`, kept on that level's own wait; other levels, the snapshot and deletes keep being planned"
 signal = "`remote_corrupt` on maintenance"
-at_risk = "The level above stops advancing past the bad file. Restores through level 0 still work while its files are retained"
-recovery = "An operator"
-detected_by = "core::`job_retry_reports_the_levels_wait`, core::`the_earliest_wake_time_wins_and_a_ready_level_is_not_held_by_a_waiting_one`, core::`a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing`, sim::`corrupt_l1_publish_then_power_loss`, sim::`corrupt_l2_publish_then_power_loss`"
+at_risk = "The level above stops advancing past the bad file. Restores through level 0 still work while its files are retained; when the bad file is a level-0 one, restores of its transaction and of those after it are refused"
+recovery = "A bad level-0 file: automatic at the next level-9 snapshot, up to 24 h by default (BOOT-32). A bad file of a higher level: an operator"
+detected_by = "core::`a_start_goes_on_past_damage_it_does_not_read_and_maintenance_reports_it`, core::`job_retry_reports_the_levels_wait`, core::`the_earliest_wake_time_wins_and_a_ready_level_is_not_held_by_a_waiting_one`, core::`a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing`, sim::`corrupt_l1_publish_then_power_loss`, sim::`corrupt_l2_publish_then_power_loss`"
 recovered_by = "sim::`corrupt_l1_publish_then_power_loss`, sim::`corrupt_l2_publish_then_power_loss`"
-no_test = "response and signal: code only"
-notes = "core `a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing` shows the merge refuses a rotten input and publishes nothing. No test asserts the row's response and signal. `job_retry_reports_the_levels_wait` injects a failed upload of the output, not a rotten input"
+notes = "core `a_flipped_byte_in_any_input_names_that_input_and_publishes_nothing` shows the merge refuses a rotten input and publishes nothing. The signal and the recovery of a bad level-0 file are the first test's; no test shows a rotten input leaving other levels planned. `job_retry_reports_the_levels_wait` injects a failed upload of the output, not a rotten input"
 
 [[row]]
 table = "Maintenance and retention"
