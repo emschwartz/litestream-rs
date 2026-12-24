@@ -1279,7 +1279,7 @@ circumstance = "Someone else deleted files from the middle of the history (an op
 response = "A hole after the newest snapshot holds retention (MAINT-8) and is reported. Nothing repairs it: no re-put from staging, no snapshot (D423). Restores of the affected range refuse with `Gap`, never a shorter history. The engine keeps uploading. The next scheduled snapshot starts a clean chain"
 signal = "`Waiting { held: Hole }`, and `replica_hole` on the maintenance task in `Health.degraded` (`/healthz` `degraded[]`, `lsr_degraded{task=\"maintenance\"}`; `/healthz` stays 200), dated from the first pass that held on it, until a whole listing shows none (`docs/decisions/D423.md`)"
 at_risk = "The transactions in the hole, until the next snapshot. Restores to the latest state fail meanwhile"
-recovery = "Automatic at the next snapshot (up to 24 h), or an operator requests one"
+recovery = "Automatic at the next level-9 snapshot (up to 24 h); to have one at once, stop the process and run `lsr replicate -once -force-snapshot`"
 detected_by = "sim::`removing_a_file_a_boot_built_on_loses_its_transaction`, core::`level_holes::a_level_zero_file_deleted_from_outside_makes_restore_refuse_with_a_gap`, core::`level_holes::the_hole_report_ends_when_a_snapshot_passes_the_hole`"
 notes = "The report comes from retention's trust gate, so it needs retention on (the default) and a listing: with retention off nothing is reported. A short pass lists a tail and only sets the report; a whole listing ends it. The time to heal is tested only with a snapshot every 100 s"
 
