@@ -29,9 +29,9 @@ pub(crate) mod cases {
     use lsr_core::conformance::block_on;
     use lsr_core::{
         ContiguousChain, Depth, Did, Due, FakeClock, FileKey, Inventory, Job, L0Retention, Level,
-        MaintainState, Maintenance, MemSink, MemStore, NewestStagedFile, ObjectStore, PlanOutcome,
-        RestoreError, RestoreTarget, Restored, Upload, UploadState, due, plan_reference, restore,
-        upload_next, verify,
+        ListedTime, MaintainState, Maintenance, MemSink, MemStore, NewestStagedFile, ObjectStore,
+        PlanOutcome, RestoreError, RestoreTarget, Restored, Upload, UploadState, due,
+        plan_reference, restore, upload_next, verify,
     };
     use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
     use lsr_store_s3::{
@@ -182,13 +182,14 @@ pub(crate) mod cases {
         fn inventory_with_created_at(&self) -> Inventory {
             let store = self.store();
             block_on(async {
-                Inventory::load(&store)
-                    .await
-                    .unwrap()
-                    .with_created_at(&store)
-                    .await
+                let listed = Inventory::load(&store).await.unwrap();
+                let mut files = listed.files().to_vec();
+                let read = store.created_at_many(&files).await;
+                for (file, created_at) in files.iter_mut().zip(read) {
+                    file.listed = ListedTime::Created(created_at.unwrap());
+                }
+                Inventory::from_files(files).unwrap()
             })
-            .unwrap()
         }
     }
 
@@ -446,36 +447,17 @@ pub(crate) mod cases {
         }
     }
 
-    fn files_rows(rig: &Rig) -> Vec<Row> {
+    /// What `lsr ltx -level all` sends.
+    fn listing_row(rig: &Rig) -> Row {
         let store = rig.store();
-        let (inventory, plain) = rig.counted(|| block_on(Inventory::load(&store)).unwrap());
+        let (inventory, counts) = rig.counted(|| block_on(Inventory::load(&store)).unwrap());
         assert_eq!(inventory.files().len(), FILES);
-        let (with_created_at, counts) = rig.counted(|| {
-            block_on(async {
-                Inventory::load(&store)
-                    .await
-                    .unwrap()
-                    .with_created_at(&store)
-                    .await
-                    .unwrap()
-            })
-        });
-        assert_eq!(with_created_at.files().len(), FILES);
-        assert_eq!(store.created_at_stats().fell_back, 0);
-        vec![
-            Row {
-                what: "lsr files".to_owned(),
-                counts: plain,
-                per_file_heads: FILES,
-                note: "listed times, no created-at time read".to_owned(),
-            },
-            Row {
-                what: "lsr files --created-at".to_owned(),
-                counts,
-                per_file_heads: FILES,
-                note: "one HEAD per file, by request".to_owned(),
-            },
-        ]
+        Row {
+            what: "lsr ltx -level all".to_owned(),
+            counts,
+            per_file_heads: FILES,
+            note: "listed times, no created-at time read".to_owned(),
+        }
     }
 
     fn tick_row(rig: &Rig, what: &str, config: &Maintenance) -> (Row, Due) {
@@ -663,12 +645,11 @@ pub(crate) mod cases {
     }
 
     #[test]
-    fn files_reads_no_created_at_unless_asked() {
+    fn a_listing_sends_no_head() {
         let rig = Rig::build();
-        let rows = files_rows(&rig);
-        rows.iter().for_each(Row::print);
-        let heads: Vec<usize> = rows.iter().map(|row| row.counts.head).collect();
-        assert_eq!(heads, [0, FILES]);
+        let row = listing_row(&rig);
+        row.print();
+        assert_eq!(row.counts.head, 0, "{}", row.what);
     }
 
     /// The record: run with --no-capture to read the table.
@@ -691,7 +672,7 @@ pub(crate) mod cases {
             verify_row(&rig, Depth::Contents),
         ]);
         rows.extend([boot_row(&rig), recover_row(&rig)]);
-        rows.extend(files_rows(&rig));
+        rows.push(listing_row(&rig));
         print_table(&rows);
     }
 

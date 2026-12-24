@@ -54,7 +54,7 @@ A Cargo workspace (decision D1: its own repository). Each crate is `crates/<name
 | `sidecar` | The `replicate` daemon (phase 4): Go's command line and config, many databases in one process, signals, `-exec`, `/metrics`, `/healthz` | Opens no database file itself; refuses what it would run differently from Go |
 | `sim` | In-memory store with a fault schedule, synthetic WAL source, model oracle, seeded scenario generator | Dev only |
 | `compat` | Go fixture generator, pinned Go binaries, cross-restore tests, golden fixtures | Dev only |
-| `cli` | The `lsr` binary: `restore`, `verify`, `files`, `config check`; `replicate` is the sidecar | Stdout carries only the result; one closed exit-code table |
+| `cli` | The `lsr` binary: `restore`, `verify`, `ltx`, `config check`; `replicate` is the sidecar | Stdout carries only the result; one closed exit-code table |
 | `fuzzing` | Fuzz targets as plain functions over bytes, replayed over the committed corpus in the test suite (`fuzz/` drives them with cargo-fuzz) | Dev only |
 
 Traits at the core boundary: `Clock`, `Sleeper`, `Entropy`, `ObjectStore` (the replica, and the local L0 staging directory through the same trait), `WalSource`, `PageSource`, `Checkpointer`, `DatabaseSink` (where a restore writes). `EventSink` is the replica crate's, for the application.
