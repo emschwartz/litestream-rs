@@ -2710,6 +2710,7 @@ mod levels_above_top;
 mod listing;
 mod live;
 mod local;
+mod merge_reads;
 mod newest_replica_file;
 mod no_wal_yet;
 mod once;
