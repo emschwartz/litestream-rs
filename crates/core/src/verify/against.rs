@@ -137,8 +137,9 @@ impl Verified {
 
 /// Checks the replica `store` holds at [Depth::Names](super::Depth::Names), then restores [LivePages::txid]
 /// and compares it with `live`. Costs the listing and one restore's reads (the files of
-/// that transaction's plan); memory is a restore's read buffers and a map entry a page on each
-/// side, about 53 bytes a page for the two.
+/// that transaction's plan). Memory is a restore's read buffers (up to about 82 MiB from S3 at
+/// the default `concurrency`, `docs/decisions/D772.md`) and, at its peak, about 60 bytes a page:
+/// a map entry a page on each side and both sides' page numbers while they are compared.
 ///
 /// # Errors
 /// [VerifyError] when a listing or a read fails: that says nothing about the replica.

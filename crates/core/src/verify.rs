@@ -35,7 +35,8 @@
 //! with its created-at time, and the rest of a longer one as one stream; the dry
 //! run reads as a restore does. [Report::files_read] and [Report::bytes_read]
 //! count both. Memory is the walk's one decoder and chunk, then a restore's read
-//! buffers and about 26 bytes a page for the dry run's sink.
+//! buffers (up to about 82 MiB from S3 at the default `concurrency`,
+//! `docs/decisions/D772.md`) and about 26 bytes a page for the dry run's sink.
 //!
 //! Only what stops the walk is an error ([VerifyError]): a failed listing or a
 //! failed read. A damaged file is a finding, never an error, and a file that
