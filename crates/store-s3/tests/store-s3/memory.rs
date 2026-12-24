@@ -18,8 +18,8 @@
 //!   part size held about its own length (measured: 6 GB for four uploads of 1.5 GiB at 100 MiB
 //!   parts and a concurrency of 10), whatever the live count said.
 //! - An upload written from a file it can read again (`Upload::write_from`) holds no part:
-//!   a digest and a few tallies for each, and one 256 KiB read for each request being sent,
-//!   whatever the part size.
+//!   a digest and a few tallies for each, and at most [`CELLS_PER_REQUEST`] reads of 256 KiB
+//!   on their way to the socket for each request being sent, whatever the part size.
 //! - A restore holds one chunk: each file is one GET whose body is read from the connection
 //!   4 MiB at a time as the decoder takes it, whatever the database's size.
 
@@ -418,12 +418,25 @@ impl Again for OnDisk {
     }
 }
 
-/// What an upload written from a file may hold for each request being sent, whatever the
-/// part size: the 256 KiB read again and the client's buffers (measured: 768 KiB a request).
-const FROM_A_FILE_EACH: usize = 768 * KIB;
+/// Reads of 256 KiB one request being sent can have alive at once. The store's channel holds
+/// one, or one is being read; the transport's feed holds one while its own channel of one is
+/// full; and hyper queues frames while under 408 KiB are unwritten, which is three blocks when
+/// the first is partly written (a partly written block stays allocated whole). How many are
+/// alive depends on how fast the server reads.
+const CELLS_PER_REQUEST: usize = 6;
 
-/// What it may hold besides: the tallies, the read buffer this test hands over (256 KiB) and
-/// the results.
+/// What an upload written from a file may hold for each request being sent, whatever the
+/// part size: the most reads that can be alive, 6 x 256 KiB = 1.5 MiB.
+///
+/// The whole bound is `concurrency` of these plus [`FROM_A_FILE_MARGIN`]: 3 x 1.5 MiB + 1 MiB =
+/// 5.5 MiB at three, 5 x 1.5 MiB + 1 MiB = 8.5 MiB at five. At the smallest part and five at a
+/// time that is above one part (8.5 MiB against 5 MiB), and it is still "holds no part":
+/// of the part size, only 16 bytes of tally for every 256 KiB grow with it, and holding the
+/// parts in flight would be 5 x 5 MiB = 25 MiB.
+const FROM_A_FILE_EACH: usize = CELLS_PER_REQUEST * 256 * KIB;
+
+/// What it may hold besides: the tallies, the read buffer this test hands over (256 KiB), the
+/// requests' own state and the results.
 const FROM_A_FILE_MARGIN: usize = MIB;
 
 /// Uploads a file of `total` bytes that never repeat, handing the store each 256 KiB with
@@ -485,26 +498,27 @@ fn assert_upload_from_a_file_holds_no_part(part: usize, concurrency: usize, tota
     let bound = concurrency * FROM_A_FILE_EACH + FROM_A_FILE_MARGIN;
     assert!(
         peak.extra <= bound,
-        "an upload from a file held {} bytes, over {bound}: {concurrency} parts of {part} are \
-         {} and none of them is to be held",
+        "an upload from a file held {} bytes, over {bound} ({concurrency} x {FROM_A_FILE_EACH} \
+         + {FROM_A_FILE_MARGIN}): holding the {concurrency} parts of {part} in flight would be {}",
         peak.extra,
         concurrency * part
     );
     assert!(
-        bound < part,
-        "the gate cannot tell a held part from the bound"
+        bound < concurrency * part,
+        "the gate cannot tell held parts from the bound"
     );
 }
 
 /// The gate of `docs/decisions/D222.md`: twelve parts of 16 MiB, three at a time, from a
-/// file. Held as buffers that is 48 MiB; from a file it is under 4 MiB.
+/// file. Held as buffers that is 48 MiB; from a file it is at most 5.5 MiB.
 #[test]
 fn an_upload_from_a_file_at_a_large_part_size_holds_no_part() {
     assert_upload_from_a_file_holds_no_part(16 * MIB, 3, 12 * 16 * MIB);
 }
 
 /// The same law at the smallest part, five at a time, and for an object that ends on a
-/// part that is not full: the bound follows the concurrency and never the part size.
+/// part that is not full: the bound follows the concurrency and never the part size. It is
+/// 8.5 MiB here, above one part and far under the 25 MiB of five held ([`FROM_A_FILE_EACH`]).
 #[test]
 fn an_upload_from_a_file_holds_the_same_at_any_part_size() {
     assert_upload_from_a_file_holds_no_part(PartSize::MIN.get().try_into().unwrap(), 5, 56 * MIB);
