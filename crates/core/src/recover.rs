@@ -131,7 +131,9 @@ pub enum LastPageCheck {
 /// The newest staged file, as a boot reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewestStagedFile {
-    /// A file that decodes and says where in the WAL it came from.
+    /// A file that says where in the WAL it came from. A staged one verified whole. The replica's
+    /// did too, or none of its pages could change `last_page` and two reads of its header agreed
+    /// (`remote`).
     Readable {
         /// Its transaction id.
         txid: Txid,
@@ -193,8 +195,8 @@ impl NewestStagedFile {
         if newest.key.range().min() != txid {
             return Ok(Some(unreadable));
         }
-        // The view comes from a read that verified the file whole: a header read on its own is
-        // covered by no checksum and decides nothing.
+        // The view of a staged file comes from a read that verified it whole: a header read on its
+        // own is covered by no checksum and decides nothing about staging.
         let view = match scanned.get(&txid) {
             Some(view) => view,
             None => match read_staged(staging, newest.key, wal).await? {
@@ -208,8 +210,9 @@ impl NewestStagedFile {
 
 /// One file being checked against the WAL on the read that verifies it: begun once its
 /// header is known, fed every page as the decoder yields it, and ended once the file verified
-/// whole. The WAL is read before the pages (the frame before the file's end) and once after them
-/// (the resume point), so the file itself is read once.
+/// whole, or with no page fed once it is [`Self::settled`]. The WAL is read before the pages (the
+/// frame before the file's end) and once after them (the resume point), so the file itself is read
+/// once.
 pub(crate) struct Compare<'w, R> {
     at: Origin,
     frame: Option<(BootWal<'w, R>, FrameCheck)>,
@@ -251,7 +254,8 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
     }
 
     /// Whether no page of the file can change what [`Self::end`] says: there is no WAL, or it
-    /// does not hold the frame the file ended on.
+    /// does not hold the frame the file ended on. A test holds the two to each other over every
+    /// kind of WAL (`a_settled_comparison_ends_the_same_whatever_pages_the_file_holds`).
     pub(crate) const fn settled(&self) -> bool {
         match &self.frame {
             None | Some((_, FrameCheck::Miss(Miss::Truncated | Miss::Moved))) => true,
@@ -267,7 +271,8 @@ impl<'w, R: Read + Seek> Compare<'w, R> {
         }
     }
 
-    /// The file verified whole: what it is as a position, `header` being its header.
+    /// What the file is as a position, `header` being its header: once it verified whole, or once
+    /// the comparison is [`Self::settled`].
     ///
     /// # Errors
     /// A failed WAL read.

@@ -1548,6 +1548,93 @@ proptest! {
     }
 }
 
+/// The law that lets a boot leave the rest of the replica's newest file unread: once
+/// [`Compare::settled`] says so, [`Compare::end`] gives one answer whatever pages the file holds.
+/// Every WAL a boot can meet here (as staged, grown, restarted, cut short, damaged, with a commit
+/// lost, gone) against a file that ends at each frame of each generation, and no page or up to two.
+#[test]
+fn a_settled_comparison_ends_the_same_whatever_pages_the_file_holds() {
+    const FRAME: usize = 24 + 512;
+    let grown = |commits: u32| {
+        let wal = fresh();
+        (0..commits).for_each(|_| commit(&wal, &[1], 3));
+        wal
+    };
+    let restarted = |commits: u32| {
+        let wal = fresh();
+        wal.force_restart();
+        (0..commits).for_each(|_| commit(&wal, &[1], 3));
+        wal
+    };
+    let mut wals: Vec<Option<FakeWal>> = vec![None];
+    for commits in 0..=2 {
+        wals.extend([Some(grown(commits)), Some(restarted(commits))]);
+    }
+    for keep in [0, 2, 4] {
+        let wal = grown(1);
+        wal.lose_frames_from(keep);
+        wals.push(Some(wal));
+    }
+    for frame in 0..5 {
+        let cut = grown(1);
+        cut.truncate_file(32 + frame * FRAME);
+        let damaged = grown(1);
+        damaged.corrupt_byte(32 + frame * FRAME + 30);
+        wals.extend([Some(cut), Some(damaged)]);
+    }
+    let page = |n: u32, fill: u8| {
+        let digest = lsr_ltx::PageChecksum::of(pg(n), &vec![fill; PS.bytes()]);
+        (pg(n), digest)
+    };
+    let pages: Vec<_> = (1..=3)
+        .flat_map(|n| (1..=3).map(move |fill| (n, fill)))
+        .collect();
+    let mut files = vec![Vec::new()];
+    for (n, fill) in &pages {
+        files.push(vec![page(*n, *fill)]);
+        files.extend(
+            pages
+                .iter()
+                .map(|(m, other)| vec![page(*n, *fill), page(*m, *other)]),
+        );
+    }
+
+    let (mut settled, mut pages_decide) = (0, 0);
+    for wal in &wals {
+        for from in [fresh().salts(), restarted(0).salts()] {
+            for end in 0..=6_u64 {
+                let size = end * u64::try_from(FRAME).unwrap();
+                let origin = WalOrigin::new(32, size, from.salt1, from.salt2).unwrap();
+                let range = lsr_ltx::TxidRange::single(txid(2));
+                let fields = crate::sync::header_fields(range, nz(3), PS, origin, ts(7), 0);
+                let header = lsr_ltx::Header::new(fields).unwrap();
+                let answer = |file: &[(PageNo, lsr_ltx::PageChecksum)]| {
+                    let mut reader = wal.as_ref().map(|wal| reader(wal.file_bytes()));
+                    let wal = reader
+                        .as_mut()
+                        .zip(wal.as_ref())
+                        .map(|(reader, wal)| BootWal {
+                            reader,
+                            committed: wal.committed_end(),
+                        });
+                    let mut compare = Compare::begin(Origin::of(&header).unwrap(), wal).unwrap();
+                    let settled = compare.settled();
+                    file.iter()
+                        .for_each(|(pgno, digest)| compare.page(*pgno, *digest));
+                    (settled, compare.end(&header).unwrap())
+                };
+                let (is_settled, empty) = answer(&[]);
+                let same = files.iter().all(|file| answer(file) == (is_settled, empty));
+                assert!(same || !is_settled, "{end} frames of {from:?}: {empty:?}");
+                settled += u32::from(is_settled);
+                pages_decide += u32::from(!same);
+            }
+        }
+    }
+    // Both kinds are reached: the pages do decide some answers, and those are never settled.
+    assert!(settled > 0 && pages_decide > 0, "{settled} {pages_decide}");
+}
+
 /// The newest staged file as a boot over `now` loads it, transaction 2's file staged as `file`,
 /// its read returning bit `flip.1` of byte `flip.0` flipped once.
 fn load_newest_flipped(now: &FakeWal, file: &[u8], flip: Option<(u64, u8)>) -> NewestStagedFile {
