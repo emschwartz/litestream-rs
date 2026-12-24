@@ -54,7 +54,9 @@ use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
-use crate::store::{CreateOnlyRefusal, RecorderCounts, RecorderEvent, is_uploaded_tx};
+use crate::store::{
+    CreateOnlyRefusal, RecorderCounts, RecorderEvent, is_uploaded_tx, staged_key_of,
+};
 use crate::world::TickEnd;
 
 /// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
@@ -1038,11 +1040,15 @@ fn unforeseen(
 
 /// Whether the engine can have create-only uploads of both keys in flight at once: the upload task
 /// sends one staged file at a time, and maintenance runs one merge at a time. The key of the
-/// initial `[1, 1]` base may be either's, since a first snapshot is merged into the same level.
+/// initial `[1, 1]` base may be either's, since a first snapshot is merged into the same level, but
+/// never both's: a first snapshot is merged from files the replica holds, so the upload task is
+/// past the base by then. The base beside a later staged file still passes for a merge's output
+/// beside it, which the keys alone cannot tell apart.
 fn in_flight_together(one: FileKey, other: FileKey) -> bool {
     let sent = is_uploaded_tx;
     let merged = |key: FileKey| key.level() != Level::ZERO;
-    (sent(one) && merged(other)) || (merged(one) && sent(other))
+    staged_key_of(one) != staged_key_of(other)
+        && ((sent(one) && merged(other)) || (merged(one) && sent(other)))
 }
 
 /// Where the commit's window starts again after a tick in which a fault fired: at the later of the
@@ -1176,11 +1182,13 @@ mod tests {
         let two_merged = three([merged, fkey(2, 1, 2), sent]);
         assert_eq!(excused(&two_merged, 0, 0), [(true, 1), (false, 3)]);
         // The initial base is a staged file sent to the snapshot level.
-        let base = [
-            refusal(fkey(9, 1, 1), 1, 10, 12),
-            refusal(merged, 2, 11, 13),
-        ];
-        assert_eq!(excused(&base, 0, 0), [(true, 1), (false, 2)]);
+        let base = fkey(9, 1, 1);
+        let beside_base = |key| [refusal(base, 1, 10, 12), refusal(key, 2, 11, 13)];
+        assert_eq!(excused(&beside_base(merged), 0, 0), [(true, 1), (false, 2)]);
+        // The same transaction's file twice is two sends of the upload task, at either level.
+        for again in [base, staged(1)] {
+            assert_eq!(excused(&beside_base(again), 0, 0), [(true, 1)], "{again:?}");
+        }
     }
 
     /// On a store without conditional writes a level-0 file begun before a merge's output was
