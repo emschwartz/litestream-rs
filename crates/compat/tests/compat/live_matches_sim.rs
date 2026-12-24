@@ -432,7 +432,7 @@ impl<S: WalSource, P: PageSource, C: Checkpointer> Engine<S, P, C> {
             &self.staging,
             &lsr_core::CheckpointConfig::default(),
             None,
-            &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
+            &mut || Timestamp::from_unix_millis(self.now),
         ))
         .expect("checkpoint");
         let did = format!("{:?} {:?}", done.outcome, done.staged.files());
