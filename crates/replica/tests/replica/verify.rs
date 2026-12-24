@@ -905,13 +905,20 @@ fn a_stop_during_a_paced_read_does_not_wait_for_the_next_poll() {
     assert!(parked.is_none());
     let (reading, go) = park.hold_next();
     clock.advance(EVERY);
-    reading
-        .recv_timeout(PATIENCE)
-        .expect("the verify's read never waited");
+    reading.recv_timeout(REAL_PATIENCE).unwrap_or_else(|err| {
+        panic!(
+            "the verify's read never waited ({err}): {:?}",
+            replicator.health()
+        )
+    });
+    // The thread is held inside the tick that reads, so the next tick counted is that one.
+    let before = replicator.health().counters.ticks;
     let stop = replicator.stop(PATIENCE);
     go.send(()).unwrap();
-    // The verify is in the store: the read is over, and the run's end will wake nothing.
-    gated.wait_entered();
+    // The read is over once its tick is. Not once the verify is in the store: a stop that ends
+    // before the verify's new thread first runs closes the hand-off, and that run never starts.
+    // One that does start stays behind the gate, so its end wakes nothing.
+    wait(&replicator, |h| h.counters.ticks > before);
     // Half a poll interval: a stop that waits for the poll is not there by then.
     moved_until(&replicator, &clock, (POLL, 30), |h| {
         matches!(h.phase, Phase::Stopped(_))
