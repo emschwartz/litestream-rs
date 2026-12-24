@@ -7,14 +7,14 @@
 //! sync step for the proof, then the same whole-database write the snapshot job makes, which
 //! replaces a file already at that position as Go's write does. The planner is not asked: it
 //! would call the snapshot idle at a position the newest snapshot already holds, where Go writes.
+//! A step that staged a file goes back to the drain first, which uploads it: the proof is kept
+//! and the snapshot written from it next, so level 9 never passes level 0.
 //!
 //! It runs once and is never retried, as Go returns the first error: a fault, or a step that
 //! cannot prove the position (a reset wal-index proves nothing until the next commit, which an
 //! idle database never makes), ends it as [`FinalSnapshot::Failed`] and the drain finishes
-//! without it, so the caller can say by name that the snapshot was not written. A step that
-//! staged new commits proves its position too: the snapshot is written there, and the drain then
-//! uploads the step's file. It is not cut by the drain's deadline once everything is uploaded:
-//! Go's `runOnce` has none.
+//! without it, so the caller can say by name that the snapshot was not written. It is not cut
+//! by the drain's deadline once everything is uploaded: Go's `runOnce` has none.
 
 use lsr_ltx::Txid;
 
@@ -94,13 +94,19 @@ impl Actor {
         let FinalSnapshot::Asked { tries } = self.kept.final_snapshot else {
             return None;
         };
-        let stepped = self.step(env).await;
+        // A proof kept from the step before is at the file the drain has uploaded since.
+        let kept = self.engine.snapshot_proof.take();
+        let stepped = match kept.filter(|proof| Some(proof.position().txid()) == self.staged()) {
+            Some(proof) => Ok(Stepped::Synced {
+                files: 0,
+                proof: Some(proof),
+            }),
+            None => self.step(env).await,
+        };
         let proof = match stepped {
-            // The proof stands whether or not this step staged a file, and the drain uploads
-            // what it staged before it ends. Waiting for a step with nothing new would never
-            // end while the application commits.
             Ok(Stepped::Synced {
-                proof: Some(proof), ..
+                files: 0,
+                proof: Some(proof),
             }) => proof,
             Ok(Stepped::Synced {
                 files: 0,
@@ -118,7 +124,14 @@ impl Actor {
             }
             other @ Ok(_) => {
                 return Some(match self.stepped(other, now) {
-                    Ok((files, _)) => self.ran(Event::Synced { files }, now),
+                    // Level 0 goes up before the snapshot, as Go uploads and then takes it
+                    // (`replicate.go:555-570`): a snapshot above a file the replica lacks makes
+                    // the next listing count that file as uploaded. A step for a proof alone
+                    // would stage every commit since, so this proof waits for the upload.
+                    Ok((files, proof)) => {
+                        self.engine.snapshot_proof = proof;
+                        self.ran(Event::Synced { files }, now)
+                    }
                     Err(tick) => tick,
                 });
             }
