@@ -201,7 +201,8 @@ fn once_gives_up_on_a_replica_that_stays_broken() {
     let daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
     let (status, out) = finish(daemon);
     assert_eq!(status.code(), Some(1), "{out}");
-    assert!(out.contains("msg=\"database not drained\""), "{out}");
+    assert!(out.contains("msg=\"replication degraded\""), "{out}");
+    assert!(out.contains("msg=\"database not drained,"), "{out}");
     assert!(out.matches("msg=retrying").count() >= 2, "{out}");
 }
 
