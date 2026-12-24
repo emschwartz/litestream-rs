@@ -31,6 +31,8 @@ pub mod defaults {
     pub const L0_RETENTION_CHECK_INTERVAL: GoDuration = GoDuration::from_secs(15);
     /// `shutdown-sync-timeout`: 30s (`DefaultShutdownSyncTimeout`).
     pub const SHUTDOWN_SYNC_TIMEOUT: GoDuration = GoDuration::from_secs(30);
+    /// `shutdown-timeout`: 30s (`main.go:397`).
+    pub const SHUTDOWN_TIMEOUT: GoDuration = GoDuration::from_secs(30);
 }
 
 /// A Go config file as litestream-rs runs it.
@@ -46,6 +48,7 @@ pub struct GoConfig {
     pub(crate) l0_retention_check_interval: Option<GoDuration>,
     pub(crate) retention_enabled: bool,
     pub(crate) shutdown_sync_timeout: GoDuration,
+    pub(crate) shutdown_timeout: GoDuration,
     pub(crate) validation_interval: Option<GoDuration>,
     pub(crate) logging: Logging,
     pub(crate) dbs: Vec<DbConfig>,
@@ -120,6 +123,11 @@ impl GoConfig {
     #[must_use]
     pub fn shutdown_sync_timeout(&self) -> GoDuration {
         self.shutdown_sync_timeout
+    }
+    /// `shutdown-timeout`: the bound on the daemon's whole shutdown, its `-exec` child included.
+    #[must_use]
+    pub fn shutdown_timeout(&self) -> GoDuration {
+        self.shutdown_timeout
     }
     /// `validation.interval`: how often the scheduled verify runs. `None` when unset, as Go
     /// leaves it; Go runs no validation at zero or less either.

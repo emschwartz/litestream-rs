@@ -11,8 +11,8 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Test and fuzz access: an encoder for files the strict one refuses, and unchecked
-# out-of-order page reads (`PageIndex`, `decode_frame`).
+# Test and fuzz access: an encoder for files the strict one refuses, and where a
+# file's LZ4 blocks lie.
 testing = []
 
 [dependencies]

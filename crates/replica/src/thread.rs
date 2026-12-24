@@ -24,8 +24,9 @@
 //! `Progress`, which only a booted engine overwrites: a fresh engine knows nothing yet, and
 //! an engine that cannot read the WAL knows no better. Until one has booted, what is left is
 //! counted high, never low, as the engine counts what it cannot read: the last booted
-//! engine's count, raised to the WAL file's length and to the staged files past the last
-//! transaction the replica held. A reading that fails leaves its count unknown, never low.
+//! engine's count, raised to the WAL file's length and, once a stop is asked for, to the
+//! staged files past the last transaction the replica held. A reading that fails, or is not
+//! taken, leaves its count unknown, never low.
 //!
 //! Fail-stop's write gate is this thread's too: a third connection ([`WriteGate`]), apart
 //! from the engine's two, that holds a write transaction while [`lsr_core::blocks_writes`]
@@ -559,6 +560,9 @@ impl Worker {
         self.seen.counters.ticks = self.seen.counters.ticks.saturating_add(1);
         if let Tick::Ran { event, .. } = &tick {
             self.count(event);
+            if ends_one_try(event) {
+                self.end_one_try(now);
+            }
             if matches!(
                 event,
                 EngineEvent::Synced { .. } | EngineEvent::Checkpointed { .. }
@@ -590,6 +594,15 @@ impl Worker {
             Tick::Drained { txid } => Turn::Done(StopOutcome::Drained { txid }),
             Tick::DeadlineReached(left) => Turn::Done(StopOutcome::DeadlineReached(left)),
             Tick::Stopped(cause) => self.stopped(cause),
+        }
+    }
+
+    /// A stop under a shutdown grace of zero is one try, as Go's shutdown sync timeout of
+    /// zero is (`db.go:1438`): once it has failed, the next tick meets a deadline that is now.
+    fn end_one_try(&mut self, now: Timestamp) {
+        if self.stop.is_some() && self.config.shutdown_grace.is_zero() {
+            self.stop = Some(now);
+            self.actor.begin_shutdown(now);
         }
     }
 
@@ -763,6 +776,7 @@ impl Worker {
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
+        self.end_one_try(now);
         self.observe(now);
         self.park_until(Some(until), false)
     }
@@ -794,6 +808,7 @@ impl Worker {
             Reopen::Replaced => DegradedCause::WalUnlinked,
         };
         let until = self.schedule_rebuild(cause, now);
+        self.end_one_try(now);
         let replaced = match reopen {
             Reopen::Replaced => true,
             Reopen::Failed => false,
@@ -834,6 +849,8 @@ impl Worker {
         let (wal_bytes, db_bytes) = self.sizes();
         let fail_stop = self.fail_stop();
         self.keep_gate(now);
+        // Before health is published, so whoever reads the stop there finds the WAL free.
+        self.end_stopped_read();
         let phase = self.phase();
         let degraded = self.degraded();
         let resnapshot = self.actor.pending_snapshot();
@@ -923,6 +940,22 @@ impl Worker {
             .then(|| later(now, self.config.poll_interval.get()));
     }
 
+    /// Ends the read transaction of a stopped engine that holds no writes. It replicates nothing
+    /// more, and the transaction would keep SQLite from restarting the WAL, which would grow with
+    /// the application's writes until the disk is full (`docs/decisions/D762.md`). Each health
+    /// reading ([`Self::left`]) takes it again, so each one is followed by this.
+    fn end_stopped_read(&self) {
+        let stopped = matches!(self.phase(), Phase::Stopped(_));
+        if stopped
+            && self.writes() == Writes::Allowed
+            && let Some(sqlite) = &self.sqlite
+        {
+            // A ROLLBACK of a read has no work to lose. One that fails leaves the lock held,
+            // which health shows as a growing WAL, and the next reading's release tries again.
+            let _still_held = sqlite.end_read();
+        }
+    }
+
     /// Whether writes are held now: the lock's own state, with the reason judged.
     fn writes(&self) -> Writes {
         match (self.gate.is_held(), self.blocked) {
@@ -977,12 +1010,17 @@ impl Worker {
     }
 
     /// What is left when no booted engine can measure it, counted high (see the module doc).
+    /// Staging is listed only once a stop was asked for: only a stop's report shows the count,
+    /// and after an outage the directory takes longer to list than a tick has.
     fn counted_high(&self) -> Unfinished {
         let kept = self.progress.left;
         let confirmed = self.progress.replicated.map(|(txid, _)| txid);
-        let staged = self
-            .tokio
-            .block_on(staged_past(&self.staging, confirmed, |_| ()));
+        let staged = self.stop.and_then(|_deadline| {
+            #[cfg(test)]
+            self.shared.staged_listings.fetch_add(1, Ordering::Relaxed);
+            self.tokio
+                .block_on(staged_past(&self.staging, confirmed, |_| ()))
+        });
         Unfinished {
             unsynced_wal_bytes: raised(kept.unsynced_wal_bytes, self.wal_len()),
             staged_not_uploaded: raised(kept.staged_not_uploaded, staged),
@@ -1033,6 +1071,18 @@ impl Worker {
             EnginePhase::Stopped(cause) => Phase::Stopped(cause),
         }
     }
+}
+
+/// Whether `event` ends a one-try stop: a task is degraded, so its failure has persisted (eight
+/// in a row) or waiting will not fix it.
+fn ends_one_try(event: &EngineEvent) -> bool {
+    // A store without create-only writes degrades on its first refusal, and the replacing write
+    // follows at once: nothing has persisted.
+    matches!(
+        event,
+        EngineEvent::Degraded { cause, .. }
+            if !matches!(cause, DegradedCause::ConditionalWritesUnsupported)
+    )
 }
 
 /// Hands `event` to `sink`, if there is one; a panic in it is counted in `panics`, never fatal.

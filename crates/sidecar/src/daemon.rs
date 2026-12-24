@@ -1,15 +1,16 @@
 //! One process, many databases: a replicator per database, a waiter for
 //! databases that do not exist yet, and one drain at the end.
 //!
-//! **Start.** In config order, per database: open its store (credentials from a source that
-//! does not answer yet open a store that asks again with each request, logged and reported
-//! by health, as Go's SDK fetches them per request); with
-//! `-restore-if-db-not-exists` (or the key) and no file, restore the newest state,
-//! once, a replica with no files being Go's "no backup found, starting fresh"; then
-//! `Replicator::start`, which returns once the read transaction pins the
+//! **Start.** Three passes, each in config order. Every database's store is opened
+//! (credentials from a source that does not answer yet open a store that asks again with each
+//! request, logged and reported by health, as Go's SDK fetches them per request). Then every
+//! database with `-restore-if-db-not-exists` (or the key) and no file is restored to the
+//! newest state, once, a replica with no files being Go's "no backup found, starting fresh";
+//! as in Go, none replicates before all are restored, and a signal meanwhile ends the start and
+//! the run. Then `Replicator::start` for each, which returns once the read transaction pins the
 //! WAL; the log sink goes in with it, before the thread runs, so no boot line is lost. A
-//! database that fails any of these is logged and left out; the others keep
-//! running (Go exits instead), and the exit code says so at the end.
+//! database that fails any of these is logged and left out; the others keep running (Go exits
+//! instead), and the exit code says so at the end.
 //!
 //! **Waiting.** A database whose file does not exist yet is checked again every
 //! `monitor-interval` by one waiter thread, which starts it once the file appears
@@ -18,11 +19,14 @@
 //! (an overlapping deploy, docs/decisions/D178.md), leaves the database waiting the same way
 //! when a waiter runs; under `-once` it is a failed start.
 //!
-//! **Stop.** The first SIGINT, SIGTERM or SIGHUP, the `-exec` child's exit (see
+//! **Stop.** The first SIGINT or SIGTERM, the `-exec` child's exit (see
 //! [`crate::supervise`]), or with `-once` the start finishing, ends the waiter and
-//! asks every replicator to stop within what is left of one deadline,
-//! `shutdown-sync-timeout` from that moment: all drain at once, so N databases take
-//! the budget once, not N times (Go closes them in turn). A second signal cuts every
+//! asks every replicator to stop within `shutdown-sync-timeout`, and within what is left of
+//! `shutdown-timeout` from that moment (of the sync timeout when that is longer), which also
+//! bounds the `-exec` child's stop: all drain at once, so N databases take the time once,
+//! not N times (Go closes them in turn). Under `-once` the drain has no deadline until a
+//! signal, as Go's `runOnce`, and each database gives up once it is degraded, where Go returns
+//! the error of a request that failed eight times. A second signal cuts every
 //! drain to nothing, and the cut is a state, not a one-off action: a database the waiter
 //! starts after it, and every drain the stop asks for after it, gets no time either.
 //! Each database's outcome is one log line.
@@ -42,19 +46,21 @@ use lsr_config::{DbPlan, Plan, ReplicaPlan};
 use lsr_core::Clock;
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Config, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
-    IfReplicationStops, Replicator, RestoreError, Runtime, StartError, StopOutcome, Trip,
-    Unfinished, lock, restore_if_missing,
+    Cancel, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
+    IfReplicationStops, Replicator, Restore, RestoreError, Runtime, StartError, StopOutcome, Trip,
+    Unfinished, lock, restore_if_missing_with,
 };
 
-use crate::exec::ChildEnd;
+use crate::exec::{ChildEnd, Wake};
 use crate::health::{Board, DbState, Entry};
 use crate::logging::{DbEvents, Logger, Value, stop_fields};
 use crate::signals;
 
-/// The line a drain that ran out of time logs: the replica holds nothing committed after the
-/// transaction it names, so a restore lacks those commits until the next start uploads them.
-const NOT_DRAINED: &str = "database not drained: deadline reached, the replica lacks every commit after last_replicated_txid";
+/// The line a drain that ran out of time, or gave up at its one try, logs: the replica holds
+/// nothing committed after the transaction it names, so a restore lacks those commits until the
+/// next start uploads them.
+const NOT_DRAINED: &str =
+    "database not drained, the replica lacks every commit after last_replicated_txid";
 
 /// How one database ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +69,7 @@ pub enum End {
     Stopped(StopOutcome),
     /// It never started: its store, restore or start failed.
     DidNotStart,
-    /// Its file never appeared.
+    /// Its file never appeared (under `-once` that is [`End::DidNotStart`]).
     NeverAppeared,
     /// It drained, through `txid`, but the level-9 snapshot `-force-snapshot` asked for was not
     /// written, for `why`.
@@ -159,10 +165,14 @@ impl Started {
 
     /// Cuts every drain to nothing, now and from now on.
     pub(crate) fn cut(&self) {
-        let mut drains = lock(&self.0);
-        drains.cut = true;
-        for replicator in &drains.replicators {
-            drop(replicator.stop(Duration::ZERO));
+        lock(&self.0).cut = true;
+        self.stop_within(Duration::ZERO);
+    }
+
+    /// Ends every drain within `within` from now; one with less time keeps it.
+    fn stop_within(&self, within: Duration) {
+        for replicator in &lock(&self.0).replicators {
+            drop(replicator.stop(within));
         }
     }
 
@@ -177,16 +187,102 @@ impl Started {
     }
 }
 
+/// How often [`Daemon::start`] looks whether the restores are done, between signals.
+const RESTORE_POLL: Duration = Duration::from_millis(50);
+
+/// What [`Daemon::start`] restores, and what may cut it short.
+pub(crate) struct Restores<'a> {
+    /// Go's `-restore-if-db-not-exists`.
+    pub(crate) all: bool,
+    /// Where a signal arrives.
+    pub(crate) wake: &'a Receiver<Wake>,
+}
+
+/// Runs every restore in `jobs`, one cancelled by `cancel` returning at once; the ones that
+/// failed, by their database's place in the plan.
+fn run_restores(
+    log: &Logger,
+    jobs: Vec<(usize, DbPlan, Arc<dyn DynStore>)>,
+    cancel: &Cancel,
+) -> Vec<(usize, Failure)> {
+    jobs.into_iter()
+        .filter_map(|(index, db, store)| {
+            let how = Restore {
+                config: db.config().clone(),
+                cancel: cancel.clone(),
+                ..Restore::default()
+            };
+            let failed = restore(log, db.path(), &store, &how).err()?;
+            Some((index, failed))
+        })
+        .collect()
+}
+
+/// Go's `restoreIfNeeded`.
+///
+/// A restore records a takeover record through what it restored, in the meta directory
+/// `how.config` names, so the replicator started on it builds on the replica instead of refusing it.
+fn restore(
+    log: &Logger,
+    path: &Path,
+    store: &Arc<dyn DynStore>,
+    how: &Restore,
+) -> Result<(), Failure> {
+    log.info(
+        "attempting restore before replication",
+        &[("path", path.into())],
+    );
+    match restore_if_missing_with(&**store, path, how) {
+        Ok(IfMissing::Restored(restored)) => {
+            log.info("restore completed", &[("path", path.into())]);
+            let msg = format!("takeover recorded through {}", restored.reached());
+            log.info(&msg, &[("path", path.into())]);
+        }
+        Ok(IfMissing::Exists) => log.info(
+            "database exists, skipping restore",
+            &[("path", path.into())],
+        ),
+        Ok(IfMissing::EmptyReplica) => {
+            log.info("no backup found, starting fresh", &[("path", path.into())]);
+        }
+        Err(error @ RestoreError::TrustRecord { .. }) => {
+            return Err(Failure {
+                msg: "restore completed but the takeover record could not be written",
+                error: error.to_string(),
+                transient: false,
+            });
+        }
+        Err(error) => {
+            return Err(Failure {
+                msg: "restore failed",
+                error: error.to_string(),
+                transient: false,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// How the daemon runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// The long-running daemon: a waiter retries a start that fails for a cause that passes by
     /// itself, and each replicator runs its whole maintenance schedule.
     Serving,
-    /// `-once`: no waiter, so such a start is a failed start (it would end clean without
-    /// replicating otherwise), and no replicator runs maintenance, as Go switches its monitors
-    /// off before it opens the store (`docs/decisions/D221.md`).
+    /// `-once`: no waiter, so such a start is a failed start, as is a database that does not
+    /// exist (it would end clean without replicating otherwise), and no replicator runs
+    /// maintenance, as Go switches its monitors off before it opens the store
+    /// (`docs/decisions/D221.md`). Each replicator's one drain gives up once it is degraded.
     Once,
+}
+
+/// When the drains of [`Daemon::stop`] must end.
+pub(crate) enum Deadline {
+    /// Within what is left of the shutdown that began then.
+    Since(lsr_ltx::Timestamp),
+    /// None until a signal arrives here, as Go's `runOnce` has none: under `-once` the drain is
+    /// the whole run.
+    AtSignal(Receiver<Wake>),
 }
 
 /// The daemon over a plan.
@@ -197,7 +293,11 @@ pub(crate) struct Daemon {
     clock: Arc<dyn Clock>,
     started: Started,
     board: Board,
+    /// `shutdown-sync-timeout`: what each database's drain may take.
     grace: Duration,
+    /// What the whole shutdown may take, the `-exec` child's stop included: Go's
+    /// `shutdown-timeout`, or the sync timeout when that is longer.
+    limit: Duration,
     slots: Arc<Mutex<Vec<Slot>>>,
 }
 
@@ -210,18 +310,21 @@ impl std::fmt::Debug for Daemon {
 }
 
 impl Daemon {
-    /// Opens every store and starts every database that exists; each appears on `board`.
-    /// When this returns, every database that exists has its read transaction held.
-    #[must_use]
+    /// Opens every store, restores every database that asks for it, then starts every database
+    /// that exists; each appears on `board`. When this returns, every database that exists has
+    /// its read transaction held.
+    ///
+    /// # Errors
+    /// A signal came while the restores ran: nothing was started.
     pub(crate) fn start(
         plan: &Plan,
-        restore_all: bool,
+        restores: Restores<'_>,
         log: Arc<Logger>,
         started: Started,
         board: Board,
         mode: Mode,
         if_replication_stops: IfReplicationStops,
-    ) -> Self {
+    ) -> Result<Self, Finished> {
         let daemon = Self {
             mode,
             if_replication_stops,
@@ -230,6 +333,7 @@ impl Daemon {
             started,
             board,
             grace: plan.shutdown_sync_timeout(),
+            limit: plan.shutdown_timeout().max(plan.shutdown_sync_timeout()),
             slots: Arc::new(Mutex::new(Vec::new())),
         };
         if plan.dbs().is_empty() {
@@ -237,14 +341,29 @@ impl Daemon {
                 .log
                 .error("no databases specified in configuration", &[]);
         }
-        for db in plan.dbs() {
-            let restore = db.restore_if_missing() || (restore_all && !db.from_dir());
-            let slot = daemon.open(db.clone(), restore);
-            let (path, kind) = (db.path().to_owned(), db.replica().kind());
+        let mut slots: Vec<Slot> = plan
+            .dbs()
+            .iter()
+            .map(|db| {
+                let restore = db.restore_if_missing() || (restores.all && !db.from_dir());
+                daemon.open(db.clone(), restore)
+            })
+            .collect();
+        if daemon.restore_missing(&mut slots, restores.wake) {
+            let cut = |slot: Slot| (slot.plan.path().to_owned(), End::DidNotStart);
+            return Err(Finished {
+                dbs: slots.into_iter().map(cut).collect(),
+                child: None,
+                app_held: None,
+            });
+        }
+        for mut slot in slots {
+            daemon.first_start(&mut slot);
+            let (path, kind) = (slot.plan.path().to_owned(), slot.plan.replica().kind());
             daemon.board.push(path, kind, slot.state.clone());
             lock(&daemon.slots).push(slot);
         }
-        daemon
+        Ok(daemon)
     }
 
     fn open(&self, plan: DbPlan, restore: bool) -> Slot {
@@ -272,46 +391,117 @@ impl Daemon {
                 None
             }
         };
-        let mut slot = Slot {
+        Slot {
             plan,
             store,
             restore,
             state: Entry::Failed,
             last_error: None,
-        };
-        if slot.store.is_some() {
-            match self.try_start(&slot, true) {
-                Ok(state) => slot.state = state,
-                Err(failure) => {
-                    // The waiter retries a slot that is waiting, as it does a file that
-                    // appears mid-creation.
-                    let failure = Failure {
-                        transient: failure.transient && self.mode == Mode::Serving,
-                        ..failure
-                    };
-                    if failure.transient {
-                        slot.state = Entry::Waiting;
-                    }
-                    self.failed(&mut slot, failure, false);
-                }
-            }
         }
-        slot
     }
 
-    /// Starts one database if its file exists; the `first` attempt restores a missing one that
-    /// asks for it, and logs the wait.
+    /// Restores every missing database that asks for it, before any replicates, as Go's `Run`
+    /// does (`replicate.go:305-310`). The restores run on a thread of their own, so that a
+    /// signal on `wake` cancels them, as Go cancels its (`replicate.go:106-110`): each removes
+    /// what it made, within the shutdown's time. Returns whether the start ends here: a signal
+    /// came, or there is no thread to restore on.
+    fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> bool {
+        let jobs: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.restore && !exists(slot.plan.path()))
+            .filter_map(|(index, slot)| {
+                let store = Arc::clone(slot.store.as_ref()?);
+                Some((index, slot.plan.clone(), store))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return false;
+        }
+        let cancel = Cancel::default();
+        let (log, theirs) = (Arc::clone(&self.log), cancel.clone());
+        let spawned =
+            lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, jobs, &theirs));
+        let thread = match spawned {
+            Ok(thread) => thread,
+            // A process with no thread to give has none for a replicator either.
+            Err(error) => {
+                let fields = [("error", error.to_string().into())];
+                self.log
+                    .error("cannot start a thread to restore on", &fields);
+                return true;
+            }
+        };
+        let mut cut_at = None;
+        while !thread.is_finished() {
+            match wake.recv_timeout(RESTORE_POLL) {
+                Ok(Wake::Signal(signal)) => {
+                    signalled(&self.log, signal);
+                    cancel.cancel();
+                    cut_at = Some(self.now());
+                }
+                Ok(Wake::ChildExited) | Err(RecvTimeoutError::Timeout) => {}
+                // No sender left, so no signal can come.
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // A restore that outlasts the shutdown's time, or a second signal, is left to end
+            // with the process.
+            if cut_at.is_some_and(|begun| self.left(begun).is_zero()) {
+                return true;
+            }
+        }
+        if cut_at.is_some() {
+            return true;
+        }
+        let failures = thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        for (index, failure) in failures {
+            if let Some(slot) = slots.get_mut(index) {
+                self.failed(slot, failure, false);
+            }
+        }
+        false
+    }
+
+    /// The first start of a database. One whose restore failed stays out.
+    fn first_start(&self, slot: &mut Slot) {
+        if slot.last_error.is_some() {
+            return;
+        }
+        match self.try_start(slot, true) {
+            Ok(state) => slot.state = state,
+            Err(failure) => {
+                // The waiter retries a slot that is waiting, as it does a file that appears
+                // mid-creation.
+                let failure = Failure {
+                    transient: failure.transient && self.mode == Mode::Serving,
+                    ..failure
+                };
+                if failure.transient {
+                    slot.state = Entry::Waiting;
+                }
+                self.failed(slot, failure, false);
+            }
+        }
+    }
+
+    /// Starts one database if its file exists; the `first` attempt logs the wait.
     fn try_start(&self, slot: &Slot, first: bool) -> Result<Entry, Failure> {
         let path = slot.plan.path();
         let Some(store) = &slot.store else {
             return Ok(Entry::Failed);
         };
-        // On the first attempt only, as Go restores once before it builds the databases: a
-        // replica that answered empty is not asked again while the database waits.
-        if first && slot.restore && !exists(path) {
-            self.restore(path, store, slot.plan.config())?;
-        }
         if !exists(path) {
+            // Go's `-once` fails here: a database that does not exist has no position to send
+            // (`replica.go:214`), and no waiter runs to start it later.
+            if self.mode == Mode::Once {
+                return Err(Failure {
+                    msg: "cannot start database",
+                    error: "database does not exist".to_owned(),
+                    transient: false,
+                });
+            }
             if first {
                 self.log
                     .info("waiting for database", &[("path", path.into())]);
@@ -323,6 +513,9 @@ impl Daemon {
         config.if_replication_stops = self.if_replication_stops;
         if self.mode == Mode::Once {
             config.maintenance = config.maintenance.one_off();
+            // Go's `runOnce` returns at an error, after its client's attempts, so the drain is
+            // one try: with no deadline, one that retried for ever would not end.
+            config.shutdown_grace = Duration::ZERO;
         }
         let started = Replicator::start(
             path,
@@ -398,53 +591,6 @@ impl Daemon {
         }
     }
 
-    /// Go's `restoreIfNeeded`.
-    ///
-    /// A restore records a takeover record through what it restored, in the meta directory
-    /// `config` names, so the replicator started on it builds on the replica instead of
-    /// refusing it.
-    fn restore(
-        &self,
-        path: &Path,
-        store: &Arc<dyn DynStore>,
-        config: &Config,
-    ) -> Result<(), Failure> {
-        self.log.info(
-            "attempting restore before replication",
-            &[("path", path.into())],
-        );
-        match restore_if_missing(&**store, path, config) {
-            Ok(IfMissing::Restored(restored)) => {
-                self.log.info("restore completed", &[("path", path.into())]);
-                let msg = format!("takeover recorded through {}", restored.reached());
-                self.log.info(&msg, &[("path", path.into())]);
-            }
-            Ok(IfMissing::Exists) => self.log.info(
-                "database exists, skipping restore",
-                &[("path", path.into())],
-            ),
-            Ok(IfMissing::EmptyReplica) => {
-                self.log
-                    .info("no backup found, starting fresh", &[("path", path.into())]);
-            }
-            Err(error @ RestoreError::TrustRecord { .. }) => {
-                return Err(Failure {
-                    msg: "restore completed but the takeover record could not be written",
-                    error: error.to_string(),
-                    transient: false,
-                });
-            }
-            Err(error) => {
-                return Err(Failure {
-                    msg: "restore failed",
-                    error: error.to_string(),
-                    transient: false,
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Starts the waiter for databases whose file does not exist yet, if there are any.
     #[must_use]
     pub(crate) fn wait_for_files(self: &Arc<Self>) -> Option<Waiter> {
@@ -502,15 +648,15 @@ impl Daemon {
         left
     }
 
-    /// Drains every running database within what is left of the one deadline begun at
-    /// `begun` (the signal, the child's exit, or now), and reports each. Each running one
-    /// ends, as asked, with a level-9 snapshot (`-once -force-snapshot`) and then a
-    /// retention pass (`-once -enforce-retention`).
+    /// Drains every running database by `deadline`, one begun at the signal, the child's exit or
+    /// now giving each drain `shutdown-sync-timeout` of it, and reports each. Each running one
+    /// ends, as asked, with a level-9 snapshot (`-once -force-snapshot`) and then a retention
+    /// pass (`-once -enforce-retention`).
     #[must_use]
     pub(crate) fn stop(
         &self,
         waiter: Option<Waiter>,
-        begun: lsr_ltx::Timestamp,
+        deadline: Deadline,
         snapshot: bool,
         retention: bool,
     ) -> Finished {
@@ -528,11 +674,18 @@ impl Daemon {
                     if retention {
                         replicator.request_final_retention();
                     }
-                    Some(replicator.stop(self.left(begun)))
+                    Some(replicator.stop(match &deadline {
+                        Deadline::Since(begun) => self.window(*begun),
+                        Deadline::AtSignal(_) => self.started.budget(Duration::MAX),
+                    }))
                 }
                 Entry::Waiting | Entry::Failed => None,
             })
             .collect();
+        // Only now, so a signal cannot end a drain before its snapshot and retention are asked for.
+        if let Deadline::AtSignal(wake) = deadline {
+            self.end_at_signal(wake);
+        }
         let mut dbs = Vec::new();
         for (slot, sync) in slots.iter().zip(syncs) {
             let path = slot.plan.path().to_owned();
@@ -592,6 +745,24 @@ impl Daemon {
         self.clock.now()
     }
 
+    /// The first signal of a `-once` run begins its shutdown, which bounds what is left of the
+    /// drains; a further one cuts them, as in any run.
+    fn end_at_signal(&self, wake: Receiver<Wake>) {
+        let (log, started) = (Arc::clone(&self.log), self.started.clone());
+        let window = self.window(self.now());
+        let spawned = lsr_replica::stack::spawn("lsr-once", move || {
+            if let Ok(Wake::Signal(signal)) = wake.recv() {
+                signalled(&log, signal);
+                started.stop_within(window);
+            }
+        });
+        if let Err(error) = spawned {
+            let fields = [("error", error.to_string().into())];
+            self.log
+                .error("cannot watch for a signal during -once", &fields);
+        }
+    }
+
     /// What is left of the shutdown budget begun at `begun`; nothing once a second signal
     /// has cut the drains.
     #[must_use]
@@ -602,7 +773,19 @@ impl Daemon {
             .unix_millis()
             .saturating_sub(begun.unix_millis());
         let spent = Duration::from_millis(u64::try_from(spent).unwrap_or(0));
-        self.started.budget(self.grace.saturating_sub(spent))
+        self.started.budget(self.limit.saturating_sub(spent))
+    }
+
+    /// What each database's drain gets of the shutdown begun at `begun`. A zero
+    /// `shutdown-sync-timeout` is Go's one try with no retries (`db.go:1438`): all of what is
+    /// left bounds it, and the replicator ends it once the database is degraded.
+    fn window(&self, begun: lsr_ltx::Timestamp) -> Duration {
+        let left = self.left(begun);
+        if self.grace.is_zero() {
+            left
+        } else {
+            left.min(self.grace)
+        }
     }
 
     /// Logs how the database at `path` ended. `replicated` is the newest transaction its replica
@@ -668,13 +851,12 @@ impl Daemon {
     pub(crate) fn log(&self) -> &Logger {
         &self.log
     }
+}
 
-    /// Logs the signal that began the shutdown.
-    pub(crate) fn signalled(&self, signal: i32) {
-        let fields = [("signal", signals::name(signal).into())];
-        self.log
-            .info("signal received, litestream shutting down", &fields);
-    }
+/// Logs the signal that began the shutdown.
+pub(crate) fn signalled(log: &Logger, signal: i32) {
+    let fields = [("signal", signals::name(signal).into())];
+    log.info("signal received, litestream shutting down", &fields);
 }
 
 /// The waiter thread and its stop.
@@ -779,7 +961,9 @@ mod tests {
     use lsr_config::{Expand, GoConfig, ProcessEnv};
 
     use super::*;
+    use crate::exec::{Child, ChildEnd, ExecCommand};
     use crate::logging::Logger;
+    use crate::supervise::wait_for_child;
 
     /// The daemon and an application that calls `lsr_config::load_plan` read one file to the
     /// same databases, replicator settings and stores.
@@ -823,6 +1007,17 @@ mod tests {
         assert!(daemon.dbs().first().unwrap().restore_if_missing());
     }
 
+    /// [`Daemon::start`] for a test, which no signal reaches.
+    fn start(plan: &Plan, log: Arc<Logger>, started: Started, board: Board, mode: Mode) -> Daemon {
+        let (_send, wake) = mpsc::sync_channel(1);
+        let restores = Restores {
+            all: false,
+            wake: &wake,
+        };
+        let stops = IfReplicationStops::Report;
+        Daemon::start(plan, restores, log, started, board, mode, stops).unwrap()
+    }
+
     fn daemon(started: &Started) -> Daemon {
         let text = "shutdown-sync-timeout: 30s\ndbs: []\n";
         let loaded = GoConfig::parse(text, Expand::Off, &ProcessEnv).unwrap();
@@ -833,15 +1028,7 @@ mod tests {
             Runtime::system().clock,
             Box::new(io::sink()),
         ));
-        Daemon::start(
-            &plan,
-            false,
-            log,
-            started.clone(),
-            Board::default(),
-            Mode::Serving,
-            IfReplicationStops::Report,
-        )
+        start(&plan, log, started.clone(), Board::default(), Mode::Serving)
     }
 
     /// Lines written to a buffer the test reads back.
@@ -880,14 +1067,12 @@ mod tests {
             Runtime::system().clock,
             Box::new(lines.clone()),
         ));
-        let daemon = Daemon::start(
+        let daemon = start(
             &plan,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         // The first restore is done: any listing from here on is a retry's.
         let store = lsr_core::MemStore::new();
@@ -918,14 +1103,12 @@ mod tests {
         ));
         let empty = GoConfig::parse("dbs: []\n", Expand::Off, &ProcessEnv).unwrap();
         let none = lsr_config::plan(&empty.config, &ProcessEnv).unwrap();
-        let daemon = Daemon::start(
+        let daemon = start(
             &none,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         daemon.initialized(plan.dbs().first().unwrap());
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
@@ -953,14 +1136,12 @@ mod tests {
             Runtime::system().clock,
             Box::new(lines.clone()),
         ));
-        let daemon = Daemon::start(
+        let daemon = start(
             &plan,
-            false,
             log,
             Started::default(),
             Board::default(),
             Mode::Serving,
-            IfReplicationStops::Report,
         );
         let end = End::Stopped(StopOutcome::DeadlineReached(Unfinished {
             unsynced_wal_bytes: Some(115_009_832),
@@ -970,7 +1151,7 @@ mod tests {
         let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert!(
             out.contains(
-                "msg=\"database not drained: deadline reached, the replica lacks every commit after last_replicated_txid\""
+                "msg=\"database not drained, the replica lacks every commit after last_replicated_txid\""
             ),
             "{out}"
         );
@@ -1017,22 +1198,14 @@ mod tests {
         ));
         let board = Board::default();
         let started = Started::default();
-        let daemon = Daemon::start(
-            &plan,
-            false,
-            log,
-            started,
-            board.clone(),
-            Mode::Serving,
-            IfReplicationStops::Report,
-        );
+        let daemon = start(&plan, log, started, board.clone(), Mode::Serving);
         let state = |board: &Board| board.views().remove(0).state;
         assert!(matches!(state(&board), DbState::Waiting));
         assert!(daemon.retry_waiting(), "still locked: still waiting");
         app.execute_batch("COMMIT").unwrap();
         assert!(!daemon.retry_waiting());
         assert!(matches!(state(&board), DbState::Running(_)));
-        drop(daemon.stop(None, daemon.now(), false, false));
+        drop(daemon.stop(None, Deadline::Since(daemon.now()), false, false));
     }
 
     /// A second daemon on a meta directory another one holds waits for the lock instead of
@@ -1061,15 +1234,7 @@ mod tests {
                 Box::new(io::sink()),
             ));
             let board = Board::default();
-            let daemon = Daemon::start(
-                &plan,
-                false,
-                log,
-                Started::default(),
-                board.clone(),
-                Mode::Serving,
-                IfReplicationStops::Report,
-            );
+            let daemon = start(&plan, log, Started::default(), board.clone(), Mode::Serving);
             (app, daemon, board)
         };
         let state = |board: &Board| board.views().remove(0).state;
@@ -1078,10 +1243,10 @@ mod tests {
         let (_new_app, new, new_board) = make("new.db");
         assert!(matches!(state(&new_board), DbState::Waiting));
         assert!(new.retry_waiting(), "the lock is held: still waiting");
-        drop(old.stop(None, old.now(), false, false));
+        drop(old.stop(None, Deadline::Since(old.now()), false, false));
         assert!(!new.retry_waiting());
         assert!(matches!(state(&new_board), DbState::Running(_)));
-        drop(new.stop(None, new.now(), false, false));
+        drop(new.stop(None, Deadline::Since(new.now()), false, false));
     }
 
     fn start_from(text: &str, mode: Mode) -> (Daemon, Board) {
@@ -1094,15 +1259,7 @@ mod tests {
             Box::new(io::sink()),
         ));
         let board = Board::default();
-        let daemon = Daemon::start(
-            &plan,
-            false,
-            log,
-            Started::default(),
-            board.clone(),
-            mode,
-            IfReplicationStops::Report,
-        );
+        let daemon = start(&plan, log, Started::default(), board.clone(), mode);
         (daemon, board)
     }
 
@@ -1132,7 +1289,7 @@ mod tests {
             .unwrap();
         let (daemon, board) = start_from(&text("busy.db", "busy-meta"), Mode::Once);
         assert!(matches!(board.views().remove(0).state, DbState::Failed));
-        let finished = daemon.stop(None, daemon.now(), false, false);
+        let finished = daemon.stop(None, Deadline::Since(daemon.now()), false, false);
         assert!(!finished.clean());
         // Locked: another daemon holds the meta directory.
         let _holder = wal_db(&dir.path().join("a.db"));
@@ -1140,9 +1297,9 @@ mod tests {
         let (first, _) = start_from(&text("a.db", "shared-meta"), Mode::Once);
         let (second, board) = start_from(&text("b.db", "shared-meta"), Mode::Once);
         assert!(matches!(board.views().remove(0).state, DbState::Failed));
-        let finished = second.stop(None, second.now(), false, false);
+        let finished = second.stop(None, Deadline::Since(second.now()), false, false);
         assert!(!finished.clean());
-        drop(first.stop(None, first.now(), false, false));
+        drop(first.stop(None, Deadline::Since(first.now()), false, false));
     }
 
     /// A cut is a state: after a second signal, every drain the stop asks for gets nothing,
@@ -1157,6 +1314,39 @@ mod tests {
         assert_eq!(daemon.left(begun), Duration::ZERO);
         assert_eq!(started.budget(Duration::from_secs(30)), Duration::ZERO);
         assert_eq!(daemon.left(daemon.now()), Duration::ZERO);
+    }
+
+    /// The child's stop comes out of what is left of the shutdown: not the sync timeout, which
+    /// bounds a drain, and not the whole `shutdown-timeout` again.
+    #[test]
+    fn a_child_is_waited_for_what_is_left_of_the_shutdown() {
+        let text = "shutdown-sync-timeout: 1ms\nshutdown-timeout: 1h\ndbs: []\n";
+        let (daemon, _board) = start_from(text, Mode::Serving);
+        // A shell loop: far longer than the sync timeout, and it ends by itself.
+        let busy = "sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'";
+        let command = ExecCommand::parse(busy).unwrap();
+        for (spent_millis, left) in [(1_000, true), (3_600_000, false)] {
+            let (send, wake) = mpsc::sync_channel(1);
+            let child = Child::spawn(&command, send).unwrap();
+            let now = daemon.now().unix_millis();
+            let begun = lsr_ltx::Timestamp::from_unix_millis(now.saturating_sub(spent_millis));
+            wait_for_child(&daemon, &child, &wake, begun);
+            let end = child.end().unwrap();
+            assert_eq!(end == ChildEnd::Exited(0), left, "{spent_millis}: {end:?}");
+        }
+    }
+
+    /// The whole shutdown, the child's stop included, has `shutdown-timeout`, as Go's has
+    /// (`replicate.go:116`); `shutdown-sync-timeout` bounds each drain within it.
+    #[test]
+    fn the_sync_timeout_bounds_a_drain_and_not_the_shutdown() {
+        let text = "shutdown-sync-timeout: 200ms\nshutdown-timeout: 1m\ndbs: []\n";
+        let (daemon, _board) = start_from(text, Mode::Serving);
+        // A second into the shutdown: past the sync timeout.
+        let now = daemon.now().unix_millis();
+        let begun = lsr_ltx::Timestamp::from_unix_millis(now.saturating_sub(1_000));
+        assert!(daemon.left(begun) > Duration::from_secs(50));
+        assert_eq!(daemon.window(begun), Duration::from_millis(200));
     }
 
     /// Plain `lsr replicate` defaults an unset `if-replication-stops` to `report`, `-exec`

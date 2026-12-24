@@ -1,6 +1,6 @@
 //! What ends a run, and in what order: the first signal, or the `-exec` child exiting.
 //!
-//! **Without `-exec`**, the first SIGINT, SIGTERM or SIGHUP begins the drain.
+//! **Without `-exec`**, the first SIGINT or SIGTERM begins the drain.
 //!
 //! **With `-exec`**, the child starts once [`Daemon::start`] has returned, so every database
 //! that exists has its read lock held (a signal that came during the start means no child at all,
@@ -11,6 +11,9 @@
 //!   within the shutdown deadline begun at the signal; a child still running at the deadline
 //!   is killed (Go's `Process.Kill` after "shutdown timed out"). The databases keep
 //!   replicating while the child stops, so its last writes are drained too.
+//!
+//! **Under `-once`** there is no supervision: the drain is the whole run, with no deadline until
+//! a signal begins one ([`Deadline::AtSignal`](crate::daemon::Deadline)).
 //!
 //! **Once shutdown has begun**, a further signal cuts every drain to nothing and kills the
 //! child, as Go's "shutdown interrupted" does.
@@ -28,7 +31,7 @@ use lsr_replica::{Gate, Trip, lock};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use crate::daemon::{Daemon, Finished, Started};
+use crate::daemon::{Daemon, Deadline, Finished, Started, signalled};
 use crate::exec::{Child, ChildEnd, ExecCommand, Wake};
 use crate::failstop;
 use crate::logging::Value;
@@ -139,7 +142,7 @@ pub(crate) fn supervise(
     let begun = daemon.now();
     match first {
         Some(Wake::Signal(signal)) => {
-            daemon.signalled(signal);
+            signalled(daemon.log(), signal);
             if let ChildProcess::Running(child) = &child_process {
                 child.forward(signal);
                 wait_for_child(daemon, child, wake, begun);
@@ -163,7 +166,7 @@ pub(crate) fn supervise(
     if let Some(end) = end {
         ended(daemon, end);
     }
-    let mut finished = daemon.stop(waiter, begun, false, false);
+    let mut finished = daemon.stop(waiter, Deadline::Since(begun), false, false);
     finished.child = end;
     finished.app_held = held;
     finished
@@ -213,7 +216,7 @@ fn hold_start(daemon: &Daemon, wake: &Receiver<Wake>) -> (Option<Wake>, Option<T
 }
 
 /// Waits for the child to exit within the deadline begun at `begun`, then kills it.
-fn wait_for_child(
+pub(crate) fn wait_for_child(
     daemon: &Daemon,
     child: &Child,
     wake: &Receiver<Wake>,

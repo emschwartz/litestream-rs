@@ -766,6 +766,74 @@ fn a_snapshot_this_window_waits_for_the_next_day() {
     );
 }
 
+/// S3 lists `LastModified` in whole seconds, and for a multipart upload it is when the upload
+/// began, so a snapshot begun in its window's first second is listed at the window's start.
+/// That is inside the window: the next commit waits for the next one.
+#[test]
+fn a_snapshot_listed_at_its_windows_start_waits_for_the_next_day() {
+    let i = converged(T0, 3, 4);
+    assert_eq!(
+        due_at(&i, T0 + 5000),
+        Due::Wait {
+            until: Some(at(T0 + 86_400_000)),
+            held: None
+        }
+    );
+}
+
+/// A level's window is read by Go's strict test, not the snapshot's: a destination listed at
+/// the start leaves the window open (`docs/decisions/D760.md`).
+#[test]
+fn a_destination_listed_at_its_windows_start_leaves_that_window_open() {
+    let mut files = l0_run(1, 2, T0 - 100_000);
+    files.extend([
+        file(1, 1, 1, T0),
+        file(2, 1, 1, T0),
+        file(3, 1, 1, T0),
+        snap(2, T0 - 100_000),
+    ]);
+    let got = due_at(&inv(files), T0 + 5000);
+    assert!(
+        matches!(&got, Due::Run(Job::Compact(c)) if c.level() == level(1)),
+        "{got:?}"
+    );
+}
+
+/// A store clock behind the host's lists a snapshot before the window it was written in. The
+/// engine remembers that it wrote one, so that window stays closed, and only that one.
+#[test]
+fn a_snapshot_this_engine_wrote_closes_its_window_whatever_the_store_lists() {
+    let i = converged(T0 - 5000, 3, 4);
+    let mut state = MaintainState::default();
+    state.record_snapshot(at(T0 + 200), None);
+    let mut ask = |now| due_state(&i, at(now), &defaults(), None, &mut state);
+    assert_eq!(
+        ask(T0 + 5000),
+        Due::Wait {
+            until: Some(at(T0 + 86_400_000)),
+            held: None
+        }
+    );
+    let next = ask(T0 + 86_400_000);
+    assert!(matches!(next, Due::Run(Job::Snapshot(_))), "{next:?}");
+}
+
+/// A snapshot closes the window it began in, however late it ends.
+#[test]
+fn a_snapshot_begun_in_the_window_before_leaves_this_one_open() {
+    let i = converged(T0 - 5000, 3, 4);
+    let mut state = MaintainState::default();
+    let job = Job::Snapshot(SnapshotJob {
+        after: None,
+        through: txid(3),
+        from: None,
+    });
+    state.begins(&job, at(T0 - 5000));
+    state.record_snapshot(at(T0 + 200), None);
+    let got = due_state(&i, at(T0 + 5000), &defaults(), None, &mut state);
+    assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
+}
+
 #[test]
 fn an_old_snapshot_and_a_newer_position_ask_for_a_new_snapshot() {
     let i = converged(T0 - 1000, 3, 4);
@@ -880,10 +948,35 @@ struct Checker {
     /// Per level: the window start of the last job, and its output's created-at time.
     last: BTreeMap<Level, (Timestamp, Timestamp)>,
     newest_l0: Option<Txid>,
+    /// What the engine remembers: only its snapshots, so levels are judged by the listing alone.
+    state: MaintainState,
+    /// The window of the last snapshot, while something still says it is closed: the listing
+    /// when the clocks agree, else the engine's memory.
+    snapshot: Option<Timestamp>,
+    /// How far the store's clock is behind the host's, in milliseconds.
+    behind: i64,
 }
 
 impl Checker {
+    /// What the store lists for a file it takes at `now`: its clock, in whole seconds.
+    fn listed(&self, now: i64) -> i64 {
+        (now - self.behind).div_euclid(1000) * 1000
+    }
+
+    fn restart(&mut self) {
+        self.state = MaintainState::default();
+        if self.behind > 0 {
+            self.snapshot = None;
+        }
+    }
+
     fn job(&mut self, before: &Inventory, now: Timestamp, cfg: &Maintenance, job: &Job) {
+        if let Job::Snapshot(_) = job {
+            let start = go_truncate(now, cfg.snapshot_interval());
+            let last = self.snapshot.replace(start);
+            assert_ne!(last, Some(start), "a second snapshot in one window");
+            self.state.record_snapshot(now, None);
+        }
         let Job::Compact(c) = job else { return };
         let files = c.inputs().files();
         assert!((1..=MAX_INPUTS).contains(&files.len()));
@@ -959,12 +1052,13 @@ impl Checker {
 fn drive(model: &mut Model, check: &mut Checker, now: i64, cfg: &Maintenance) -> Option<Timestamp> {
     for _ in 0..5000 {
         let before = model.inv();
-        let got = due(&before, at(now), cfg, None);
-        assert_eq!(got, due(&before, at(now), cfg, None), "not deterministic");
+        let got = due_state(&before, at(now), cfg, None, &mut check.state);
+        let again = due_state(&before, at(now), cfg, None, &mut check.state);
+        assert_eq!(got, again, "not deterministic");
         match got {
             Due::Run(job) => {
                 check.job(&before, at(now), cfg, &job);
-                model.apply(&job, now);
+                model.apply(&job, check.listed(now));
                 check.after(model);
             }
             Due::Wait { until, .. } => {
@@ -989,7 +1083,7 @@ pub(super) fn small() -> Maintenance {
 pub(super) fn history() -> impl Strategy<Value = (usize, Vec<(u8, u32)>)> {
     (
         0..2usize,
-        prop::collection::vec((0u8..10, 0u32..200_000), 0..250),
+        prop::collection::vec((0u8..12, 0u32..200_000), 0..250),
     )
 }
 
@@ -997,19 +1091,32 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     #[test]
-    fn the_planner_keeps_its_promises_over_any_write_history((which, events) in history()) {
+    fn the_planner_keeps_its_promises_over_any_write_history(
+        (which, events) in history(),
+        behind in prop_oneof![Just(0_i64), 1_i64..10_000],
+    ) {
         let cfg = if which == 0 { defaults() } else { small() };
         let mut model = Model::default();
-        let mut check = Checker::default();
+        let mut check = Checker { behind, ..Checker::default() };
         let (mut now, mut next) = (T0, 1u64);
         for (kind, gap) in events {
             now += i64::from(gap);
-            if kind < 7 {
-                model.files.push(file(0, next, next, now));
-                check.newest_l0 = Txid::new(next);
-                next += 1;
-            } else {
-                drive(&mut model, &mut check, now, &cfg);
+            match kind {
+                0..=6 => {
+                    model.files.push(file(0, next, next, check.listed(now)));
+                    check.newest_l0 = Txid::new(next);
+                    next += 1;
+                }
+                7..=9 => {
+                    drive(&mut model, &mut check, now, &cfg);
+                }
+                // Where the snapshot window's wake lands: its first second or two.
+                10 => {
+                    let (_, opens) = next_window(at(now), cfg.snapshot_interval());
+                    now = opens.unix_millis() + i64::from(gap % 2000);
+                    drive(&mut model, &mut check, now, &cfg);
+                }
+                _ => check.restart(),
             }
         }
         // Converge: follow the wake times until nothing is pending.

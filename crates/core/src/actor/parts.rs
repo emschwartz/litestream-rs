@@ -33,7 +33,7 @@ use crate::fault::{Next, SnapshotCause, SnapshotCounts, StopCause};
 use crate::known::Known;
 use crate::layout::FileKey;
 use crate::maintain::{Job, Merging};
-use crate::position::{Position, WalFileLen};
+use crate::position::{Position, SyncedThrough, WalFileLen};
 use crate::publish::Handoff;
 use crate::reach::{ReplicaReach, Takeovers};
 use crate::snapshot::Snapshotting;
@@ -293,7 +293,7 @@ impl Kept {
             last_stamp: *last_stamp,
             task_restore_point: *task_restore_point,
             verify_restore_point: *verify_restore_point,
-            live: live.rebuilt(),
+            live: live.read_again(),
             snapshot_asked: *snapshot_asked,
             app: observer,
             suspect_staged: *suspect_staged,
@@ -527,6 +527,12 @@ pub(super) struct Engine {
     /// WAL until it is whole, and one counted apart from the other would take the turn the
     /// other left.
     pub(super) slices_ahead: u32,
+    /// A step of the drain reached the committed end it read, so everything committed when the
+    /// drain began is staged (`super::drain::finished`).
+    pub(super) stop_staged: bool,
+    /// The proof the final snapshot's step took when it staged a file: the snapshot is written
+    /// from it once that file is uploaded (`super::once`).
+    pub(super) snapshot_proof: Option<SyncedThrough>,
     /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
     pub(super) sliced: Option<SlicedJob>,
 }
@@ -555,8 +561,12 @@ impl Sliced {
         }
     }
 
-    pub(super) const fn is_snapshot(&self) -> bool {
-        matches!(self, Self::Snapshot(_))
+    /// Whether it still reads the database, under a read transaction no checkpoint may end.
+    pub(super) fn reads_database(&self) -> bool {
+        match self {
+            Self::Snapshot(snapshot) => !snapshot.whole(),
+            Self::Merge(_) => false,
+        }
     }
 
     /// Whether it reads staged copies, which the staging prune must leave alone.
@@ -603,6 +613,15 @@ impl Engine {
         self.sliced.as_ref().map(|job| &*job.sliced)
     }
 
+    /// Whether the job part-way is a snapshot that waits for its transaction's level-0 file
+    /// ([`Snapshotting::held`]): no slice of it is work until that upload is confirmed.
+    pub(super) fn snapshot_held(&self) -> bool {
+        self.slicing().is_some_and(|sliced| match sliced {
+            Sliced::Snapshot(snapshot) => snapshot.held(self.reach.confirmed()),
+            Sliced::Merge(_) => false,
+        })
+    }
+
     /// Whether a job part-way sent the last slice.
     pub(super) fn job_went_last(&self) -> bool {
         self.sliced.as_ref().is_some_and(|job| job.went_last)
@@ -634,6 +653,8 @@ impl Engine {
             sync_due: None,
             syncs_ahead: 0,
             slices_ahead: 0,
+            stop_staged: false,
+            snapshot_proof: None,
             sliced: None,
         }
     }

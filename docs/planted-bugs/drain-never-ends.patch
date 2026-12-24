@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor/drive.rs b/crates/core/src/actor/drive.rs
-index a76073c..8bbadee 100644
+index a2bf1bac5..717e5e042 100644
 --- a/crates/core/src/actor/drive.rs
 +++ b/crates/core/src/actor/drive.rs
-@@ -174,7 +174,7 @@ impl Actor {
-             wal_synced: wal
+@@ -181,7 +181,7 @@ impl Actor {
                  .committed()
                  .is_ok_and(|committed| !self.wal_moved(committed)),
+             stop_staged: self.engine.stop_staged,
 -            snapshot_pending: self.pending().is_some(),
 +            snapshot_pending: self.engine.checkpoint.blocked().is_some(),
              more_wal: self.more_wal(),

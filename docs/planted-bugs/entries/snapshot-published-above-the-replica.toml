@@ -1,0 +1,12 @@
+# A finished level-9 snapshot is published while its last transaction's level-0 file is still on
+# its way to the replica: a start after a crash there takes the staged files below the snapshot's
+# end for uploaded, and their restore points are gone (docs/decisions/D757.md).
+name = "snapshot-published-above-the-replica"
+fix = "claude/snapshot-under-writes"
+package = "lsr-core"
+tests = [
+    "actor::tests::sliced_snapshot::a_snapshot_is_never_published_above_the_newest_uploaded_file",
+    "actor::tests::steady::a_writer_that_commits_during_every_upload_gets_a_snapshot_in_each_window",
+    "snapshot::tests::a_whole_snapshot_waits_for_its_transaction_on_the_replica",
+]
+unaided_miss = "Not measured. It needs an upload that is late or failing when a snapshot's own step stages a commit, and the swarm runs with no sync interval; the named tests set that up."

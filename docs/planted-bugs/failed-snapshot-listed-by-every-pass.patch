@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
+index 52448dd1d..3802c35f2 100644
+--- a/crates/core/src/maintain/short.rs
++++ b/crates/core/src/maintain/short.rs
+@@ -425,7 +425,6 @@ impl Remembered {
+         self.snapshot
+             .is_some_and(|newest| snapshot_closed(state, &newest, start))
+             .then_some(next)
+-            .or_else(|| state.backing_off_until(Level::SNAPSHOT, now))
+     }
+ 
+     /// Whether the last whole listing found a file at a level above the configured top. A short

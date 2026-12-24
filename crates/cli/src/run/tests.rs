@@ -364,7 +364,7 @@ fn a_restore_error_with_the_budget_unspent_is_not_renamed() {
     });
     let store = crate::replica::restore_remote(
         S3Store::with_transport(config(), creds(), faults, clock()).unwrap(),
-        crate::replica::RESTORE_LISTING_BUDGET,
+        lsr_replica::RESTORE_LISTING_BUDGET,
     )
     .unwrap();
     let output = staged.output("out.db");
@@ -379,7 +379,7 @@ fn a_restore_error_with_the_budget_unspent_is_not_renamed() {
 #[test]
 fn the_restore_listing_budget_is_two_minutes() {
     assert_eq!(
-        crate::replica::RESTORE_LISTING_BUDGET,
+        lsr_replica::RESTORE_LISTING_BUDGET,
         Duration::from_secs(120)
     );
 }

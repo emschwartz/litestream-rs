@@ -936,10 +936,10 @@ fn maintenance_gets_its_share_while_a_backlog_uploads() {
     assert!(actor.replicated() < newest_staged(&rig));
 }
 
-/// A snapshot due while the backlog uploads waits for idle uploads, so its last
-/// transaction is at most what was published; the compactions take the turns meanwhile.
+/// A snapshot due while the backlog uploads is read in maintenance's turns, after the compactions
+/// due with it, and is published only once the backlog up to its last transaction is.
 #[test]
-fn a_snapshot_due_during_a_backlog_waits_for_idle_uploads() {
+fn a_snapshot_due_during_a_backlog_is_published_after_its_last_transaction() {
     // Staged a day later, so once the levels have compacted them nothing is due before
     // the snapshot.
     let now = T0 + 25 * 3_600_000;
@@ -957,13 +957,17 @@ fn a_snapshot_due_during_a_backlog_waits_for_idle_uploads() {
     let mut actor = Actor::new(config);
     let now = now + 1;
     let mut seen = Vec::new();
-    while actor.replicated() < newest {
+    let uploaded = |rig: &Rig| {
+        let files = Rig::files(&rig.remote, Level::ZERO);
+        files.iter().map(|f| f.key.range().max()).max()
+    };
+    while uploaded(&rig) < newest {
         assert!(seen.len() < 400, "never caught up: {seen:?}");
         seen.push(rig.tick(&mut actor, now));
         assert_eq!(
             level9(&rig),
             before,
-            "a snapshot while uploads were busy: {seen:?}"
+            "a snapshot above the newest uploaded file: {seen:?}"
         );
     }
     let compactions = seen
@@ -979,26 +983,19 @@ fn a_snapshot_due_during_a_backlog_waits_for_idle_uploads() {
         })
         .count();
     assert!(compactions > 0, "{seen:?}");
-    // Once the snapshot waits, maintenance does not list again until uploads go idle: one
-    // deferral, not one per fair turn.
-    let waits = seen
-        .iter()
-        .filter(|t| {
-            matches!(
-                event(t),
-                Some(Event::Maintained {
-                    event: MaintainedEvent::Waiting { held: None },
-                    ..
-                })
-            )
-        })
-        .count();
-    assert_eq!(waits, 1, "{seen:?}");
-    let after = rig.settle(&mut actor, now);
-    let newest = level9(&rig).last().copied();
+    // It was read meanwhile, and its commit is all that is left.
     assert!(
-        newest > before.last().copied(),
-        "never taken once idle: {after:?}"
+        actor
+            .engine
+            .slicing()
+            .is_some_and(|job| !job.reads_database()),
+        "{seen:?}"
+    );
+    let after = rig.settle(&mut actor, now);
+    assert_eq!(
+        level9(&rig).last().copied(),
+        newest.map(Txid::get),
+        "{after:?}"
     );
 }
 
@@ -2699,6 +2696,7 @@ fn a_crash_between_the_drop_and_the_snapshot_boots_clean() {
 mod blocked_truncate;
 mod boot_reads_newest_once;
 mod boot_truncated;
+mod busy_drain;
 mod checkpoint_failed;
 mod create_only;
 mod degraded;
@@ -2726,6 +2724,7 @@ mod second_writer;
 mod sliced;
 mod sliced_compaction;
 mod sliced_snapshot;
+mod snapshot_window;
 mod stamp;
 mod sync_forced;
 mod tasks;

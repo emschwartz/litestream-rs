@@ -1,9 +1,9 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index 1e844ae05..4530392f0 100644
+index 68bf01b8c..372e14c35 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -3081,7 +3081,6 @@ impl Actor {
-         let turn = self.uploads_idle() || (self.fair_turn() && !maintain.snapshot_waits);
+@@ -1495,7 +1495,6 @@ impl Actor {
+         let turn = self.uploads_idle() || self.fair_turn();
          self.running()
              && self.engine.sliced.is_none()
 -            && !self.kept.cfg.maintenance.is_one_off()
