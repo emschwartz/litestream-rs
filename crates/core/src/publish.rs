@@ -9,9 +9,7 @@
 //! land after the caller wrote the key again, and take the good object with no error. The
 //! short object makes a restore that needs it stop with a typed error until the caller writes
 //! it again, having read it twice, or removes it under a [`Removal`] reason. `removed: false`
-//! tells the caller not to trust a listing of that key. A commit that holds is a [`Published`], which says whether
-//! the write created the object or replaced one; [`ours`] makes the third kind, a key a read
-//! showed already holds our bytes.
+//! tells the caller not to trust a listing of that key. A commit that holds is a [`Published`].
 //!
 //! **No delete after a rejected write.** A store that says the bytes are not the bytes sent
 //! ([`CorruptCause::ChecksumMismatch`]) is never answered with a delete of the key, in either
@@ -147,21 +145,11 @@ impl<U> std::fmt::Debug for Writer<U> {
     }
 }
 
-/// How a key came to hold the engine's bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HowPublished {
-    /// A create-only write the store accepted: the key was free.
-    Created,
-    /// A write that may have replaced an object under the key.
-    Replaced,
-}
-
 /// A key that holds the engine's bytes, as a commit checked against the bytes
 /// written showed. Only this module makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Published {
     info: FileInfo,
-    how: HowPublished,
 }
 
 impl Published {
@@ -303,11 +291,7 @@ impl<U: Upload> Writer<U> {
             Err(err) => return Err(unpublished(err, key, mode)),
         };
         let info = settle(info, key, written).map_err(Unpublished::Failed)?;
-        let how = match mode {
-            WriteMode::New => HowPublished::Created,
-            WriteMode::Replace => HowPublished::Replaced,
-        };
-        Ok(Published { info, how })
+        Ok(Published { info })
     }
 }
 

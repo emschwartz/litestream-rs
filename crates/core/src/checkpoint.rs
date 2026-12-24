@@ -66,7 +66,6 @@ use std::time::Duration;
 use lsr_ltx::{Timestamp, Txid};
 use lsr_wal::{OpenError, WalHeader, WalReader};
 
-use crate::env::Clock;
 use crate::fault::role::{Role, Staging};
 use crate::fault::{BugSite, Fault, Next};
 use crate::layout::FileInfo;
@@ -613,8 +612,8 @@ struct Protocol<'a, W, P, C, L> {
     staging: &'a L,
     /// [`CheckpointConfig::barrier_frames`].
     barrier_frames: u32,
-    /// Read after each step's committed read for that step's file.
-    clock: &'a dyn Clock,
+    /// Asked after each step's committed read for that step's file.
+    stamp: &'a mut dyn FnMut() -> Timestamp,
     staged: Staged,
     run: Option<CheckpointRun>,
     /// [`Blocked::bumped`] of the TRUNCATE before this one.
@@ -662,7 +661,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         let committed = self.wal.committed().map_err(Fault::from_source)?;
         // After the committed read, so the file's created-at time follows every
         // transaction it carries (see `Env::clock`).
-        let stamp = self.clock.now();
+        let stamp = (self.stamp)();
         wal_barrier(&mut *self.wal)?;
         // Uncapped: a seal that stopped at the cap would checkpoint frames it has not staged.
         let cfg = SyncConfig { cap: None };
@@ -953,7 +952,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
 /// from the writer connection, holding the read transaction. Every barrier taken is
 /// released first on a fault, and a failed release never replaces that fault.
 /// `bumped` is the state's [`Blocked::bumped`]: a blocked TRUNCATE writes its frame only for a
-/// transaction past it. Each staged file's created-at time is read from `clock` after that step's
+/// transaction past it. Each staged file's created-at time is asked of `stamp` after that step's
 /// committed read (`Env::clock`).
 ///
 /// # Errors
@@ -976,7 +975,7 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     staging: &L,
     policy: &CheckpointConfig,
     bumped: Option<Txid>,
-    clock: &dyn Clock,
+    stamp: &mut dyn FnMut() -> Timestamp,
 ) -> Result<Checkpointed, CheckpointFailed> {
     let staging = Staging(staging);
     let mut protocol = Protocol {
@@ -985,7 +984,7 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
         ck,
         staging: &staging,
         barrier_frames: policy.barrier_frames(),
-        clock,
+        stamp,
         staged: Staged {
             reached: Reached::Through(proof),
             files: Vec::new(),
@@ -997,10 +996,10 @@ pub async fn checkpoint<W: WalSource, P: PageSource, C: Checkpointer, L: ObjectS
     let result = match mode {
         CheckpointMode::Passive => protocol.checkpoint(false).await,
         CheckpointMode::Truncate => protocol.checkpoint(true).await,
-        // The policy decides PASSIVE or TRUNCATE; nothing runs FULL, and only the protocol itself
-        // copies a backlog or asks for the waiting PASSIVE ahead of its TRUNCATE.
-        CheckpointMode::Full | CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
-            Err(BugSite::FullCheckpointInProtocol.hit())
+        // The policy decides PASSIVE or TRUNCATE; only the protocol itself copies a backlog or
+        // asks for the waiting PASSIVE ahead of its TRUNCATE.
+        CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
+            Err(BugSite::ProtocolOnlyCheckpoint.hit())
         }
     };
     let staged = protocol.staged;

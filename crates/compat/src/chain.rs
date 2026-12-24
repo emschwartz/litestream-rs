@@ -365,7 +365,6 @@ fn config(maintenance: Maintenance) -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance,
         retry_interval: Duration::from_millis(100),
-        shutdown_grace: secs(10),
     }
 }
 
@@ -690,9 +689,8 @@ impl Chain {
     /// # Errors
     /// [`CompatError::Fixture`] when the drain stops or does not finish.
     pub fn finish(mut self) -> Result<Written, CompatError> {
-        let deadline = self
-            .actor
-            .shutdown_deadline(Timestamp::from_unix_millis(self.clock));
+        let deadline =
+            Timestamp::from_unix_millis(self.clock).saturating_add(Duration::from_secs(10));
         self.actor.begin_shutdown(deadline);
         for _ in 0..MAX_TICKS {
             match self.tick_once() {

@@ -185,9 +185,9 @@ pub enum BugSite {
     CappedCheckpointStep,
     /// An upload had bytes to send and no open upload to send them to.
     UploadNeverOpened,
-    /// The checkpoint protocol was asked for a FULL checkpoint, which nothing runs, or for a
-    /// backlog copy or a waiting PASSIVE, which only the protocol itself runs.
-    FullCheckpointInProtocol,
+    /// The checkpoint protocol was asked for a backlog copy or a waiting PASSIVE, which only
+    /// the protocol itself runs.
+    ProtocolOnlyCheckpoint,
     /// The decoder took no byte of a non-empty chunk.
     DecoderStalled,
     /// Compaction was planned with inputs it cannot take.
@@ -425,52 +425,18 @@ impl SnapshotCounts {
     }
 }
 
-/// Why the engine stopped and waits for a person: a [`DegradedCause`]
-/// whose configured response is to stop, or a drain whose deadline passed.
+/// Why the engine stopped and waits for a person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopCause {
-    /// The store refuses access, or could not be reached securely; the kind
-    /// says what a person must fix.
-    StoreDenied,
-    /// The store refuses a request outright (not an access refusal).
-    StoreRefused,
-    /// A replica object is corrupt.
-    RemoteCorrupt,
-    /// The replica's bucket, used whole, cannot be used so; the reason is for a person.
-    RootRefused(RootRefusal),
-    /// Another writer replicates into this replica.
+    /// Another writer replicates into this replica ([`DegradedCause::OtherWriter`], the one
+    /// cause that stops).
     OtherWriter,
-    /// The replica went backwards.
-    RemoteRegressed,
-    /// A committed WAL frame is corrupt.
-    WalCorrupt,
-    /// The WAL is truncated below its committed end.
-    WalTruncated,
-    /// The WAL file is gone.
-    WalUnlinked,
-    /// The engine's fsync of the WAL failed.
-    WalSyncFailed,
-    /// The database's page size is not the one its replica holds. A replica
-    /// prefix holds one page size, as Go's does (it reads the size once,
-    /// `db.go:1191`, and its compactor refuses mixed sizes,
-    /// `ltx/compactor.go:122`); the way out is a new prefix, and the old one
-    /// keeps every state up to the change.
-    PageSizeChanged {
-        /// The replica's page size.
-        was: PageSize,
-        /// The database's page size now.
-        now: PageSize,
-    },
-    /// The replica's store cannot make a create-only write, and the response is to stop.
-    ConditionalWritesUnsupported,
     /// The shutdown deadline arrived.
     Shutdown,
-    /// A bug in this program.
-    Bug,
 }
 
-/// A failure that waiting alone is not expected to fix. The configured
-/// Another writer stops the engine; every other cause keeps trying.
+/// A failure that waiting alone is not expected to fix. Another writer stops the engine; every
+/// other cause keeps trying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DegradedCause {
     /// The store refuses access, or could not be reached securely; the kind
@@ -609,28 +575,6 @@ impl Stall {
 }
 
 impl DegradedCause {
-    /// The persistent cause behind a stop cause; `None` for the one stop that
-    /// is not configurable, the end of a drain.
-    #[must_use]
-    pub const fn of(cause: StopCause) -> Option<Self> {
-        match cause {
-            StopCause::StoreDenied => Some(Self::StoreDenied),
-            StopCause::StoreRefused => Some(Self::StoreRefused),
-            StopCause::RemoteCorrupt => Some(Self::RemoteCorrupt),
-            StopCause::RootRefused(why) => Some(Self::RootRefused(why)),
-            StopCause::OtherWriter => Some(Self::OtherWriter),
-            StopCause::RemoteRegressed => Some(Self::RemoteRegressed),
-            StopCause::WalCorrupt => Some(Self::WalCorrupt),
-            StopCause::WalTruncated => Some(Self::WalTruncated),
-            StopCause::WalUnlinked => Some(Self::WalUnlinked),
-            StopCause::WalSyncFailed => Some(Self::WalSyncFailed),
-            StopCause::PageSizeChanged { was, now } => Some(Self::PageSizeChanged { was, now }),
-            StopCause::ConditionalWritesUnsupported => Some(Self::ConditionalWritesUnsupported),
-            StopCause::Bug => Some(Self::Bug),
-            StopCause::Shutdown => None,
-        }
-    }
-
     /// Why the replica's bucket was refused, when that is the cause: its text tells a person what
     /// to do.
     #[must_use]
@@ -642,33 +586,10 @@ impl DegradedCause {
         }
     }
 
-    /// The stop this cause makes when its response is to stop; `None` for a stall, which
-    /// never stops the engine.
-    #[must_use]
-    pub const fn stop(self) -> Option<StopCause> {
-        Some(match self {
-            Self::StoreDenied => StopCause::StoreDenied,
-            Self::StoreRefused => StopCause::StoreRefused,
-            Self::RemoteCorrupt => StopCause::RemoteCorrupt,
-            Self::RootRefused(why) => StopCause::RootRefused(why),
-            Self::OtherWriter => StopCause::OtherWriter,
-            Self::RemoteRegressed => StopCause::RemoteRegressed,
-            Self::WalCorrupt => StopCause::WalCorrupt,
-            Self::WalTruncated => StopCause::WalTruncated,
-            Self::WalUnlinked => StopCause::WalUnlinked,
-            Self::WalSyncFailed => StopCause::WalSyncFailed,
-            Self::PageSizeChanged { was, now } => StopCause::PageSizeChanged { was, now },
-            Self::ConditionalWritesUnsupported => StopCause::ConditionalWritesUnsupported,
-            Self::Bug => StopCause::Bug,
-            Self::Stalled(_) | Self::ReplicaHole => return None,
-        })
-    }
-}
-
-impl DegradedCause {
     /// Whether this cause stops the engine: only another writer does. Every other cause keeps
     /// trying in a degraded state, as Go does (`docs/decisions/D610.md`).
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub const fn stops(self) -> bool {
         matches!(self.action(), Action::Stop)
     }
@@ -725,7 +646,7 @@ pub enum Backoff {
 pub enum Policy {
     /// Try again after a wait.
     Retry(Backoff),
-    /// Keep trying in a degraded state, or stop: [`DegradedCause::stops`]
+    /// Keep trying in a degraded state, or stop: `DegradedCause::stops`
     /// says which.
     Persistent(DegradedCause),
     /// Stop: a drain's deadline passed with work left. Not configurable.
@@ -1062,10 +983,10 @@ impl Next {
     }
 }
 
-/// The clock read earlier than its last reading. Engine time keeps its value
-/// and advances at half the wall clock's rate until the wall clock catches up,
-/// so no timer stops; each step back is reported once. An event, not a fault:
-/// nothing is retried.
+/// The clock read earlier than its last reading, which only a test or simulated clock
+/// does. Engine time keeps its value and runs on at the clock's full rate, so no timer
+/// stops (`docs/decisions/D617.md`); each step back is reported once. An event, not a
+/// fault: nothing is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clamped {
     /// Engine time at the step, which it keeps.

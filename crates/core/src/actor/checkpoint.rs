@@ -20,6 +20,8 @@ impl Actor {
         mode: CheckpointMode,
         now: Timestamp,
     ) -> Tick {
+        let (clock, policy) = (env.clock, self.kept.cfg.checkpoint);
+        let bumped = self.engine.checkpoint.blocked().and_then(|was| was.bumped);
         let done = checkpoint(
             proof,
             mode,
@@ -27,9 +29,9 @@ impl Actor {
             &mut *env.db,
             &mut *env.ck,
             env.staging,
-            &self.kept.cfg.checkpoint,
-            self.engine.checkpoint.blocked().and_then(|was| was.bumped),
-            env.clock,
+            &policy,
+            bumped,
+            &mut || self.stamp(clock.wall()),
         )
         .await;
         let run = match &done {

@@ -166,7 +166,8 @@ impl std::fmt::Display for SinkOp {
 /// What a failed [DatabaseSink::publish] left at the target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PublishLeft {
-    /// Nothing: the target and anything beside it are as they were.
+    /// Nothing new: what was at the target is still there. The error says so when files beside
+    /// it were already removed.
     Nothing,
     /// A complete, verified database is visible at the target, but the
     /// failed step means it may not survive a crash.
@@ -681,33 +682,50 @@ pub async fn restore_noting<S: ObjectStore, K: DatabaseSink>(
     sink: K,
     mut note: impl FnMut(&Replan) + Send,
 ) -> Result<Restored, RestoreError> {
-    restore_within(store, None, target, options, sink, MAX_ATTEMPTS, &mut note).await
+    let mut reads = Reads::default();
+    restore_within(store, None, target, options, sink, &mut reads, &mut note).await
 }
 
-/// [restore], with each reason to start over allowed `limit` attempts and [MAX_TAIL_PLANS] plans of
-/// the rest after a kept part. Its first attempt plans over the borrowed `listed` when given
-/// instead of listing again. A retry after a vanished file always lists afresh. A caller that
-/// hands a listing is checking those files. `note` hears each [Replan].
+/// The files a restore read and their bytes, over every attempt, a failed restore's too: what
+/// the checker reports of its dry run.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Reads {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+}
+
+impl Reads {
+    /// Counts one read of a file. A file gone before its first answer was not opened.
+    fn add(&mut self, read: &LtxRead) {
+        self.files = self.files.saturating_add(usize::from(read.opened()));
+        self.bytes = self.bytes.saturating_add(read.bytes_read());
+    }
+}
+
+/// [restore], with each reason to start over allowed [MAX_ATTEMPTS] attempts and
+/// [MAX_TAIL_PLANS] plans of the rest after a kept part. Its first attempt plans over the
+/// borrowed `listed` when given instead of listing again. A retry after a vanished file always
+/// lists afresh. A caller that hands a listing is checking those files. What is read is added to
+/// `reads`, and `note` hears each [Replan].
 pub(crate) async fn restore_within<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     mut listed: Option<&Inventory>,
     target: RestoreTarget,
     options: RestoreOptions,
     mut sink: K,
-    limit: u8,
+    reads: &mut Reads,
     note: &mut (dyn FnMut(&Replan) + Send),
 ) -> Result<Restored, RestoreError> {
     let mut attempt = 1_u8;
-    let mut bytes_read = 0_u64;
     let mut created_at_read = 0_u64;
-    let mut retries = Retries::new(limit);
+    let mut retries = Retries::new(MAX_ATTEMPTS);
     let mut resume: Option<Box<Resume>> = None;
     let mut relisted: Option<Inventory> = None;
     loop {
         let fresh = relisted.take();
         let given = fresh.as_ref().or(listed.take());
         let applied = match resume.take() {
-            Some(resume) => attempt_tail(store, *resume, &mut sink, &mut bytes_read).await,
+            Some(resume) => attempt_tail(store, *resume, &mut sink, reads).await,
             None => {
                 attempt_once(
                     store,
@@ -715,7 +733,7 @@ pub(crate) async fn restore_within<S: ObjectStore, K: DatabaseSink>(
                     target,
                     options,
                     &mut sink,
-                    &mut bytes_read,
+                    reads,
                     &mut created_at_read,
                 )
                 .await
@@ -738,7 +756,7 @@ pub(crate) async fn restore_within<S: ObjectStore, K: DatabaseSink>(
                     page_size: last.header().page_size(),
                     commit: last.header().pages(),
                     files: chain.files().len().saturating_sub(skipped),
-                    bytes_read,
+                    bytes_read: reads.bytes,
                     attempts: attempt,
                     created_at_read,
                     post_apply: last.trailer().post_apply(),
@@ -860,7 +878,7 @@ async fn attempt_once<S: ObjectStore, K: DatabaseSink>(
     target: RestoreTarget,
     options: RestoreOptions,
     sink: &mut K,
-    bytes_read: &mut u64,
+    reads: &mut Reads,
     created_at_read: &mut u64,
 ) -> Result<Applied, Abort> {
     let planned = match (given, target) {
@@ -895,7 +913,7 @@ async fn attempt_once<S: ObjectStore, K: DatabaseSink>(
         before,
         inside_file,
     };
-    apply_chain(store, chain, None, goal, sink, bytes_read).await
+    apply_chain(store, chain, None, goal, sink, reads).await
 }
 
 /// The rest of a restore cut short after a kept part: a fresh listing, a plan of the files after
@@ -904,7 +922,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     resume: Resume,
     sink: &mut K,
-    bytes_read: &mut u64,
+    reads: &mut Reads,
 ) -> Result<Applied, Abort> {
     let listing = Inventory::load(store)
         .await
@@ -936,7 +954,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
         Some((done, skipped, last, unwritten)),
         goal,
         sink,
-        bytes_read,
+        reads,
     )
     .await
 }
@@ -1029,29 +1047,29 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
     kept: Option<(usize, usize, Verified, Unwritten)>,
     goal: Goal,
     sink: &mut K,
-    bytes_read: &mut u64,
+    reads: &mut Reads,
 ) -> Result<Applied, Abort> {
     // A start holds every page up to its commit, so it leaves nothing unwritten.
     let (done, skipped, mut last, mut unwritten) = match kept {
         Some(kept) => kept,
         None => {
-            let (done, skipped, last) = start(store, &chain, goal.before, sink, bytes_read).await?;
+            let (done, skipped, last) = start(store, &chain, goal.before, sink, reads).await?;
             (done, skipped, last, Unwritten::default())
         }
     };
     {
         let mut files = window::Lookahead::new(store, chain.files(), done);
         while let Some((index, info, mut stream)) = files.next_file() {
-            let before = *bytes_read;
+            let before = reads.bytes;
             let applied = index.checked_sub(1).and_then(|at| chain.files().get(at));
             let previous = applied.unwrap_or(chain.snapshot()).key;
             let held = (Some((previous, &last)), goal.before);
             let built = (&mut *sink, &mut unwritten);
-            match apply_file(info, &mut *stream, held, built, bytes_read).await {
+            match apply_file(info, &mut *stream, held, built, reads).await {
                 Ok(verified) => last = verified,
                 // Nothing of the missing file reached the sink, which holds exactly the files
                 // before it; a file gone part-way leaves pages no file vouches for.
-                Err(Abort::Vanished(missing)) if *bytes_read == before => {
+                Err(Abort::Vanished(missing)) if reads.bytes == before => {
                     let Some(applied) = chain.first(index) else {
                         return Err(Abort::Vanished(missing));
                     };
@@ -1091,13 +1109,13 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
     chain: &ContiguousChain,
     before: Option<Timestamp>,
     sink: &mut K,
-    bytes_read: &mut u64,
+    reads: &mut Reads,
 ) -> Result<(usize, usize, Verified), Abort> {
     let candidate = chain
         .whole_candidate()
         .and_then(|index| Some((index, chain.files().get(index)?)));
     if let Some((index, info)) = candidate {
-        if let Some(verified) = apply_whole(store, info, before, sink, bytes_read).await? {
+        if let Some(verified) = apply_whole(store, info, before, sink, reads).await? {
             return Ok((index.saturating_add(1), index, verified));
         }
         sink.reset().map_err(sink_fault(SinkOp::Reset))?;
@@ -1105,7 +1123,7 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
     let snapshot = chain.snapshot();
     let mut stream = window::stream(store, snapshot);
     let built = (sink, &mut Unwritten::default());
-    let base = apply_file(snapshot, &mut *stream, (None, before), built, bytes_read).await?;
+    let base = apply_file(snapshot, &mut *stream, (None, before), built, reads).await?;
     Ok((1, 0, base))
 }
 
@@ -1118,7 +1136,7 @@ async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
     info: &FileInfo,
     before: Option<Timestamp>,
     sink: &mut K,
-    bytes_read: &mut u64,
+    reads: &mut Reads,
 ) -> Result<Option<Verified>, Abort> {
     let key = info.key;
     let mut pages = WholePages::default();
@@ -1142,7 +1160,7 @@ async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
             Event::Page(_) => Err(None),
         })
         .await;
-    *bytes_read = bytes_read.saturating_add(read.bytes_read());
+    reads.add(&read);
     let verified = match applied {
         Ok(verified) => verified,
         Err(ReadFault::Rejected(None)) => return Ok(None),
@@ -1213,7 +1231,7 @@ async fn apply_file<K: DatabaseSink>(
     stream: &mut (dyn ReadStream + '_),
     held: (Previous<'_>, Option<Timestamp>),
     (sink, unwritten): (&mut K, &mut Unwritten),
-    bytes_read: &mut u64,
+    reads: &mut Reads,
 ) -> Result<Verified, Abort> {
     let key = info.key;
     let mut read = LtxRead::new(key, chunk_len());
@@ -1222,7 +1240,7 @@ async fn apply_file<K: DatabaseSink>(
             on_event(info, held, (&mut *sink, &mut *unwritten), event)
         })
         .await;
-    *bytes_read = bytes_read.saturating_add(read.bytes_read());
+    reads.add(&read);
     let verified = applied.map_err(|fault| read_abort(key, fault))?;
     end_file(sink, &verified)?;
     Ok(verified)

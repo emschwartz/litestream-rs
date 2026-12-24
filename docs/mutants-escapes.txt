@@ -33,8 +33,6 @@ replace match guard chain.reaches\(\) == restore_point with true in pinned_chain
 replace match guard commit == live.commit.get\(\) with true in compare
 # core verify/dry_run.rs DigestSink::reset: a reset is followed by a chain that rewrites or truncates every page.
 dry_run\.rs:.*DigestSink.*::reset .* with Ok
-# core verify/dry_run.rs Counting::delete: a dry-run restore never deletes.
-dry_run\.rs:.*Counting.*::delete .* with Ok
 # core actor.rs prune_unit: a whole page taken implies a next page, since the newest staged file is listed above the bound; past one page the mutant costs one extra listing.
 replace && with \|\| in Actor::prune_unit
 # wal testing.rs page: the test-data generator's splitmix64 mixing steps; a weaker mixer still gives deterministic pages that differ by seed and page number, and changing it would change every recorded simulator history.
@@ -42,8 +40,8 @@ wal/src/testing\.rs:.* in page$
 # store-fs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash tests in docs/planted-bugs.toml check the store makes these calls, and the LazyFS rig checks the real syscalls.
 filesystem\.rs:.*for RealFs>::sync_dir -> .* with Ok\(\(\)\)
 filesystem\.rs:.*for File>::sync_all -> .* with Ok\(\(\)\)
-# replica local.rs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash-consistency tests of the publish and replace orders check the calls are made in order.
-local\.rs:.*<impl (ReplaceFs|PublishFs) for FileSink>::sync_(scratch|dir) -> .* with Ok\(\(\)\)
+# replica local.rs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash-consistency tests of the publish order check the calls are made in order.
+local\.rs:.*<impl PublishFs for FileSink>::sync_(scratch|dir) -> .* with Ok\(\(\)\)
 local\.rs:.* replace sync_dir -> io::Result<\(\)> with Ok\(\(\)\)
 # replica thread.rs connection: the path naming another file between the open and the check needs a rename inside one call; the swap before the open is tested.
 replace match guard opened == self.shared.database with true in Worker::connection

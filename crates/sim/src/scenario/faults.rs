@@ -171,30 +171,23 @@ impl From<&Fault> for FaultKind {
 /// The persistent cause a fault's policy names, if it has one.
 #[must_use]
 pub fn persistent_of(kind: FaultKind) -> Option<DegradedCause> {
-    stop_of(kind).and_then(DegradedCause::of)
-}
-
-/// The stop cause a fault's policy names, if its policy can stop the engine.
-#[must_use]
-pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
     let page = PageSize::MIN;
     match kind {
-        FaultKind::StoreDenied => Some(StopCause::StoreDenied),
-        FaultKind::StoreRefused => Some(StopCause::StoreRefused),
-        FaultKind::RemoteCorrupt => Some(StopCause::RemoteCorrupt),
-        FaultKind::RemoteAheadOfLocal | FaultKind::OwnFileReplaced => Some(StopCause::OtherWriter),
-        FaultKind::RemoteRegressed => Some(StopCause::RemoteRegressed),
-        FaultKind::PageSizeChanged => Some(StopCause::PageSizeChanged {
+        FaultKind::StoreDenied => Some(DegradedCause::StoreDenied),
+        FaultKind::StoreRefused => Some(DegradedCause::StoreRefused),
+        FaultKind::RemoteCorrupt => Some(DegradedCause::RemoteCorrupt),
+        FaultKind::RemoteAheadOfLocal | FaultKind::OwnFileReplaced => Some(DegradedCause::OtherWriter),
+        FaultKind::RemoteRegressed => Some(DegradedCause::RemoteRegressed),
+        FaultKind::PageSizeChanged => Some(DegradedCause::PageSizeChanged {
             was: page,
             now: page,
         }),
-        FaultKind::WalCorruptBelowCommitted => Some(StopCause::WalCorrupt),
-        FaultKind::WalTruncatedBelowCommitted => Some(StopCause::WalTruncated),
-        FaultKind::WalUnlinked => Some(StopCause::WalUnlinked),
-        FaultKind::WalSyncFailed => Some(StopCause::WalSyncFailed),
-        FaultKind::CreateOnlyUnsupported => Some(StopCause::ConditionalWritesUnsupported),
-        FaultKind::ShutdownDeadline => Some(StopCause::Shutdown),
-        FaultKind::Bug => Some(StopCause::Bug),
+        FaultKind::WalCorruptBelowCommitted => Some(DegradedCause::WalCorrupt),
+        FaultKind::WalTruncatedBelowCommitted => Some(DegradedCause::WalTruncated),
+        FaultKind::WalUnlinked => Some(DegradedCause::WalUnlinked),
+        FaultKind::WalSyncFailed => Some(DegradedCause::WalSyncFailed),
+        FaultKind::CreateOnlyUnsupported => Some(DegradedCause::ConditionalWritesUnsupported),
+        FaultKind::Bug => Some(DegradedCause::Bug),
         FaultKind::StoreTransient
         | FaultKind::StoreThrottled
         | FaultKind::RemoteObjectMissing
@@ -211,18 +204,21 @@ pub fn stop_of(kind: FaultKind) -> Option<StopCause> {
         | FaultKind::WalIndexInconsistent
         | FaultKind::WalChangedUnderRead
         | FaultKind::NothingToSnapshot
-        | FaultKind::ReadTxLost => None,
+        | FaultKind::ReadTxLost
+        // The end of a drain is a stop, and no persistent cause.
+        | FaultKind::ShutdownDeadline => None,
     }
 }
 
 /// Whether a scenario's expectations name this fault: the retry it ends in,
-/// or the stop cause its policy names.
+/// or the stop or persistent cause its policy names.
 #[must_use]
 pub fn names_fault(scenario: &Scenario, kind: FaultKind) -> bool {
     scenario
         .expect
         .iter()
-        .any(|want| match (want, stop_of(kind)) {
+        .any(|want| match (want, persistent_of(kind)) {
+            (Expect::DrainStopped, _) => kind == FaultKind::ShutdownDeadline,
             (Expect::Event(EventMatch::Retrying(got)), _) => *got == kind,
             (Expect::Event(EventMatch::WritesHeld), _) => kind == FaultKind::WritesHeld,
             // The lost file's policy is a snapshot at the first transaction the
@@ -230,9 +226,9 @@ pub fn names_fault(scenario: &Scenario, kind: FaultKind) -> bool {
             (Expect::Event(EventMatch::Resnapshot(CauseKind::NewestStagedFileUnreadable)), _) => {
                 kind == FaultKind::StagedLost
             }
-            (Expect::Stopped(got @ StopCause::StoreDenied), Some(stop)) => *got == stop,
-            (Expect::Stopped(got), Some(stop)) => {
-                std::mem::discriminant(got) == std::mem::discriminant(&stop)
+            (Expect::Stopped(got @ DegradedCause::StoreDenied), Some(cause)) => *got == cause,
+            (Expect::Stopped(got), Some(cause)) => {
+                std::mem::discriminant(got) == std::mem::discriminant(&cause)
             }
             _ => false,
         })
@@ -612,7 +608,10 @@ pub fn store_denies_upload_mid_run() -> Scenario {
                 denial: Denial::said("denied"),
             }),
         )],
-        vec![Expect::Stopped(StopCause::StoreDenied), Expect::Recovered],
+        vec![
+            Expect::Stopped(DegradedCause::StoreDenied),
+            Expect::Recovered,
+        ],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -631,7 +630,10 @@ pub fn store_refuses_upload() -> Scenario {
                 status: 403,
             }),
         )],
-        vec![Expect::Stopped(StopCause::StoreRefused), Expect::Recovered],
+        vec![
+            Expect::Stopped(DegradedCause::StoreRefused),
+            Expect::Recovered,
+        ],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -766,7 +768,7 @@ pub fn remote_bitrot_on_list_read() -> Scenario {
             vec![Op::Restore],
         ],
         vec![
-            Expect::Stopped(StopCause::RemoteCorrupt),
+            Expect::Stopped(DegradedCause::RemoteCorrupt),
             Expect::Recovered,
             Expect::Oracle,
         ],
@@ -795,7 +797,7 @@ pub fn second_writer_mid_run() -> Scenario {
             ticks(SETTLE),
             vec![Op::Remote(RemoteOp::RemoveUnrecognized), Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+        vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -821,7 +823,7 @@ pub fn go_puts_over_an_uploaded_file() -> Scenario {
             ],
             ticks(SETTLE),
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter)],
+        vec![Expect::Stopped(DegradedCause::OtherWriter)],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -846,7 +848,7 @@ pub fn go_puts_another_state_under_an_id_this_engine_wrote() -> Scenario {
             vec![Op::Remote(RemoteOp::GoPut), Op::ClockJump(40_000)],
             ticks(SETTLE),
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter)],
+        vec![Expect::Stopped(DegradedCause::OtherWriter)],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -898,7 +900,7 @@ pub fn second_writer_between_whole_listings() -> Scenario {
             ticks(SETTLE),
             vec![Op::Remote(RemoteOp::RemoveUnrecognized), Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+        vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle],
     );
     s.check = Some(|report| {
         let stop = report
@@ -1002,7 +1004,7 @@ pub fn second_writer_survives_restart() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+        vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle],
     );
     s.check = Some(stop_survives_restart);
     s
@@ -1082,7 +1084,7 @@ pub fn bucket_rolled_back() -> Scenario {
             vec![Op::Restore],
         ],
         vec![
-            Expect::Stopped(StopCause::RemoteRegressed),
+            Expect::Stopped(DegradedCause::RemoteRegressed),
             Expect::Recovered,
             Expect::Oracle,
         ],
@@ -1116,7 +1118,7 @@ pub fn bucket_rolled_back_while_idle() -> Scenario {
             vec![Op::Restore],
         ],
         vec![
-            Expect::Stopped(StopCause::RemoteRegressed),
+            Expect::Stopped(DegradedCause::RemoteRegressed),
             Expect::Recovered,
             Expect::Oracle,
         ],
@@ -1520,7 +1522,7 @@ pub fn bit_flip_in_committed_frame() -> Scenario {
             Op::Wal(WalOp::FlipLastFrameBit),
             Op::RequestSnapshot,
         ],
-        vec![Expect::Stopped(StopCause::WalCorrupt)],
+        vec![Expect::Stopped(DegradedCause::WalCorrupt)],
     );
     s.check = Some(nothing_staged_past_the_corrupt_frame);
     s
@@ -1539,7 +1541,10 @@ pub fn bit_flip_in_committed_frame_healed() -> Scenario {
             Op::Tick,
             Op::Wal(WalOp::FlipLastFrameBit),
         ],
-        vec![Expect::Stopped(StopCause::WalCorrupt), Expect::Recovered],
+        vec![
+            Expect::Stopped(DegradedCause::WalCorrupt),
+            Expect::Recovered,
+        ],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -1589,7 +1594,7 @@ fn nothing_staged_past_the_corrupt_frame(report: &RunReport) -> Result<(), Strin
 /// the lock.
 #[must_use]
 pub fn wal_truncated_externally_under_lock() -> Scenario {
-    let mut expect = vec![Expect::Stopped(StopCause::WalTruncated), Expect::Oracle];
+    let mut expect = vec![Expect::Stopped(DegradedCause::WalTruncated), Expect::Oracle];
     let mut s = build(
         "wal_truncated_externally_under_lock",
         vec![
@@ -1614,7 +1619,7 @@ pub fn wal_unlinked_mid_run() -> Scenario {
     let mut s = injected(
         "wal_unlinked_mid_run",
         vec![Op::EnvFault(EnvFault::UnlinkWal), commit(2, false)],
-        vec![Expect::Stopped(StopCause::WalUnlinked)],
+        vec![Expect::Stopped(DegradedCause::WalUnlinked)],
     );
     s.check = Some(quiet_after_stop);
     s
@@ -1639,7 +1644,7 @@ pub fn wal_fsync_fails() -> Scenario {
             vec![Op::Restore],
         ],
         vec![
-            Expect::Stopped(StopCause::WalSyncFailed),
+            Expect::Stopped(DegradedCause::WalSyncFailed),
             Expect::Recovered,
             Expect::Oracle,
         ],
@@ -1667,7 +1672,10 @@ pub fn wal_fsync_fails_then_power_loss() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::WalSyncFailed), Expect::Oracle],
+        vec![
+            Expect::Stopped(DegradedCause::WalSyncFailed),
+            Expect::Oracle,
+        ],
     )
 }
 
@@ -1689,7 +1697,10 @@ pub fn wal_fsync_fails_then_restart() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::WalSyncFailed), Expect::Oracle],
+        vec![
+            Expect::Stopped(DegradedCause::WalSyncFailed),
+            Expect::Oracle,
+        ],
     )
 }
 
@@ -1710,7 +1721,7 @@ pub fn create_only_refused_mid_run() -> Scenario {
             ticks(SETTLE),
         ],
         vec![
-            Expect::Stopped(StopCause::ConditionalWritesUnsupported),
+            Expect::Stopped(DegradedCause::ConditionalWritesUnsupported),
             Expect::Oracle,
         ],
     )
@@ -1737,7 +1748,7 @@ pub fn sigterm_during_upload() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::Shutdown), Expect::Oracle],
+        vec![Expect::DrainStopped, Expect::Oracle],
     )
 }
 
@@ -1912,7 +1923,7 @@ fn corrupt_publish_then_power_loss(name: &'static str, jump: Option<i64>) -> Sce
 fn found_on_read(mut scenario: Scenario) -> Scenario {
     scenario.expect = vec![
         retries(FaultKind::UploadChecksumMismatch),
-        Expect::Stopped(StopCause::RemoteCorrupt),
+        Expect::Stopped(DegradedCause::RemoteCorrupt),
         Expect::Oracle,
         Expect::Recovered,
     ];
@@ -2251,7 +2262,7 @@ pub fn sealed_then_bump_io() -> Scenario {
 #[must_use]
 pub fn older_copy_on_a_new_host() -> Scenario {
     let mut s = super::older_copy_history("older_copy_on_a_new_host", 2, false);
-    s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
+    s.expect = vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle];
     s.check = Some(quiet_after_stop);
     s
 }
