@@ -1,11 +1,13 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index c51834775..323a3a191 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -793,7 +793,7 @@ fn plan_level(
+@@ -693,7 +693,7 @@ fn plan_level(
      // An empty level may start anywhere, so the snapshot's end is not its newest file.
      let follows =
          dst_last.is_none_or(|last| last.key.range().max().next() == Some(first.key.range().min()));
 -    if !follows && view == View::Tail {
 +    if !follows && view == View::Tail && dst_last.is_none() {
-         // One whole listing for each attempt: while a level a fill would write waits out a
-         // failure, another listing would find the same wait.
-         let retry = Level::ALL
+         return Step::Whole;
+     }
+     let run = contiguous_run(above);
