@@ -22,6 +22,27 @@ fn windows(n: usize) -> impl Iterator<Item = Op> {
     std::iter::repeat_n([commit, Op::Settle, Op::ClockJump(WINDOW)], n).flatten()
 }
 
+/// `n` rounds with every window closed: a commit replicated in each, then four ticks, so that
+/// maintenance has its turns. Not [`Op::Settle`], which ends at a tick with nothing to do: while
+/// a window stays closed the engine wakes for each next one, asks the store nothing and waits
+/// again, so a settle would run on until the wall clock had caught up.
+fn closed_rounds(n: usize) -> impl Iterator<Item = Op> {
+    let commit = Op::Commit {
+        pages: 1,
+        grow: false,
+    };
+    let round = [
+        commit,
+        Op::UntilPublished,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        Op::ClockJump(WINDOW),
+    ];
+    std::iter::repeat_n(round, n).flatten()
+}
+
 fn run(ops: &[Op]) -> RunReport {
     let opts = Opts {
         record: true,
@@ -91,7 +112,7 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
 fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(-240 * HOUR));
-    ops.extend(windows(5));
+    ops.extend(closed_rounds(5));
     let report = run(&ops);
     let mut latest = i64::MIN;
     let mut paused = Vec::new();
