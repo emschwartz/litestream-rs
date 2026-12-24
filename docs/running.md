@@ -204,6 +204,8 @@ The reason is that, with the application running, Go can lose commits and report
 
 This is a defect in Go, reported as [upstream#1540](https://github.com/benbjohnson/litestream/issues/1540) and still open on 2026-12-03, with two proposed fixes not merged. We reproduced it on v0.5.18, v0.5.19 and upstream main at 0f67d7c ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.
 
+If anything other than `lsr` or Go ever deleted objects under the replica prefix, run `lsr replicate -once -force-snapshot` before the swap: Go can delete the last copy of a range that is missing from level 1 ([limitations.md](limitations.md)).
+
 ### When the application runs under Go's -exec
 
 Go stops its `-exec` child on shutdown, so the application's last connection closes. SQLite then checkpoints and deletes the WAL. `lsr`'s first start finds no WAL to continue from, so it stages a whole-database copy and takes a first snapshot. Two costs follow:

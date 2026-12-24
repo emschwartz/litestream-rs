@@ -584,11 +584,11 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReleaseLease_SkipsExpiredLease" = { reason = "@leaser" }
 
 ["litestream/compactor_test.go"]
-"TestCompactor_Compact/L0GapAtSeek" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
-"TestCompactor_Compact/L0GapAtStart" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
-"TestCompactor_Compact/L0GapStopsAtGap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestCompactor_Compact/L0GapAtSeek" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
+"TestCompactor_Compact/L0GapAtStart" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
+"TestCompactor_Compact/L0GapStopsAtGap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestCompactor_Compact/L0OverlapReturnsError" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
-"TestCompactor_Compact/L1SeekGapStillCompacts" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
+"TestCompactor_Compact/L1SeekGapStillCompacts" = { counterpart = "lsr-core::maintain::tests::a_whole_listing_goes_past_a_range_no_level_holds" }
 "TestCompactor_Compact" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
 "TestCompactor_Compact/L0ToL1" = { counterpart = "lsr-core::maintain::tests::level_one_compacts_the_whole_source_when_the_destination_is_empty" }
 "TestCompactor_Compact/L1ToL2" = { counterpart = "lsr-core::maintain::tests::only_files_above_the_destination_max_are_inputs" }
@@ -616,7 +616,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestCompactor_MaxLTXFileInfo/WithCache" = { reason = "@go-cache" }
 "TestCompactor_MaxLTXFileInfo/WithFiles" = { counterpart = "lsr-core::inventory::tests::level_is_the_slice_of_that_level_in_key_order" }
 "TestCompactor_SnapshotBaselineLocalProbe" = { missing = "when the replica has lost a level-0 file that a snapshot covers and its staged copy remains, level 1 compaction reads the staged copy instead of abandoning the range; a staged copy that is not there carries on, and any other read error is returned, never skipped (upstream #1155, #1673)" }
-"TestCompactor_SnapshotBaselineStraddler" = { counterpart = ["lsr-core::maintain::tests::a_source_file_straddling_the_destination_max_is_skipped_as_in_go", "lsr-core::maintain::tests::a_source_that_straddles_the_destinations_newest_file_is_not_filled_under"] }
+"TestCompactor_SnapshotBaselineStraddler" = { counterpart = "lsr-core::maintain::tests::a_source_file_straddling_the_destination_max_is_skipped_as_in_go" }
 "TestCompactor_SnapshotBaselineWarnsOnce" = { reason = "@go-warn-once" }
 "TestCompactor_VerifyLevelConsistency" = { counterpart = "lsr-core::verify::tests::a_clean_replica_has_no_findings_at_either_depth" }
 "TestCompactor_VerifyLevelConsistency/ContiguousFiles" = { counterpart = "lsr-core::verify::tests::a_clean_replica_has_no_findings_at_either_depth" }
@@ -634,7 +634,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/DefersThenProceedsOnceSnapshotLands" = { reason = "@go-l9-ladder" }
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/EmptyDestinationCarriesStraddler" = { reason = "@go-l9-ladder" }
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/EmptyDestinationPreservesSnapshottedRange" = { reason = "@go-l9-ladder" }
-"TestCompactor_Compact_PreservesSnapshotCoveredHistory/L1Gap" = { counterpart = "lsr-core::maintain::tests::a_hole_is_closed_before_a_lower_level_compacts" }
+"TestCompactor_Compact_PreservesSnapshotCoveredHistory/L1Gap" = { counterpart = "lsr-core::maintain::tests::a_run_stops_at_a_hole_and_the_next_one_starts_after_it" }
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/L1Overlap" = { counterpart = "lsr-core::compact::tests::inputs_must_start_right_after_the_previous_one_ends" }
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/LaggingDestinationDoesNotStraddleSnapshotHole" = { reason = "@go-l9-ladder" }
 "TestCompactor_Compact_PreservesSnapshotCoveredHistory/NoSnapshotCompactsLegacyBase" = { reason = "@go-l9-ladder" }
@@ -787,7 +787,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestDB_Close_SyncRetry/ZeroTimeoutNoRetry" = { counterpart = ["lsr-replica::replica::replicator::a_zero_deadline_reports_what_was_left_and_the_next_start_continues", "lsr-core::actor::tests::a_zero_deadline_reports_unsynced_bytes_and_does_no_work"] }
 
 ["litestream/db_test.go"]
-"TestDB_Compact/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestDB_Compact/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestDB_SyncPathWithHash" = { missing = "a database whose name holds #, ? or % opens, replicates and restores byte for byte (#483, upstream #1647)" }
 "TestCompaction_PreservesLastTimestamp" = { counterpart = "lsr-core::compact::tests::the_output_header_takes_the_first_and_last_inputs_as_go_does" }
 "TestDB_CRC64" = { counterpart = "lsr-replica::local::tests::checksum_reads_back_what_the_file_holds" }
@@ -1065,10 +1065,10 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestApplyLTXFile_Readers" = { reason = "@restore-follow" }
 "TestApplyLTXFile_Spool" = { reason = "@restore-follow" }
 "TestCompactor_Compact_SourceListingError" = { reason = "Go-only plumbing: an iterator error returned by the compactor's source listing. Rust lists with one fallible call per page, so no deferred iterator error exists." }
-"TestReplica_CalcPos" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_CalcPos" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestReplica_CalcPos/AttachedDBPopulatesAndReusesL1Cache" = { reason = "@go-cache" }
 "TestReplica_CalcPos/DifferentAttachedReplicaFallsBackToSelf" = { reason = "@go-cache" }
-"TestReplica_CalcPos/L0ListingErrorPropagates" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_CalcPos/L0ListingErrorPropagates" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestReplica_CalcPos/UnattachedDBFallsBackToReplica" = { reason = "@go-cache" }
 "TestReplica_CalcPosSnapshotWarnsOnce" = { reason = "@go-warn-once" }
 "TestReplica_Follow_ApplyError" = { reason = "@restore-follow" }
@@ -1076,8 +1076,8 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReplica_Follow_NormalizesWALHeaderOnResume" = { reason = "@restore-follow" }
 "TestReplica_Follow_PartialProgressPersisted" = { reason = "@restore-follow" }
 "TestReplica_Follow_Startup" = { reason = "@restore-follow" }
-"TestReplica_SyncOnce_GapHealClearsListingOnError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
-"TestReplica_SyncOnce_GapHealLimitedBatches" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_SyncOnce_GapHealClearsListingOnError" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
+"TestReplica_SyncOnce_GapHealLimitedBatches" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestApplyLTXFile_ChangeCounter" = { reason = "@restore-follow" }
 "TestApplyLTXFile_MultiplePages" = { reason = "@restore-follow" }
 "TestApplyLTXFile_OpenConnection" = { reason = "@restore-follow" }
@@ -1115,7 +1115,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestDB_Close_MissingLocalL0SnapshotFallbackDoesNotDeadlock" = { reason = "Go-only: a lock-ordering deadlock between Close and the snapshot fallback after a missing staged level-0 file. The Rust engine is one actor driven tick by tick with no shared locks (docs/PLAN.md section 3)." }
 "TestReplica_ColdStart_DeduplicatesL1Listing" = { counterpart = ["lsr-core::actor::tests::steady::a_restart_lists_the_replica_before_its_first_maintenance_pass", "lsr-core::actor::tests::listing::the_pass_after_its_own_compaction_lists_nothing_to_learn_the_window_is_closed"] }
 "TestReplica_Follow_SnapshotGapRecovery" = { reason = "@restore-follow" }
-"TestReplica_InvalidatePos_HealsL0Gap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_InvalidatePos_HealsL0Gap" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestReadTXIDFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/EmptyFile" = { reason = "@restore-follow" }
 "TestReadTXIDFile/MalformedFile" = { reason = "@restore-follow" }
@@ -1145,7 +1145,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReplica_CalcRestoreTarget/TimestampBeforeAllFiles" = { counterpart = "lsr-core::plan::tests::without_an_eligible_snapshot_the_outcome_says_so" }
 "TestReplica_CalcRestoreTarget/TimestampInSnapshotRange" = { counterpart = "lsr-core::plan::tests::a_snapshot_can_straddle_the_instant_too" }
 "TestReplica_ContextCancellationNoLogs" = { reason = "@go-context" }
-"TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestReplica_RestoreAndReplicateAfterDataLoss" = { counterpart = "lsr-sqlite::sqlite::faults::a_restore_after_data_loss_replicates_into_the_same_replica" }
 
 "TestReplica_RestoreReplanBounded" = { counterpart = "lsr-core::restore::tests::files_vanishing_on_every_attempt_are_unstable" }
@@ -1191,7 +1191,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReplica_Restore_InvalidFileSize/TruncatedFile" = { counterpart = "lsr-core::restore::tests::a_file_cut_short_is_truncated_not_a_shorter_database" }
 "TestReplica_Restore_OpensPlanConcurrently" = { reason = "Go-only: opening every planned file concurrently. Rust restores read files one bounded range at a time (docs/PLAN.md phase 1, restore executor; AGENTS.md: no parallelism without a measurement)." }
 "TestReplica_Restore_RemovesTempFileOnFailure" = { counterpart = "lsr-replica::local::tests::a_failed_restore_leaves_no_target_and_no_scratch" }
-"TestReplica_SnapshotCoveredGapPrefersLocalHeal" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestReplica_SnapshotCoveredGapPrefersLocalHeal" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestReplica_Sync" = { counterpart = "lsr-compat::compat::live_source::live_sync_chain_restores" }
 "TestReplica_TimeBounds" = { reason = "@go-replica-helper" }
 "TestReplica_TimeBounds/ErrorOnLevel" = { reason = "@go-replica-helper" }
@@ -1529,7 +1529,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 
 ["litestream/store_test.go"]
 "TestStore_CompactDB/DBNotReadyBeforeFirstSync" = { counterpart = "lsr-core::actor::tests::local::a_requested_snapshot_waits_for_the_boot" }
-"TestStore_CompactDB/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; plan_fill covers holes at level 1 and above, but no scenario removes a level-0 file from outside)" }
+"TestStore_CompactDB/L0GapHealsViaReplica" = { missing = "a level-0 file deleted from the replica while its staged copy stays is uploaded again and level 1 then compacts past it (upstream #1155, #1673; lsr repairs a hole at no level, docs/decisions/D423.md and D781.md)" }
 "TestStore_CompactDBWaitsForStartupSync" = { counterpart = "lsr-core::actor::tests::local::a_requested_snapshot_waits_for_the_boot" }
 "TestStore_EnforceSnapshotRetention_ExistingGap" = { missing = "retention keeps every file the next level has not consumed even when a level has a hole (#593, upstream #1627)" }
 "TestStore_Close_StopsMonitorsBeforeClosingDBs" = { reason = "v1's shutdown drains what is in flight up to `shutdown-sync-timeout` instead of cancelling it: a drain past its deadline stops (lsr-core::actor::tests::drain_deadline_stops) and a second signal cuts it at once (lsr-cli::cli::daemon::a_second_signal_cuts_the_drain)." }
