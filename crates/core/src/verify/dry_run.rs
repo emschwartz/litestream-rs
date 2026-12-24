@@ -1,24 +1,20 @@
 //! The dry run: the real [restore] of the latest state into a sink that
-//! keeps a checksum per page, through a store that counts what it reads.
+//! keeps a checksum per page.
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use lsr_ltx::{DbChecksum, DbPages, PageChecksum, PageNo, PageRef, PageSize, Timestamp, TxidRange};
+use lsr_ltx::{DbChecksum, DbPages, PageChecksum, PageNo, PageRef, PageSize};
 
 use super::VerifyError;
 use crate::inventory::Inventory;
-use crate::layout::{CreatedAt, FileInfo};
-use crate::layout::{FileKey, Level};
+use crate::layout::FileKey;
 use crate::plan::RestoreTarget;
-use crate::restore::{
-    DatabaseSink, MAX_ATTEMPTS, RestoreError, RestoreOptions, Restored, restore_within,
-};
-use crate::store::{Listing, ObjectStore, PageLimit, ReadLen, StoreError, WriteMode};
+use crate::restore::{DatabaseSink, Reads, RestoreError, RestoreOptions, Restored, restore_within};
+use crate::store::ObjectStore;
 
-/// A [DatabaseSink] that keeps each page's checksum and nothing else: 8 bytes
-/// a page, no page bytes, and nothing is ever published.
+/// A [DatabaseSink] that keeps each page's checksum and nothing else: a map entry
+/// a page (about 26 bytes), no page bytes, and nothing is ever published.
 pub(crate) struct DigestSink<'a> {
     /// Page number to checksum.
     pub(crate) pages: &'a mut BTreeMap<u32, PageChecksum>,
@@ -66,71 +62,6 @@ impl DatabaseSink for DigestSink<'_> {
     }
 }
 
-struct Counting<'a, S> {
-    inner: &'a S,
-    files: AtomicUsize,
-    bytes: AtomicU64,
-}
-
-impl<S: ObjectStore> ObjectStore for Counting<'_, S> {
-    type Upload = S::Upload;
-
-    async fn list(
-        &self,
-        level: Level,
-        after: Option<TxidRange>,
-        limit: PageLimit,
-    ) -> Result<Listing, StoreError> {
-        self.inner.list(level, after, limit).await
-    }
-
-    async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
-        let chunk = self.inner.read(key, offset, len).await?;
-        if offset == 0 {
-            self.files.fetch_add(1, Ordering::Relaxed);
-        }
-        let got = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        self.bytes.fetch_add(got, Ordering::Relaxed);
-        Ok(chunk)
-    }
-
-    async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
-        self.inner.created_at(file).await
-    }
-
-    async fn read_with_created_at(
-        &self,
-        file: &FileInfo,
-        len: ReadLen,
-    ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
-        let (chunk, created_at) = self.inner.read_with_created_at(file, len).await?;
-        self.files.fetch_add(1, Ordering::Relaxed);
-        let got = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        self.bytes.fetch_add(got, Ordering::Relaxed);
-        Ok((chunk, created_at))
-    }
-
-    async fn begin_sized_upload(
-        &self,
-        key: &FileKey,
-        created_at: Timestamp,
-        mode: WriteMode,
-        len: Option<u64>,
-    ) -> Result<Self::Upload, StoreError> {
-        self.inner
-            .begin_sized_upload(key, created_at, mode, len)
-            .await
-    }
-
-    async fn delete(&self, keys: &[FileKey]) -> Result<(), StoreError> {
-        self.inner.delete(keys).await
-    }
-
-    async fn remove_scratch(&self) -> Result<u64, StoreError> {
-        self.inner.remove_scratch().await
-    }
-}
-
 /// What the dry run did.
 pub(super) struct DryRun {
     /// The failure, with the file it names when it names one.
@@ -165,33 +96,26 @@ pub(super) async fn latest_restore<S: ObjectStore>(
 }
 
 /// The real restore of `target`, planned over `listed`, into `pages` (one checksum a page,
-/// nothing published), with the files and bytes it read.
+/// nothing published), with the files and bytes it read. The store is not wrapped, so the
+/// restore reads it as any restore does.
 pub(super) async fn digest_restore<S: ObjectStore>(
     store: &S,
     listed: &Inventory,
     target: RestoreTarget,
     pages: &mut BTreeMap<u32, PageChecksum>,
 ) -> (Result<Restored, RestoreError>, usize, u64) {
-    let counting = Counting {
-        inner: store,
-        files: AtomicUsize::new(0),
-        bytes: AtomicU64::new(0),
-    };
+    let mut reads = Reads::default();
     let result = restore_within(
-        &counting,
+        store,
         Some(listed),
         target,
         RestoreOptions::default(),
         DigestSink { pages },
-        MAX_ATTEMPTS,
+        &mut reads,
         &mut |_| {},
     )
     .await;
-    (
-        result,
-        counting.files.load(Ordering::Relaxed),
-        counting.bytes.load(Ordering::Relaxed),
-    )
+    (result, reads.files, reads.bytes)
 }
 
 fn named_file(error: &RestoreError, last: FileKey) -> Option<FileKey> {
@@ -206,26 +130,5 @@ fn named_file(error: &RestoreError, last: FileKey) -> Option<FileKey> {
         | RestoreError::Store(_)
         | RestoreError::Sink { .. }
         | RestoreError::Publish { .. } => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::conformance::block_on;
-    use crate::mem::MemStore;
-
-    /// The dry run's counting wrapper forwards the boot's scratch removal and its count.
-    #[test]
-    fn remove_scratch_is_forwarded() {
-        let mem = MemStore::new();
-        mem.plant_scratch(7);
-        let counting = Counting {
-            inner: &mem,
-            files: AtomicUsize::new(0),
-            bytes: AtomicU64::new(0),
-        };
-        assert_eq!(block_on(counting.remove_scratch()), Ok(7));
-        assert_eq!(mem.scratch(), 0);
     }
 }

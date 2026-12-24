@@ -153,11 +153,11 @@ fn the_store_draw_reaches_every_drawable_class_and_no_other() {
 fn only_the_errors_the_contract_names_stop_the_engine() {
     assert_eq!(
         source_stop(SourceError::FsyncFailed),
-        Some(StopCause::WalSyncFailed)
+        Some(DegradedCause::WalSyncFailed)
     );
     assert_eq!(
         source_stop(SourceError::Unlinked),
-        Some(StopCause::WalUnlinked)
+        Some(DegradedCause::WalUnlinked)
     );
     assert_eq!(source_stop(SourceError::Busy), None);
     let denied = StoreError::Denied {
@@ -166,7 +166,7 @@ fn only_the_errors_the_contract_names_stop_the_engine() {
     };
     assert_eq!(
         store_stop(Target::Remote, &denied),
-        Some(StopCause::StoreDenied)
+        Some(DegradedCause::StoreDenied)
     );
     assert_eq!(store_stop(Target::Staging, &denied), None);
     assert!(refused_before_acting(&denied));
