@@ -301,8 +301,8 @@ pub enum Event {
     },
     /// Nothing was ready.
     Idle,
-    /// A persistent fault whose configured response is to keep trying: the
-    /// task is degraded and waits, the others run.
+    /// A persistent fault the engine keeps trying on: the task is degraded and waits, the
+    /// others run.
     Degraded {
         /// The task that failed.
         task: Task,
@@ -439,8 +439,8 @@ enum Stepped {
     },
     /// Recovery says the next step is a snapshot.
     Resnapshot(SnapshotCause),
-    /// Recovery names a stop cause; the configured response decides.
-    Stop(StopCause),
+    /// Recovery names a persistent cause; what it does about it is fixed.
+    Fail(DegradedCause),
 }
 
 /// The replication engine for one database.
@@ -1142,14 +1142,11 @@ impl Actor {
         }
     }
 
-    /// A recovery verdict that names a stop cause: a persistent one goes to
-    /// the configured response, the end of a drain stops.
-    fn verdict(&mut self, task: Task, cause: StopCause, now: Timestamp) -> Tick {
+    /// A recovery verdict that names a persistent cause: a failed attempt, then whatever the
+    /// cause does.
+    fn verdict(&mut self, task: Task, cause: DegradedCause, now: Timestamp) -> Tick {
         self.note_attempt_failed(Waiter::Task(task), None, now);
-        match DegradedCause::of(cause) {
-            Some(cause) => self.persistent(Waiter::Task(task), cause, Backoff::Doubling, now),
-            None => self.stop(cause),
-        }
+        self.persistent(Waiter::Task(task), cause, Backoff::Doubling, now)
     }
 
     /// What a persistent cause makes of the engine ([`DegradedCause::action`]): a stop, or
@@ -1163,8 +1160,9 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         let action = cause.action();
-        if let (Action::Stop, Some(stop)) = (action, cause.stop()) {
-            return self.stop(stop);
+        if action == Action::Stop {
+            // Only another writer stops ([`DegradedCause::action`]).
+            return self.stop(StopCause::OtherWriter);
         }
         self.keep_restore_point();
         let waiter = match action {

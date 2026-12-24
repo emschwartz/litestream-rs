@@ -504,8 +504,7 @@ pub(crate) fn cause_fields(
 
 /// The same for a stop.
 pub(crate) fn stop_fields(cause: StopCause) -> Vec<(&'static str, Value)> {
-    let refusal = DegradedCause::of(cause).and_then(DegradedCause::refusal);
-    cause_fields(refusal, &cause)
+    cause_fields(None, &cause)
 }
 
 /// A task's degraded event: the two causes that report lost commits are logged on their own.

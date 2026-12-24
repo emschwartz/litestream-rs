@@ -18,8 +18,8 @@
 use std::io::ErrorKind;
 
 use lsr_core::{
-    CreatedAt, Entropy, FileInfo, FileKey, Level, Listing, ObjectStore, PageLimit, ReadLen,
-    RestoreError, RestoreTarget, StopCause, StoreError, StoreOp,
+    CreatedAt, DegradedCause, Entropy, FileInfo, FileKey, Level, Listing, ObjectStore, PageLimit,
+    ReadLen, RestoreError, RestoreTarget, StoreError, StoreOp,
 };
 use lsr_ltx::{Timestamp, Txid, TxidRange};
 
@@ -446,7 +446,7 @@ impl Runner {
                     .collect(),
             )),
             Hold::CredentialsRevoked => {
-                self.expect(StopCause::StoreDenied);
+                self.expect(DegradedCause::StoreDenied);
                 let ops = [
                     StoreOp::List,
                     StoreOp::Read,
@@ -484,7 +484,7 @@ impl Runner {
                 // flipped, so it fails decode, as a proxy's wrong body does, and one that starts
                 // past the header gets its first byte flipped. Two such reads of one sound object
                 // are what the engine takes as rot.
-                self.expect(StopCause::RemoteCorrupt);
+                self.expect(DegradedCause::RemoteCorrupt);
                 Some(Placed::Remote(
                     (0..LYING_ENGINE_READS)
                         .map(|ahead| {

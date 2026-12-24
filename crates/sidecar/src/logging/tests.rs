@@ -120,8 +120,8 @@ fn connections_still_open_at_a_stop_warn_with_the_cost() {
     );
 }
 
-/// A refused bucket says why and what to do, whichever refusal it is, in the degraded line, the
-/// stopped line and `/healthz`; `cause` keeps its name.
+/// A refused bucket says why and what to do, whichever refusal it is, in the degraded line and
+/// `/healthz`; `cause` keeps its name.
 #[test]
 fn a_refused_bucket_is_logged_with_its_whole_text() {
     use lsr_replica::RootRefusal;
@@ -148,12 +148,11 @@ fn a_refused_bucket_is_logged_with_its_whole_text() {
             cause: DegradedCause::RootRefused(why),
             until: lsr_ltx::Timestamp::from_unix_millis(1000),
         }));
-        events.event(&Event::Stopped(StopCause::RootRefused(why)));
         let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         assert_eq!(
             text,
             format!(
-                "time=1970-01-01T00:00:00.000Z level=WARN msg=\"replication degraded\" db=app.db task=Sync cause=RemoteCorrupt error=\"{why}\" retry_at=1970-01-01T00:00:01.000Z\ntime=1970-01-01T00:00:00.000Z level=ERROR msg=\"replication stopped\" db=app.db cause=RemoteCorrupt error=\"{why}\"\n"
+                "time=1970-01-01T00:00:00.000Z level=WARN msg=\"replication degraded\" db=app.db task=Sync cause=RemoteCorrupt error=\"{why}\" retry_at=1970-01-01T00:00:01.000Z\n"
             )
         );
         let cause = DegradedCause::RootRefused(why);
