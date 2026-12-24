@@ -694,10 +694,10 @@ pub(crate) struct Reads {
 }
 
 impl Reads {
-    /// Counts one read of a file; one that got no byte opened no file.
-    fn add(&mut self, bytes: u64) {
-        self.files = self.files.saturating_add(usize::from(bytes > 0));
-        self.bytes = self.bytes.saturating_add(bytes);
+    /// Counts one read of a file. A file gone before its first answer was not opened.
+    fn add(&mut self, read: &LtxRead) {
+        self.files = self.files.saturating_add(usize::from(read.opened()));
+        self.bytes = self.bytes.saturating_add(read.bytes_read());
     }
 }
 
@@ -1159,7 +1159,7 @@ async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
             Event::Page(_) => Err(None),
         })
         .await;
-    reads.add(read.bytes_read());
+    reads.add(&read);
     let verified = match applied {
         Ok(verified) => verified,
         Err(ReadFault::Rejected(None)) => return Ok(None),
@@ -1239,7 +1239,7 @@ async fn apply_file<K: DatabaseSink>(
             on_event(info, held, (&mut *sink, &mut *unwritten), event)
         })
         .await;
-    reads.add(read.bytes_read());
+    reads.add(&read);
     let verified = applied.map_err(|fault| read_abort(key, fault))?;
     end_file(sink, &verified)?;
     Ok(verified)
