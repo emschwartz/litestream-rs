@@ -1036,6 +1036,14 @@ impl Actor {
             .map_or(wall, |clock| clock.engine_when(wall))
     }
 
+    /// Reads the two clocks together for maintenance, and not the tick's own time, which may be
+    /// a sync older. The wall clock comes first, so it is never taken as later than it is.
+    fn see_wall(&mut self, clock: &dyn Clock) {
+        let wall = clock.wall();
+        let now = self.on_engine_clock(clock.now());
+        self.engine.maintain.state.see_wall(now, wall);
+    }
+
     /// The stamp for a file made when the wall clock reads `wall`: the wall clock, never
     /// earlier than the last stamp (`clock`).
     fn stamp(&mut self, wall: Timestamp) -> Timestamp {

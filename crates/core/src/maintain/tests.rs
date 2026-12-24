@@ -2953,5 +2953,8 @@ fn a_window_is_the_wall_clocks_and_its_wake_is_engine_time() {
         assert_eq!(state.wall(now), Wall(at(wall)), "{apart} ms");
         state.see_wall(now, at(wall + 1_000));
         assert_eq!(state.wall(now), Wall(at(wall + 1_000)), "{apart} ms");
+        // A loss counts at once: no window opens before the wall clock says so.
+        state.see_wall(now, at(wall + 999));
+        assert_eq!(state.wall(now), Wall(at(wall + 999)), "{apart} ms");
     }
 }

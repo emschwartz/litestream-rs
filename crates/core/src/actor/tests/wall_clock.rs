@@ -152,3 +152,25 @@ fn a_minute_back_past_midnight_takes_no_second_snapshot_and_deletes_nothing_earl
 fn an_hour_back_past_midnight_takes_no_second_snapshot_and_deletes_nothing_early() {
     a_step_back_past_midnight(3_600_000);
 }
+
+/// The wall clock loses half a second in the evening, too little to call a step. The midnight
+/// snapshot still waits for the wall clock's midnight and is dated in the day it is for, so a
+/// restart that day, which has only the listing to go by, takes no second one.
+#[test]
+fn half_a_second_back_before_midnight_dates_the_snapshot_in_its_own_day() {
+    let mut host = Host::new(OPENS - 600_000);
+    host.write_for(590);
+    let mark = host.rig.remote.requests_made();
+    host.rig.wall_ahead = -500;
+    host.write_for(40);
+    assert_eq!(host.puts(mark, Level::SNAPSHOT), 1, "at midnight");
+    let newest = Rig::files(&host.rig.remote, Level::SNAPSHOT)
+        .last()
+        .unwrap()
+        .listed_at()
+        .at();
+    assert!(newest >= ts(OPENS), "dated {newest:?}, the day before");
+    host.actor = Actor::new(cfg());
+    host.write_for(120);
+    assert_eq!(host.puts(mark, Level::SNAPSHOT), 1, "after a restart");
+}

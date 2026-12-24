@@ -191,11 +191,12 @@ pub struct MaintainState {
 
 impl MaintainState {
     /// Notes that the wall clock reads `wall` at engine time `now`: every pass begins with it.
-    /// Under a second is the time between the two readings, not a step: taken for one, it would
-    /// wake a pass just before its window opens, and that pass would list for nothing.
+    /// A gain of under a second is the time between two readings, not a step: taken for one, it
+    /// would wake a pass just before its window opens. A loss counts at once, so a window is
+    /// never taken as open before the wall clock says so, and no snapshot is dated before it.
     pub(crate) const fn see_wall(&mut self, now: Timestamp, wall: Timestamp) {
         let ahead = wall.unix_millis().saturating_sub(now.unix_millis());
-        if ahead.abs_diff(self.wall_ahead) >= 1_000 {
+        if ahead < self.wall_ahead || ahead >= self.wall_ahead.saturating_add(1_000) {
             self.wall_ahead = ahead;
         }
     }
