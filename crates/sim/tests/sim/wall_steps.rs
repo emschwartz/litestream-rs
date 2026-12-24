@@ -22,24 +22,20 @@ fn windows(n: usize) -> impl Iterator<Item = Op> {
     std::iter::repeat_n([commit, Op::Settle, Op::ClockJump(WINDOW)], n).flatten()
 }
 
-/// `n` rounds with every window closed: a commit replicated in each, then four ticks, so that
-/// maintenance has its turns. Not [`Op::Settle`], which ends at a tick with nothing to do: while
-/// a window stays closed the engine wakes for each next one, asks the store nothing and waits
-/// again, so a settle would run on until the wall clock had caught up.
-fn closed_rounds(n: usize) -> impl Iterator<Item = Op> {
+/// `n` rounds a window or more apart: a commit replicated in each, then eight ticks, so that
+/// maintenance has its turns. What follows a step of the wall clock runs in these and not in
+/// [`windows`]: [`Op::Settle`] ends at a tick with nothing to do, and while a window stays closed
+/// the engine wakes for each next one instead. A settle would wait out a window closed for days,
+/// so an engine that wrongly closed one would compact as often as one that did not.
+fn rounds(n: usize) -> impl Iterator<Item = Op> {
     let commit = Op::Commit {
         pages: 1,
         grow: false,
     };
-    let round = [
-        commit,
-        Op::UntilPublished,
-        Op::Tick,
-        Op::Tick,
-        Op::Tick,
-        Op::Tick,
-        Op::ClockJump(WINDOW),
-    ];
+    let round = [commit, Op::UntilPublished]
+        .into_iter()
+        .chain(std::iter::repeat_n(Op::Tick, 8))
+        .chain([Op::ClockJump(WINDOW)]);
     std::iter::repeat_n(round, n).flatten()
 }
 
@@ -65,8 +61,7 @@ fn puts(report: &RunReport) -> Vec<(Level, i64)> {
 
 /// The time of each level-1 file the run's first process compacted: of its newest input, so of a
 /// commit. The checks that close a run boot the engine again, and a new process starts with both
-/// clocks together. Counted by event and not by the time that passed, because a settle can run
-/// on for several of the engine's wakes.
+/// clocks together.
 fn merged_by_the_first_process(report: &RunReport) -> Vec<i64> {
     let mut boots = 0_u32;
     let mut merged = Vec::new();
@@ -89,18 +84,22 @@ fn merged_by_the_first_process(report: &RunReport) -> Vec<i64> {
     merged
 }
 
-/// Two days' suspend, then ten windows of level 1. Compared with the timers' clock, the first
-/// level-1 file put after it would close every window of the next two days.
+/// Two days' suspend, then ten rounds, all within a day of it. Compared with the timers' clock,
+/// the first level-1 file put after the suspend closes every window of the next two days, and the
+/// count is one.
 #[test]
 fn a_suspend_leaves_every_window_open_to_compaction() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(48 * HOUR));
-    ops.extend(windows(10));
+    ops.extend(rounds(10));
     let compacted = merged_by_the_first_process(&run(&ops))
         .iter()
-        .filter(|at| at.saturating_sub(EPOCH_MILLIS) >= 48 * HOUR)
+        .filter(|at| (48 * HOUR..72 * HOUR).contains(&at.saturating_sub(EPOCH_MILLIS)))
         .count();
-    assert!(compacted >= 8, "{compacted} level-1 files in ten windows");
+    assert!(
+        compacted >= 8,
+        "{compacted} level-1 files in ten rounds after the suspend"
+    );
 }
 
 /// The wall clock steps back ten days, more than the run takes after it, so the clock is still
@@ -112,7 +111,7 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
 fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(-240 * HOUR));
-    ops.extend(closed_rounds(5));
+    ops.extend(rounds(5));
     let report = run(&ops);
     let mut latest = i64::MIN;
     let mut paused = Vec::new();
@@ -141,10 +140,11 @@ fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
 fn compaction_goes_on_in_the_same_process_once_the_clock_has_passed() {
     let mut ops: Vec<Op> = windows(3).collect();
     ops.push(Op::WallStep(-HOUR));
-    ops.extend(windows(5));
+    ops.extend(rounds(5));
     ops.push(Op::ClockJump(HOUR));
-    ops.extend(windows(8));
+    ops.extend(rounds(8));
     let compacted = merged_by_the_first_process(&run(&ops)).len();
-    // At most three before the step, none in the pause, and one in each window after it.
+    // At most three before the step, none in the pause, and one in each round after it. An engine
+    // that remembers its compactions on the timers' clock, an hour ahead, stops after the first.
     assert!(compacted >= 8, "{compacted} level-1 files");
 }
