@@ -387,17 +387,17 @@ fn slices_during_a_retry_wait_are_excused_and_counted() {
     assert_eq!(reach.get("send.then_the_process_ended"), 1);
 }
 
-/// Each of a boot's three scans of level 0 lists it in one call per page of 999 keys: a level of
-/// 1000 files costs each scan a second call, so a boot over a long run's level 0 makes 24.
+/// Each of a tick's two scans of a level lists it in one call per page of 999 keys: a level of 1000
+/// files costs each scan a second call, so two scans over a long run's level 0 make 22.
 #[test]
-fn the_listing_bound_grows_by_three_for_each_page_past_the_first() {
+fn the_listing_bound_grows_by_two_for_each_page_past_the_first() {
     assert_eq!(list_calls([0; 10]), LIST_CALLS_PER_TICK);
     assert_eq!(list_calls([999, 5, 0]), LIST_CALLS_PER_TICK);
-    assert_eq!(list_calls([1000, 5, 0]), LIST_CALLS_PER_TICK + 3);
-    assert_eq!(list_calls([1998, 5, 0]), LIST_CALLS_PER_TICK + 3);
-    assert_eq!(list_calls([1999, 1000]), LIST_CALLS_PER_TICK + 9);
+    assert_eq!(list_calls([1000, 5, 0]), LIST_CALLS_PER_TICK + 2);
+    assert_eq!(list_calls([1998, 5, 0]), LIST_CALLS_PER_TICK + 2);
+    assert_eq!(list_calls([1999, 1000]), LIST_CALLS_PER_TICK + 6);
     let mut s = stats(None);
-    s.remote.lists = LIST_CALLS_PER_TICK + 3;
+    s.remote.lists = LIST_CALLS_PER_TICK + 2;
     let wide = Limits {
         list_calls: list_calls([1138]),
         ..LIMITS
