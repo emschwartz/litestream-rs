@@ -1,0 +1,11 @@
+# Compaction windows, snapshot windows and retention ages are compared with the clock the engine's
+# timers run on, which stands still while the machine is suspended. After a suspend each new file
+# reads as from the future and closes every window until that clock gets there.
+name = "windows-on-the-timers-clock"
+fix = "claude/timers-monotonic"
+package = "lsr-core"
+tests = [
+    "actor::tests::wall_clock::after_a_suspend_a_level_is_compacted_in_every_window",
+    "actor::tests::wall_clock::after_a_suspend_the_days_snapshot_is_taken_on_the_wall_clock",
+]
+unaided_miss = "The histories never draw a suspend: the step that moves the wall clock alone (Op::WallStep) is for scenarios only (docs/decisions/D778.md), so the timers' clock is never behind the files' times. When a drawn jump sets both back, engine time runs ahead of them, and the plant then compacts sooner, not later."

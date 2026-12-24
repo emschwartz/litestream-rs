@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index d27b73789..cf698703c 100644
+--- a/crates/core/src/maintain/state.rs
++++ b/crates/core/src/maintain/state.rs
+@@ -196,7 +196,7 @@ impl MaintainState {
+     /// never taken as open before the wall clock says so, and no snapshot is dated before it.
+     pub(crate) const fn see_wall(&mut self, now: Timestamp, wall: Timestamp) {
+         let ahead = wall.unix_millis().saturating_sub(now.unix_millis());
+-        if ahead < self.wall_ahead || ahead >= self.wall_ahead.saturating_add(1_000) {
++        if false && (ahead < self.wall_ahead || ahead >= self.wall_ahead.saturating_add(1_000)) {
+             self.wall_ahead = ahead;
+         }
+     }
