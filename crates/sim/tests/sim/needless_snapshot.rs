@@ -487,6 +487,58 @@ fn a_fresh_wal_header_over_the_empty_generation_a_restart_left_justifies_a_snaps
     );
 }
 
+/// The same two changes of the WAL's header as above, a restart whose writer rolls back and then
+/// a fresh header from a connection that never restarted the WAL, with a tick between them that
+/// only sends the rest of a staged file: a file part-way sent goes ahead of the WAL step
+/// (docs/decisions/D217.md), so that tick never reads the WAL. The engine meets both changes at
+/// once in its next WAL step, as if no tick had run between them, and snapshots for
+/// `GenerationChanged`. A tick follows the changes before it only if it read the WAL.
+#[test]
+fn two_wal_header_changes_around_a_tick_that_only_uploads_justify_a_snapshot() {
+    use lsr_sim::OtherProcessMode;
+    let ops = [
+        // Every frame is in the database, so the read transaction the next process begins sits
+        // on mark 0, which lets a writer restart the WAL once.
+        Op::OtherProcessCheckpoint(OtherProcessMode::Passive),
+        Op::Shutdown,
+        Op::RequestSnapshot,
+        // The boot, the requested snapshot staged, and its first slice sent.
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        // The first change: the write restarts the WAL.
+        Op::Spill,
+        // The file's last slice goes up, and the WAL is not read.
+        Op::Tick,
+        Op::Rollback,
+        // The second change: a fresh header with random salts over the empty generation.
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        trace: true,
+        // Smaller than the staged snapshot, so sending it takes more than one tick.
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "step {}: {}\n{:#?}",
+            failure.step, failure.violation, failure.trace
+        ),
+    };
+    assert!(
+        report
+            .reach
+            .get("needless_snapshot.forced.GenerationChanged")
+            > 0,
+        "{:#?}",
+        report.trace
+    );
+}
+
 /// The application restarts the WAL while a boot reads it: the engine reads the WAL header and
 /// the wal-index of the old generation, and the commit that restarts the WAL overwrites the
 /// frames it reads after. The staged range no longer reads back, which is what a power loss
