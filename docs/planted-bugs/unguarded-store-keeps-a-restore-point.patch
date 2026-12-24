@@ -1,0 +1,28 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 6ddd416f8..99a1d742f 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1155,9 +1155,7 @@ impl Actor {
+             // Only another writer stops ([`DegradedCause::action`]).
+             return self.stop(StopCause::OtherWriter);
+         }
+-        if !state::outlasts_success(cause) {
+-            self.keep_restore_point();
+-        }
++        self.keep_restore_point();
+         let waiter = match action {
+             Action::Stop | Action::Retry => waiter,
+             Action::Relist => {
+diff --git a/crates/core/src/actor/state.rs b/crates/core/src/actor/state.rs
+index ad61de5f0..2c7ef1589 100644
+--- a/crates/core/src/actor/state.rs
++++ b/crates/core/src/actor/state.rs
+@@ -302,7 +302,7 @@ impl Tasks {
+     pub(super) fn hold_restore_point(&self) -> bool {
+         Task::ALL
+             .iter()
+-            .any(|task| self.get(*task).holds_restore_point)
++            .any(|task| self.get(*task).holds_restore_point || self.get(*task).degraded().is_some())
+     }
+ 
+     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).

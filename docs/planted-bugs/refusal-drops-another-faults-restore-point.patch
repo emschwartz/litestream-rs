@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/actor/state.rs b/crates/core/src/actor/state.rs
+index ad61de5f0..7da47fc67 100644
+--- a/crates/core/src/actor/state.rs
++++ b/crates/core/src/actor/state.rs
+@@ -158,7 +158,7 @@ impl Retry {
+     /// Marks the task degraded by `cause`; returns when the degradation began,
+     /// which a later failure of the same run keeps.
+     pub(super) fn degrade(&mut self, cause: DegradedCause, now: Timestamp) -> Timestamp {
+-        self.holds_restore_point |= !outlasts_success(cause);
++        self.holds_restore_point = !outlasts_success(cause);
+         let since = self.degraded.map_or(now, |was| was.since);
+         let counted = self.degraded.map_or(1, |was| was.retries.saturating_add(1));
+         self.degraded = Some(Degraded {
