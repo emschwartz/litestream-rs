@@ -127,4 +127,6 @@ mod unaided;
 #[cfg(test)]
 mod verify;
 #[cfg(test)]
+mod wall_steps;
+#[cfg(test)]
 mod write_barrier;

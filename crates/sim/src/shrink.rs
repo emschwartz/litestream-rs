@@ -331,6 +331,10 @@ pub fn simpler(op: &Op) -> Vec<Op> {
             .into_iter()
             .map(Op::ClockJump)
             .collect(),
+        Op::WallStep(millis) => lower_signed(*millis)
+            .into_iter()
+            .map(Op::WallStep)
+            .collect(),
         Op::Pause { read, millis } => lower(*millis)
             .into_iter()
             .map(|millis| Op::Pause {

@@ -168,6 +168,8 @@ classes! {
     CrashProcess = "Crash.Process", Once;
     CrashPower = "Crash.Power", Once;
     ClockJump = "ClockJump", Once;
+    // Undrawn: scenarios only, with no other fault beside it (docs/decisions/D778.md).
+    WallStep = "WallStep", Undrawn;
     SecondWriter = "SecondWriter", Lasting;
     StoreError = "StoreFault.Error", Once;
     StoreErrorAfterPublish = "StoreFault.ErrorAfterPublish", Once;
@@ -301,6 +303,7 @@ impl Class {
             Op::Crash(CrashKind::Process) => Self::CrashProcess,
             Op::Crash(CrashKind::Power) => Self::CrashPower,
             Op::ClockJump(_) => Self::ClockJump,
+            Op::WallStep(_) => Self::WallStep,
             Op::Pause { .. } => Self::Pause,
             Op::SecondWriter { .. } => Self::SecondWriter,
             Op::StoreFault { shape, .. } => Self::of_shape(shape),

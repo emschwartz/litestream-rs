@@ -929,10 +929,17 @@ impl Runner {
         self.w.clock.now()
     }
 
+    /// The clock the engine's timers run on: [`Self::now`] until the wall clock steps alone.
+    fn timers_now(&self) -> Timestamp {
+        let behind = self.w.sim_clock.timers_behind();
+        Timestamp::from_unix_millis(self.now().unix_millis().saturating_sub(behind))
+    }
+
     fn reboot(&mut self) {
         self.note_late_sent();
         self.processes = self.processes.saturating_add(1);
         self.w.remote_recorder.process_began();
+        self.w.sim_clock.process_began();
         // The old process's in-flight upload dies with it, polled or not, and the new one knows
         // none of the old one's failures (docs/BEHAVIOR.md BOOT-21, UP-15; a drain cut by its
         // deadline aborts the send unpolled, RUN-24): a refusal still carried is lost with it,
@@ -1161,6 +1168,9 @@ impl Runner {
         match next {
             Next::Now => {}
             Next::At(at) => {
+                // The engine names a time on its timers' clock.
+                let behind = self.w.sim_clock.timers_behind();
+                let at = Timestamp::from_unix_millis(at.unix_millis().saturating_add(behind));
                 // A real driver also wakes at its poll of the WAL (`lsr_replica`'s
                 // `poll_interval`, 250 ms by default), so a commit a tick passed over waits no
                 // longer than that. The tail judges each commit's lag as a real driver would see
@@ -2402,7 +2412,7 @@ impl Runner {
     /// drain then ends at its deadline, as a stop for that fault would end it.
     fn drain(&mut self) -> Result<(), Violation> {
         self.actor
-            .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+            .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
         // A tick that sends a slice past the furthest byte of the file in flight moves the
@@ -2474,7 +2484,7 @@ impl Runner {
                         self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
                 }
                 Step::Degraded(cause) => {
                     self.degraded_expected(cause)?;
@@ -2490,7 +2500,7 @@ impl Runner {
                 // up an engine that was never asked to drain.
                 Step::Crashed => {
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
                 }
                 Step::Ran => {}
             }
@@ -2507,7 +2517,8 @@ impl Runner {
     fn stop_within(&mut self, grace_ms: u64) -> Result<(), Violation> {
         self.report.shutdowns = self.report.shutdowns.saturating_add(1);
         let grace = Duration::from_millis(grace_ms);
-        self.actor.begin_shutdown(self.now().saturating_add(grace));
+        self.actor
+            .begin_shutdown(self.timers_now().saturating_add(grace));
         for _ in 0..DRAIN_TICKS {
             match self.step(None)?.0 {
                 Step::Drained(txid) => {
@@ -4165,6 +4176,10 @@ impl Runner {
             } => self.store_fault(*target, *op, *ahead, shape.clone()),
             Op::EnvFault(fault) => self.env_fault(*fault)?,
             Op::ClockJump(millis) => self.clock_jump(*millis),
+            Op::WallStep(millis) => {
+                self.clock_jump(*millis);
+                self.w.sim_clock.hold_timers(*millis);
+            }
             Op::Pause { read, millis } => self.pause(*read, *millis)?,
             Op::Tick => self.tick()?,
             Op::Settle => self.settle(|_, event| matches!(event, Event::Idle), None)?,

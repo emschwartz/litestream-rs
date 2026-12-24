@@ -237,6 +237,11 @@ pub enum Op {
     EnvFault(EnvFault),
     /// The clock moves by this many milliseconds, either way.
     ClockJump(i64),
+    /// The wall clock alone moves by this many milliseconds, and the engine's timers do not hear
+    /// of it: forward as after a suspend, either way as a correction does, until the process
+    /// ends. Scenarios only: a retry wait is judged against the wall clock, so no fault may
+    /// stand beside it.
+    WallStep(i64),
     /// The process stops for `millis` milliseconds just before the next tick's `read`th clock
     /// read, as an OS that suspends it would, and that tick runs (`SimClock::pause_at`). A
     /// tick with fewer reads is not paused. Drawn by the gray weather.
@@ -829,6 +834,7 @@ impl Cause {
             | Op::OtherProcessCheckpoint(_)
             | Op::AppInTick { .. }
             | Op::ClockJump(_)
+            | Op::WallStep(_)
             | Op::Pause { .. }
             | Op::Tick
             | Op::Settle
