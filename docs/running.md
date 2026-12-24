@@ -88,9 +88,21 @@ On AWS the keys need the policy in Litestream's S3 guide. Two more actions are o
 lsr replicate -config litestream.yml -exec "myapp --port 8080"
 ```
 
-`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under `-exec` the default `if-replication-stops` is `hold-start`, so the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; with no backup yet it starts normally, and when a restore fails the command is not started and `lsr` exits 1.
+`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under `-exec` the default `if-replication-stops` is `hold-start`, so the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; every database is restored before any replicates, with no backup yet one starts normally, and when a restore fails the command is not started and `lsr` exits 1.
 
 `-exec` is not required: other processes can write to the database while `lsr` runs beside them. Without `-exec`, an unset `if-replication-stops` defaults to `report` so a sidecar restart cannot lock out a live application's writes ([decisions/D744.md](decisions/D744.md)). Set `if-replication-stops: hold-start` explicitly to hold writes in that mode too, where "held" means a write fails with SQLite's "database is locked" ([how-it-works.md](how-it-works.md)).
+
+## Stopping, and `-once`
+
+SIGINT or SIGTERM stops `lsr`. Every database syncs and uploads what is committed, all at once, for up to `shutdown-sync-timeout` (30 seconds by default).
+
+- The whole shutdown gets the longer of `shutdown-timeout` (30 seconds by default) and `shutdown-sync-timeout`. Under `-exec` the signal goes to the command first and its stop comes out of the same time, so set `shutdown-timeout` above what your application takes to stop.
+- A second signal kills the command and gives up on the uploads.
+- A signal while a database is still being restored at start ends the run with exit 1, before anything replicates.
+- `shutdown-sync-timeout: 0` makes the final sync one try: the first failure ends it.
+- SIGHUP is not caught, as in Go. It ends the process with no final sync, unless it is ignored (`nohup`).
+
+`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up at its first failure, and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
 
 ## Restore
 
@@ -126,7 +138,7 @@ Logs go to standard output, as Go's do, in Go's `slog` text format, `time=... le
 | `writes blocked` with `held_by=refused_at_start` | The store refused a request the start needs (credentials, or a permission such as listing the bucket). Writes stay held until it accepts |
 | `replicate refused: the replica holds transactions up to ...`, then `replication stopped` with `cause=OtherWriter` | The bucket holds files this database cannot account for. See "When it stops" |
 | `database drained` with `txid=` | At shutdown, everything committed reached the replica |
-| `database not drained: deadline reached, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default) with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it could not be counted |
+| `database not drained, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default), or `-once` or a zero timeout gave up at a failure, with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it could not be counted |
 | `litestream shut down` with `clean=true` or `false` | The last line |
 
 ## Exit codes
