@@ -253,6 +253,26 @@ fn a_snapshot_that_waits_for_an_upload_holds_no_checkpoint_back() {
     assert_eq!(fills(RestoreTarget::Latest)[1..], [10, 10]);
 }
 
+/// A snapshot closes the window it began in, also when it waits for its last transaction's upload
+/// until that window is over: the new day still gets a snapshot of its own.
+#[test]
+fn a_snapshot_held_across_a_windows_start_leaves_that_window_open() {
+    const DAY: i64 = 86_400_000;
+    let (mut rig, mut actor) = held_snapshot();
+    let end = actor.staged().map(Txid::get);
+    let midnight = (T0 / DAY + 1) * DAY;
+    rig.remote.refuse_uploads.store(false, Ordering::SeqCst);
+    until_a_snapshot(&mut rig, &mut actor, midnight + 1);
+    assert_eq!(newest(&rig, Level::SNAPSHOT), end);
+    rig.commit(10);
+    rig.follow(&mut actor, midnight + 60_000, 200);
+    let next = Rig::files(&rig.remote, Level::SNAPSHOT)
+        .into_iter()
+        .find(|file| Some(file.key.range().max().get()) > end)
+        .expect("no snapshot for the new day");
+    assert!(next.listed_at().at() < ts(midnight + DAY), "{next:?}");
+}
+
 /// The staged file a waiting snapshot ends at does not read back, so it is dropped and its id
 /// goes to another file: the snapshot goes with it, and the one published later is of what the
 /// replica holds.
