@@ -99,7 +99,8 @@ fn after_a_suspend_a_level_is_compacted_in_every_window() {
     let mut host = Host::new(OPENS + DAY / 2);
     host.write_for(120);
     host.suspend(DAY);
-    host.write_for(10);
+    // The pass armed before the suspend comes on time by the timers' clock, up to 15 seconds in.
+    host.write_for(30);
     let mark = host.rig.remote.requests_made();
     host.write_for(300);
     assert_eq!(

@@ -1300,7 +1300,11 @@ impl Actor {
                 let at = if self.engine.maintain.remembered.first_snapshot_owed() {
                     now
                 } else {
-                    listing_after_upload(now, &self.kept.cfg.maintenance)
+                    listing_after_upload(
+                        now,
+                        &self.kept.cfg.maintenance,
+                        &self.engine.maintain.state,
+                    )
                 };
                 self.engine.maintain.list_by(at);
                 self.kept.takeovers.spend(key.range().max());

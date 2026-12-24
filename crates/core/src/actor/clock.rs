@@ -1,7 +1,7 @@
 //! Engine time: the clock's readings, never moving backwards.
 //!
-//! Every timer the engine holds (retry waits, the checkpoint schedule, compaction windows,
-//! retention) is a timestamp compared with engine time. Go times its timers with the
+//! Every timer the engine holds (retry waits, the checkpoint schedule, the wake for the next
+//! compaction window or retention age) is a timestamp compared with engine time. Go times its timers with the
 //! monotonic reading of `time.Now()`, which a wall-clock step cannot move. The host does the
 //! same: its [`Clock::now`](crate::Clock::now) is the wall clock read once at start and then
 //! moved by a monotonic clock, so a step in the wall clock never reaches a timer. A host whose
@@ -15,7 +15,8 @@
 //!
 //! A stamp is not engine time. A staged or snapshot file is stamped with the wall clock
 //! ([`Clock::wall`](crate::Clock::wall)), never earlier than the last stamp the engine gave
-//! (`Actor::stamp`), as Go stamps with `time.Now()`.
+//! (`Actor::stamp`), as Go stamps with `time.Now()`. Windows and ages compare such times, so
+//! they are judged by the wall clock too (`MaintainState::see_wall`, `docs/decisions/D778.md`).
 //!
 //! [`Clamped`]: crate::Clamped
 

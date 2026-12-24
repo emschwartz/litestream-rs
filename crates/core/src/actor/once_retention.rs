@@ -129,10 +129,9 @@ impl Actor {
             }
         };
         let published = self.engine.reach.confirmed();
-        self.engine
-            .maintain
-            .state
-            .set_kept_restore_point(self.kept.kept_restore_point());
+        let state = &mut self.engine.maintain.state;
+        state.set_kept_restore_point(self.kept.kept_restore_point());
+        state.see_wall(now, env.clock.wall());
         let decided = once_retention(
             &inventory,
             now,

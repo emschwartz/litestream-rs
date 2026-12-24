@@ -18,8 +18,9 @@ pub trait Clock: Send + Sync {
     /// monotonic clock, so a step of the wall clock does not reach a timer.
     fn now(&self) -> Timestamp;
 
-    /// The wall clock, for the stamps of files the engine writes. A clock with one timeline
-    /// (the simulator's) has no other to give.
+    /// The wall clock, for the stamps of files the engine writes and for what is compared with
+    /// them: compaction and snapshot windows, retention ages. A clock with one timeline has no
+    /// other to give.
     fn wall(&self) -> Timestamp {
         self.now()
     }

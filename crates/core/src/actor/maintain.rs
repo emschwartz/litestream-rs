@@ -88,6 +88,8 @@ impl Actor {
         if !self.maintain_ready(now) {
             return None;
         }
+        let wall = env.clock.wall();
+        self.engine.maintain.state.see_wall(now, wall);
         if self.short_pass_ok(now) {
             return Some(match self.maintain_short(env, now).await {
                 Ok(pass) => self.act_on(env, pass.due, pass.after_delete, now).await,

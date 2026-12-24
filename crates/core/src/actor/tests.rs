@@ -2102,7 +2102,12 @@ fn level_one_max(rig: &Rig) -> Option<u64> {
 
 /// When maintenance next lists after an upload at `now` under [`cfg`].
 fn listing_due(now: i64) -> i64 {
-    listing_after_upload(ts(now), &cfg().maintenance).unix_millis()
+    listing_after_upload(
+        ts(now),
+        &cfg().maintenance,
+        &crate::maintain::MaintainState::default(),
+    )
+    .unix_millis()
 }
 
 /// Commits `n` and runs the actor until it has staged and uploaded it.
