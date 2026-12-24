@@ -1,7 +1,8 @@
 diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
+index 8e0f04a37..0dc8674f8 100644
 --- a/crates/core/src/publish.rs
 +++ b/crates/core/src/publish.rs
-@@ -277,7 +277,11 @@
+@@ -318,7 +318,11 @@ impl<U: Upload> Writer<U> {
              Ok(info) => info,
              Err(err) => return Err(unpublished(err, key, mode)),
          };
@@ -11,13 +12,6 @@ diff --git a/crates/core/src/publish.rs b/crates/core/src/publish.rs
 +        } else {
 +            settle(info, key, written).map_err(Unpublished::Failed)?
 +        };
-         let how = match mode {
-             WriteMode::New => HowPublished::Created,
-             WriteMode::Replace => HowPublished::Replaced,
-@@ -394,4 +398,4 @@
- #[cfg(test)]
- mod guard;
- #[cfg(test)]
--mod tests;
-+mod tests;
-\ No newline at end of file
+         Ok(Published { info })
+     }
+ }
