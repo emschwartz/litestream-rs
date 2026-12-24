@@ -115,6 +115,14 @@ pub enum CreateError {
         /// The I/O error.
         source: io::Error,
     },
+    /// A missing directory above the target could not be created ([create_parents]).
+    #[error("creating the parent directory of {}: {source}", path.display())]
+    Parent {
+        /// The target.
+        path: PathBuf,
+        /// The I/O error.
+        source: io::Error,
+    },
 }
 
 /// Why [clear_journal_files] failed.
@@ -673,6 +681,54 @@ impl PublishFs for FileSink {
 
     fn remove_scratch(&self) -> io::Result<()> {
         fs::remove_file(&self.scratch)
+    }
+}
+
+/// Creates the missing directories above a restore's `target`, mode 0700, as Go's restore does
+/// (`replica.go:954`), and fsyncs the directory that holds each new one, so the target's own
+/// directory sync later makes a durable path. Returns what it made, outermost first, for
+/// [remove_created] after a restore that published nothing.
+///
+/// # Errors
+/// The first directory that cannot be made or synced; those made before it are removed.
+pub fn create_parents(target: &Path) -> io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut missing = Vec::new();
+    let mut at = target.parent();
+    while let Some(dir) = at.filter(|d| !d.as_os_str().is_empty()) {
+        if dir.symlink_metadata().is_ok() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        at = dir.parent();
+    }
+    let mut created = Vec::new();
+    for dir in missing.into_iter().rev() {
+        let made = match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                created.push(dir.clone());
+                Ok(())
+            }
+            // Made meanwhile, by the application or another restore: taken as Go's `MkdirAll`
+            // takes it, and not this restore's to remove.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = made.and_then(|()| sync_dir(&dir)) {
+            remove_created(&created);
+            return Err(err);
+        }
+    }
+    Ok(created)
+}
+
+/// Removes the directories [create_parents] made, innermost first; a directory something else
+/// has written into since stays, and so does everything above it.
+pub fn remove_created(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
     }
 }
 

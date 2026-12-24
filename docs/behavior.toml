@@ -1073,7 +1073,7 @@ signal = "`conditional_writes_unsupported` in `Health.degraded`; `/healthz` stay
 at_risk = "Nothing is lost by the refusal. While uploads replace, another writer's file under the same key is not refused by the bucket (UP-14), only reported here"
 recovery = "Automatic, as Go; a provider with conditional writes ends it"
 detected_by = "core::`a_store_without_create_only_writes_degrades_and_uploads_by_replacing`, core::`the_refused_create_only_write_publishes_nothing`, core::`a_restart_asks_for_create_only_writes_again`, core::`the_cause_comes_back_after_another_fault_on_the_upload_task`, core::`the_cause_comes_back_when_a_listing_ends_a_regression`, core::`a_refused_compaction_output_is_written_again_by_replacing`, core::`a_store_without_create_only_writes_takes_no_create_only_output`, store-s3::`a_provider_without_conditional_writes_fails_every_create_only_write`, store-s3::`a_complete_refused_as_not_implemented_publishes_nothing`, sim::`create_only::every_replace_on_a_store_without_create_only_writes_is_reported`, sim::`faults::create_only_refused_mid_run`, core::`a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures`, core::`a_store_that_refuses_forever_is_tried_at_once_only_once`, core::`a_success_does_not_earn_another_retry_at_once`, core::`the_retry_costs_one_listing_and_one_write`, core::`the_retry_overwrites_no_other_writers_file`, sim::`create_only::a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it`; plant::`refused-upload-counts-as-a-failure`, plant::`refused-upload-always-tried-at-once`, plant::`regression-end-hides-unguarded-writes`"
-notes = "Before, the S3 store dropped the condition on its own after the first refusal and counted it in `WriteStats`, which nothing read: the engine went on claiming create-only writes it was not making. The simulator draws a store without create-only writes in a quarter of its swarm mixes, and its judge fails a run that takes a level-0 replace on such a store while the upload task is not degraded. A task holds one degraded cause, so while another fault holds it health names that one. store-fs's hard-link create-only on a filesystem without links is an open question (D79)"
+notes = "Before, the S3 store dropped the condition on its own after the first refusal and counted it in `WriteStats`, which nothing read: the engine went on claiming create-only writes it was not making. The simulator draws a store without create-only writes in a quarter of its swarm mixes, and its judge fails a run that takes a level-0 replace on such a store while the upload task is not degraded. A task holds one degraded cause, so while another fault holds it health names that one. A directory replica without hard links is UP-26"
 
 [[row]]
 table = "Upload"
@@ -1140,6 +1140,18 @@ at_risk = "A restore to that exact transaction id can exit 0 with another commit
 recovery = "The next level-9 snapshot for new restore points (REST-20); the file stays until retention deletes it again. An `OtherWriter` stop is cleared by a restart when nothing was staged yet (`docs/decisions/D685.md`), else with `lsr trust-local`. When the database's page size changed after the old put was sent, the engine then reports `page_size_changed`, and the way on is a new prefix (`docs/decisions/D719.md`). The stop also follows a first staged file damaged on disk while its put is on its way, with no outside edit: accepted, no data lost (`docs/decisions/D690.md`)"
 detected_by = "sim::`late::a_put_landing_late_after_an_outside_staged_delete_is_excused`, sim::`late::a_first_put_landing_after_a_wipe_is_a_stop_that_a_restart_clears`, sim::`late::a_first_put_landing_after_its_staged_copy_rotted_is_excused`, sim::`late_put::without_create_only_writes_the_restores_past_it_are_refused`, sim::`late_put::with_create_only_writes_a_later_id_is_refused`, sim::`late_put::where_the_next_file_starts_a_wal_the_wrong_restore_is_counted_under_its_own_name`, sim::`run::tests::wal_seam::where_the_next_file_starts_a_wal_the_first_snapshot_takes_the_old_file_in`, sim::`run::tests::late::a_copy_damaged_before_the_send_excuses_no_stop_over_the_first_file`, sim::`run::tests::late::a_stop_over_an_earlier_process_late_upload_is_expected`, sim::`run::tests::late_page_size::the_old_first_file_restores_and_the_engine_stops`, core::`every_short_history_keeps_the_laws`"
 notes = "Listed in `docs/limitations.md`. An earlier mechanism (D424 to D431, D497) never gave the id after the replica's tip new content: it staged a two-id file and a one-page cap. The owner reversed it (`docs/decisions/D600.md`): it cost two ids and extra requests on every such start, kept first files from matching Go's `1-1`, and needed records and checks of its own. The simulator excuses a level-0 key sent with other pages only when a later process sent it (or an outside hand deleted the staged file, WORLD-43), and counts it (`judge.sent_again.level_zero_resent`); one process that sends a key twice with other pages still fails the run. Restores past the key are counted apart, refused or unseen (`check.late_put.*`, `history.late_put.*`), and so are checks that met the old put alone on the replica at another page size than the files staged since (`docs/decisions/D719.md`); a wrong restore the headers could have shown fails the run, and so does a later file that took the old content in"
+
+[[row]]
+table = "Upload"
+id = "UP-26"
+circumstance = "A directory replica is on a filesystem without hard links (exFAT, vfat, many FUSE and network mounts)"
+response = "A create-only write publishes by rename, as Go's writes do (`docs/decisions/D759.md`). A key already taken is still refused: Linux and macOS answer `EEXIST` before they ask the filesystem for a link"
+signal = "none"
+at_risk = "Another writer's file under the same key, if it lands between the refused link and the rename, is overwritten; a listing still catches a writer that pulls ahead (UP-10)"
+recovery = "None needed"
+detected_by = "store-fs::`a_create_only_commit_tells_a_taken_key_from_a_filesystem_without_links`"
+no_test = "a real filesystem without hard links: untested"
+notes = "Before, only `Unsupported` renamed. Linux answers `EPERM`, which was reported as permission denied, so such a replica never took a level-0 file"
 
 [[row]]
 table = "Maintenance and retention"
@@ -1492,11 +1504,21 @@ detected_by = "cli::`trust_local_records_the_replicas_newest_transaction`, repli
 table = "Restore"
 id = "REST-10"
 circumstance = "`-restore-if-db-not-exists` in the sidecar and the replica holds no file"
-response = "Start fresh, as Go does"
+response = "Start fresh, as Go does. The replica is asked once, at start: a database that then waits for its file is not restored again"
 signal = "log line"
 at_risk = "None"
 recovery = "n/a"
-detected_by = "cli::`restore_if_db_not_exists_restores_or_starts_fresh`"
+detected_by = "cli::`restore_if_db_not_exists_restores_or_starts_fresh`, sidecar::`daemon::tests::a_waiting_database_is_restored_once`; plant::`waiting-database-restored-again`"
+
+[[row]]
+table = "Restore"
+id = "REST-21"
+circumstance = "A restore by the library or the sidecar's `-restore-if-db-not-exists` whose target is in a directory that does not exist"
+response = "The missing directories are made (mode 0700), as Go's restore makes them and as `lsr restore` does (REST-13), and removed again when nothing is published, an empty replica included. One made meanwhile by something else is taken as it is. lsr makes them before it reads the replica, Go after it has planned (docs/decisions/D756.md)"
+signal = "none; a directory that cannot be made fails the restore (`CreateError::Parent`, the sidecar's \"restore failed\")"
+at_risk = "An application running beside the daemon that creates its database in the directory just as an empty replica's restore removes it is told there is no such directory"
+recovery = "Make the directory again"
+detected_by = "cli::`restore_if_db_not_exists_restores_into_a_missing_directory`, cli::`restore_if_db_not_exists_starts_fresh_under_a_missing_directory`, replica::`local::tests::a_directory_that_cannot_be_made_leaves_none_of_the_path_behind`, replica::`local::tests::a_directory_that_is_already_there_when_made_is_taken_as_it_is`; plant::`restore-target-directory-not-made`, plant::`parents-left-after-empty-replica`"
 
 [[row]]
 table = "Restore"
