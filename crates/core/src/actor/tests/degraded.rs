@@ -427,6 +427,13 @@ fn a_stop_during_a_bugs_wait_boots_once_and_drains() {
     actor.fault(Task::Maintenance, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
     rig.commit(2);
     actor.begin_shutdown(ts(T0 + 500));
+    let boot = rig.tick(&mut actor, T0 + 11);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    // A driver ticks again at once after a drain's progress (the replica thread's `ran`),
+    // whatever wake the engine names: after a boot that is the drain's deadline.
     let seen = rig.follow(&mut actor, T0 + 11, 50);
     assert!(
         matches!(seen.last(), Some(Tick::Drained { .. })),
