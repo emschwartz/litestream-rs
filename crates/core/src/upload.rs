@@ -47,7 +47,7 @@
 //! transaction plus one), so it is a [`WriteMode::New`] write: the bucket, not
 //! a listing, refuses a key that is taken, which a stale listing or another
 //! writer cannot hide. A refused commit reads the object back:
-//! - equal ends at the staged file's length (with an end-of-object probe) are
+//! - an object that ends where the staged file does, in the same bytes, is
 //!   this engine's own earlier commit whose answer was lost: confirmed, as
 //!   [`Did::AlreadyPut`];
 //! - a staged copy that does not verify on a read of its own is
@@ -653,10 +653,8 @@ async fn judge_tail<L: Role, S: Role>(
             .map(|()| TailVerdict::Sound);
     };
     // Equal ends at the listed size are the same file (D405): the body is not read, so a
-    // snapshot at the tip costs a restart a few hundred bytes, not the database.
-    if size == staged.size
-        && same_ends(staging, remote, (&staged_key, &key), size, Length::Listed).await?
-    {
+    // snapshot at the tip costs a restart one request of a few bytes, not the database.
+    if size == staged.size && same_ends(staging, remote, (&staged_key, &key), size).await? {
         return Ok(TailVerdict::Sound);
     }
     let Some(ours) = staged_verified(staging, &staged_key).await? else {
@@ -746,19 +744,11 @@ async fn next_page(
     }
 }
 
-/// Whether the replica's object is known to be `size` bytes long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Length {
-    /// A listing showed it at that size.
-    Listed,
-    /// Nothing did: the tail is read one byte longer, and must end there.
-    Unlisted,
-}
-
-/// Whether the staged copy of `key` and the replica's object are the same file, judged by their
-/// ends (`docs/decisions/D405.md`): both `size` bytes long, with sound ends
-/// ([`crate::maintain::sound_ends`]) that are equal, header and tail, trailer and whole-file
-/// checksum among them. Copies that differ only in a body damaged behind equal ends pass (D272).
+/// Whether the staged file `staged_key` and the replica's object `remote_key` are the same file,
+/// judged by their ends (`docs/decisions/D405.md`): the staged copy, `size` bytes long, has sound
+/// ones ([`crate::maintain::sound_ends`]), and the replica's object ends at `size` in the same
+/// bytes, the checksum of the whole file, header included, among them. One request answers both
+/// (`docs/decisions/D766.md`). An object damaged only before those bytes passes (D272).
 ///
 /// # Errors
 /// Either store's fault when a read fails.
@@ -767,33 +757,20 @@ async fn same_ends<L: Role, S: Role>(
     remote: &S,
     (staged_key, remote_key): (&FileKey, &FileKey),
     size: u64,
-    length: Length,
 ) -> Result<bool, Fault> {
-    let Some(ours) = crate::maintain::sound_ends(staging, staged_key, size).await? else {
+    let Some((at, ours)) = crate::maintain::sound_ends(staging, staged_key, size).await? else {
         return Ok(false);
     };
-    let Some(theirs) = crate::maintain::sound_ends(remote, remote_key, size).await? else {
-        return Ok(false);
-    };
-    if ours != theirs {
-        return Ok(false);
-    }
-    if length == Length::Listed {
-        return Ok(true);
-    }
-    // Two bytes asked for from the last one: one comes back when the object ends at `size`.
-    let Some(at) = size.checked_sub(1) else {
-        return Ok(false);
-    };
-    let last = remote
+    let theirs = remote
         .read(remote_key, at, END_PROBE)
         .await
         .map_err(|err| S::fault(&err))?;
-    Ok(last.len() == 1)
+    Ok(theirs == ours)
 }
 
-/// The probe of [`same_ends`] for an unlisted object's end: its last byte and one past it.
-const END_PROBE: ReadLen = ReadLen::or_chunk(2);
+/// The read of [`same_ends`]: a file's last 25 bytes and one past them, which comes back only
+/// when the object goes on.
+const END_PROBE: ReadLen = ReadLen::or_chunk(26);
 
 /// Reads the replica's object through the LTX decoder. It must verify whole and
 /// name exactly `key`; anything else is a corrupt replica.
@@ -1250,15 +1227,9 @@ async fn taken<L: Role, S: Role>(
     };
     // Most often this process's own put, whose answer was lost: equal ends say so without
     // reading a body that may be the whole database (D405).
-    if same_ends(
-        staging,
-        remote,
-        (&staged_key, &dest),
-        file.size,
-        Length::Unlisted,
-    )
-    .await
-    .map_err(relist)?
+    if same_ends(staging, remote, (&staged_key, &dest), file.size)
+        .await
+        .map_err(relist)?
     {
         return Ok(Some(already));
     }

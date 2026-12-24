@@ -753,19 +753,19 @@ fn went_last(actor: &Actor) -> bool {
     actor.engine.job_went_last()
 }
 
-/// A restart whose staged copy of the replica's newest file matches it reads
-/// the replica's copy once: equal sizes go straight to the byte compare, with
-/// no separate verification read.
+/// A restart whose staged copy of the replica's newest file matches it reads the replica's copy
+/// once, and only its last bytes: one request.
 #[test]
-fn a_restart_reads_a_matching_tail_once_from_each_side() {
+fn a_restart_reads_only_the_last_bytes_of_a_matching_tail() {
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     let tail = FileKey::new(Level::ZERO, TxidRange::single(Txid::new(2).unwrap()));
-    let before = rig.remote.reads_of(&tail);
+    let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
+    let mark = rig.remote.reads_made();
     let mut restarted = Actor::new(cfg());
     let boot = rig.tick(&mut restarted, T0 + 2);
     assert_eq!(event(&boot), Some(&Event::Booted { cause: None }));
-    assert_eq!(rig.remote.reads_of(&tail) - before, 1);
+    assert_eq!(rig.remote.reads_from(&tail, mark), [(size - 25, 25)]);
 }
 
 #[test]

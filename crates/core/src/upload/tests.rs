@@ -1531,9 +1531,9 @@ fn a_torn_tail_a_higher_level_file_already_holds_is_not_replaced() {
 }
 
 /// A listed tail whose size matches the staged file is confirmed by one
-/// compare of the two copies' ends (`docs/decisions/D405.md`): the replica's
-/// header and its tail, two short reads and never its body. The verify-each-copy
-/// path is for copies that differ, and a matching tail never pays for it.
+/// short read of the replica's (`docs/decisions/D405.md`, `docs/decisions/D766.md`): its last
+/// bytes, never its body. The verify-each-copy path is for copies that differ, and a matching
+/// tail never pays for it.
 #[test]
 fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     let (staging, remote) = (MemStore::new(), Probe::default());
@@ -1541,7 +1541,7 @@ fn a_listed_tail_equal_to_the_staged_file_is_confirmed_by_one_compare() {
     put_bytes(&remote.inner, rkey(1), &bytes);
     let listed = next(UploadState::Unknown, &staging, &remote, 1).unwrap();
     assert_eq!(listed.state, UploadState::At(Some(txid(1))));
-    assert_eq!(remote.log().reads, 2);
+    assert_eq!(remote.log().reads, 1);
 }
 
 /// The replica's newest level-0 object is the staged file with its last byte, in the
@@ -1615,9 +1615,9 @@ fn a_put_that_lands_after_the_relist_found_nothing_is_confirmed_not_written_twic
 }
 
 /// The bucket refuses a create-only put because this engine's own earlier put of the same
-/// file landed after its answer was lost. The refusal is confirmed by the two copies' ends and
-/// one read that proves the replica's object ends where the staged file does
-/// (`docs/decisions/D405.md`): three short reads of the replica, never its body, which for a
+/// file landed after its answer was lost. The refusal is confirmed by one short read of the
+/// replica's last bytes, which also proves the object ends where the staged file does
+/// (`docs/decisions/D405.md`, `docs/decisions/D766.md`), never by its body, which for a
 /// snapshot is the whole database.
 #[test]
 fn a_refused_put_of_this_engines_own_file_is_confirmed_by_its_ends() {
@@ -1626,7 +1626,7 @@ fn a_refused_put_of_this_engines_own_file_is_confirmed_by_its_ends() {
     put_bytes(&remote.inner, rkey(1), &bytes);
     let step = next(UploadState::At(None), &staging, &remote, 1).unwrap();
     assert_eq!(step.did, Did::AlreadyPut(rkey(1)));
-    assert_eq!(remote.log().reads, 3);
+    assert_eq!(remote.log().reads, 1);
 }
 
 /// The same refusal, with the replica's object longer than the staged file and ending in the

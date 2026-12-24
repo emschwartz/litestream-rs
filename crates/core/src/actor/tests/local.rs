@@ -1010,8 +1010,11 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     let files: Vec<(FileKey, Vec<u8>, Vec<u8>)> = (listed.files().iter())
         .map(|info| {
             let whole = read(&rig, info.key);
+            // At both ends: the boot compares the newest file with its staged copy by its last bytes
+            // alone (docs/decisions/D766.md), and reads the others from their first.
             let mut torn = whole.clone();
             torn[0] ^= 0xFF;
+            *torn.last_mut().unwrap() ^= 0xFF;
             (info.key, whole, torn)
         })
         .collect();

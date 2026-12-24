@@ -253,7 +253,7 @@ fn boot(rig: &mut Rig, actor: &mut Actor) -> Tick {
 fn an_older_copy_with_the_working_folder_kept_follows_the_database_file() {
     let mut rig = kept_with(counter_page(PS, TIP_SEQ - 2), vec![3; PS.bytes()]);
     let mut actor = Actor::new(cfg());
-    let reads = rig.remote.reads.lock().unwrap().len();
+    let mark = rig.remote.reads_made();
     let tick = boot(&mut rig, &mut actor);
     assert_eq!(
         tick,
@@ -264,8 +264,8 @@ fn an_older_copy_with_the_working_folder_kept_follows_the_database_file() {
             next: Next::Now,
         }
     );
-    // Only the boot's own read of the replica's newest level-0 file.
-    assert_eq!(rig.remote.reads.lock().unwrap().len() - reads, 1);
+    // Only the boot's own read of the end of the replica's newest level-0 file.
+    assert_eq!(rig.remote.reads_made() - mark, 1);
     assert!(rig.uncompared.is_empty());
     let mut rig = kept_until_down(counter_page(PS, TIP_SEQ - 2), vec![0x44; PS.bytes()]);
     rig.wal.force_restart();
