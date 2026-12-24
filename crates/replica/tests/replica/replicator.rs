@@ -23,9 +23,9 @@ use lsr_core::{CheckpointMode, Event as EngineEvent, Fault};
 use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
-    Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
-    Replicator, SetupError, StartError, StopCause, StopFuture, StopOutcome, Task, Unfinished,
-    restore_if_missing, verify,
+    Depth, DynStore, Event, EventReceiver, EventSink, FakeClockHandle, Gone, IfMissing, Phase,
+    Readiness, Replicator, SetupError, StartError, StopCause, StopFuture, StopOutcome, Task,
+    Unfinished, restore_if_missing, verify,
 };
 use rusqlite::Connection;
 
@@ -715,6 +715,58 @@ fn a_stop_with_no_shutdown_grace_tries_the_upload_once() {
         "{outcome:?}"
     );
     assert_eq!(replicator.health().counters.retries, 1);
+}
+
+/// A replicator with a shutdown grace of zero, on a fake clock and caught up with `site`: a
+/// stop of it is one try.
+fn one_try(site: &Site, faulty: &Arc<common::Faulty>) -> (Replicator, FakeClockHandle) {
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: Config {
+                shutdown_grace: Duration::ZERO,
+                ..config()
+            },
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| {
+        h.replicated.is_some() && h.unreplicated_since.is_none()
+    });
+    (replicator, clock)
+}
+
+fn has_ended(health: &lsr_replica::Health) -> bool {
+    matches!(health.phase, Phase::Stopped(_) | Phase::Gone(_))
+}
+
+/// Stops `replicator`, moves its clock until it has ended, and says how.
+fn stopped_as_time_passes(replicator: &Replicator, clock: &FakeClockHandle) -> Option<StopOutcome> {
+    let stop = replicator.stop(PATIENCE);
+    moved_until(replicator, clock, (POLL, 240), has_ended);
+    ended(stop)
+}
+
+/// A store without create-only writes degrades the upload task on its first refusal, before the
+/// replacing write that follows at once: nothing has persisted, and the one try goes on.
+#[test]
+fn one_try_uploads_to_a_store_without_create_only_writes() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.no_create_only.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::Drained { .. })),
+        "{outcome:?}"
+    );
+    site.assert_restores(&*site.store());
 }
 
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait

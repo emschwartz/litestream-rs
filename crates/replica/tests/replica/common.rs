@@ -251,6 +251,9 @@ pub struct Faulty {
     pub stall_lists: Mutex<()>,
     /// A listing has begun.
     pub listing: AtomicBool,
+    /// A create-only write is refused as unsupported, as by a provider without conditional
+    /// writes.
+    pub no_create_only: AtomicBool,
 }
 
 impl Faulty {
@@ -263,6 +266,7 @@ impl Faulty {
             panic_always: AtomicBool::new(false),
             stall_lists: Mutex::new(()),
             listing: AtomicBool::new(false),
+            no_create_only: AtomicBool::new(false),
         }
     }
 
@@ -342,6 +346,12 @@ impl ObjectStore for Faulty {
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
         self.gate(StoreOp::Upload)?;
+        if self.no_create_only.load(Ordering::SeqCst) && mode == WriteMode::New {
+            return Err(StoreError::CreateOnlyUnsupported {
+                op: StoreOp::Upload,
+                key: *key,
+            });
+        }
         if self.fail_uploads.load(Ordering::SeqCst) {
             return Err(StoreError::Transient {
                 op: StoreOp::Upload,

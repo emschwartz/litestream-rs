@@ -1062,7 +1062,13 @@ fn ends_one_try(event: &EngineEvent) -> bool {
                 | Fault::StagedLost
         );
     }
-    matches!(event, EngineEvent::Degraded { .. })
+    // A store without create-only writes degrades on its first refusal, and the replacing write
+    // follows at once: nothing has persisted.
+    matches!(
+        event,
+        EngineEvent::Degraded { cause, .. }
+            if !matches!(cause, DegradedCause::ConditionalWritesUnsupported)
+    )
 }
 
 /// Hands `event` to `sink`, if there is one; a panic in it is counted in `panics`, never fatal.
