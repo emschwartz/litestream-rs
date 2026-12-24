@@ -7,6 +7,7 @@
 //! refusal on the wire and the report at the job's next poll.
 
 use lsr_core::{Did, Event, Next, Tick};
+use lsr_store_s3::Shape;
 
 use super::*;
 use crate::generate::{DenialCode, HttpFault, HttpShape, PartsOp};
@@ -34,21 +35,36 @@ fn judge_a_listing_tick(runner: &mut Runner) {
         .unwrap_or_else(|violation| panic!("{violation}"));
 }
 
-/// A run whose snapshot job has had one part refused and has not polled it, judged in a listing
+/// Whether the newest multipart upload the replica was asked to create is a level-1 merge's.
+fn newest_upload_is_level_one(runner: &Runner) -> bool {
+    let wire = runner.w.remote_raw.wire().expect("the replica on S3");
+    wire.requests_from(0)
+        .iter()
+        .rfind(|request| request.shape == Some(Shape::CreateMultipart))
+        .is_some_and(|request| request.path.contains("/0001/"))
+}
+
+/// Whether a level-1 merge waits on the one part it has started.
+fn a_merge_waits_on_its_part(runner: &Runner) -> bool {
+    started(runner) == 1 && newest_upload_is_level_one(runner)
+}
+
+/// A run whose level-1 merge has had one part refused and has not polled it, judged in a listing
 /// tick.
 fn refused_in_a_listing_tick() -> Runner {
     let opts = Opts {
         remote_s3: true,
-        remote_parts: Parts::new(256, 1),
+        // Small enough that every file goes in parts, and one part at a time.
+        remote_parts: Parts::new(64, 1),
         ..Opts::default()
     };
     let mut runner = Runner::configured(Seed::new(1), &opts);
-    // A day after the replica's first file a snapshot is due. From then parts land by hand.
+    // A level-0 file, and a day for its merge to be due. From then parts land by hand.
     let day_later = [
         Op::Shutdown,
         Op::Commit {
-            pages: 1,
-            grow: false,
+            pages: 3,
+            grow: true,
         },
         Op::Shutdown,
         Op::ClockJump(86_400_000),
@@ -57,23 +73,28 @@ fn refused_in_a_listing_tick() -> Runner {
     for op in &day_later {
         apply(&mut runner, op);
     }
-    // Every part of the jobs before the snapshot lands; the snapshot's first does not.
-    for _ in 0..200 {
+    // Every part of another upload lands; the merge's first does not.
+    for _ in 0..400 {
         apply(&mut runner, &Op::Tick);
-        if started(&runner) == 0 {
-            continue;
-        }
-        if runner.w.remote_recorder.snapshot_open() {
+        if a_merge_waits_on_its_part(&runner) {
             break;
         }
-        apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+        if started(&runner) > 0 {
+            apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+        }
     }
-    assert!(runner.w.remote_recorder.snapshot_open(), "no snapshot job");
-    assert_eq!(started(&runner), 1);
+    assert!(a_merge_waits_on_its_part(&runner), "no merge sent in parts");
     runner.denials_baseline();
     let denied = HttpFault::Denied(HttpShape::UploadPart, DenialCode::KmsDisabled);
     apply(&mut runner, &Op::HttpFault(denied));
     apply(&mut runner, &Op::Parts(PartsOp::Land(0)));
+    let wire = runner.w.remote_raw.wire().expect("the replica on S3");
+    assert!(
+        wire.fired_paths()
+            .last()
+            .is_some_and(|path| path.contains("/0001/")),
+        "the refused part was not the merge's"
+    );
     judge_a_listing_tick(&mut runner);
     let carried = "http_fault.denial_in_flight.past_no_publish";
     assert_eq!(runner.report.reach.get(carried), 1);
