@@ -47,14 +47,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Task, Tick};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Level, Task, Tick};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
-use crate::store::{CreateOnlyRefusal, RecorderCounts, RecorderEvent};
+use crate::store::{CreateOnlyRefusal, RecorderCounts, RecorderEvent, is_uploaded_tx};
 use crate::world::TickEnd;
 
 /// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
@@ -1005,22 +1005,40 @@ impl Runner {
 /// process's first. A store without conditional writes refuses a create-only upload once it is
 /// sent whole, and the first such answer is how a process finds out (D79). So the first refusal
 /// is unforeseen, and so is one of an upload begun before the first was answered: a merge's output
-/// beside a level-0 file (docs/decisions/D440.md, docs/decisions/D769.md). An upload begun
-/// create-only after that answer is the engine's mistake.
+/// beside a level-0 file (docs/decisions/D440.md, docs/decisions/D769.md). The engine has one
+/// place for each of the two, so one more upload can be in flight at that answer and no third
+/// ([`in_flight_together`]). An upload begun create-only after the answer, or beyond those two, is
+/// the engine's mistake.
 fn unforeseen(
     refusals: &[CreateOnlyRefusal],
     process: u64,
     from: u64,
 ) -> impl Iterator<Item = (bool, &CreateOnlyRefusal)> {
     let at = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
-    let process = at(process);
-    let answered = refusals.get(process).map(|first| first.answered_seq);
-    refusals
-        .iter()
-        .enumerate()
-        .skip(at(from).max(process))
-        .filter(move |(_, refusal)| answered.is_some_and(|answer| refusal.begun_seq <= answer))
-        .map(move |(place, refusal)| (place == process, refusal))
+    let (process, from) = (at(process), at(from));
+    let mut own = refusals.iter().enumerate().skip(process);
+    let first = own.next();
+    let beside = first.and_then(|(_, first)| {
+        own.find(|(_, other)| {
+            other.begun_seq <= first.answered_seq && in_flight_together(first.key, other.key)
+        })
+    });
+    let first = first.map(|(place, refusal)| (place, true, refusal));
+    let beside = beside.map(|(place, refusal)| (place, false, refusal));
+    first
+        .into_iter()
+        .chain(beside)
+        .filter(move |(place, ..)| *place >= from)
+        .map(|(_, is_first, refusal)| (is_first, refusal))
+}
+
+/// Whether the engine can have create-only uploads of both keys in flight at once: the upload task
+/// sends one staged file at a time, and maintenance runs one merge at a time. The key of the
+/// initial `[1, 1]` base may be either's, since a first snapshot is merged into the same level.
+fn in_flight_together(one: FileKey, other: FileKey) -> bool {
+    let sent = is_uploaded_tx;
+    let merged = |key: FileKey| key.level() != Level::ZERO;
+    (sent(one) && merged(other)) || (merged(one) && sent(other))
 }
 
 /// Where the commit's window starts again after a tick in which a fault fired: at the later of the
@@ -1067,15 +1085,16 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::fkey;
 
     fn staged(txid: u64) -> FileKey {
         FileKey::staged(Txid::new(txid).unwrap())
     }
 
-    /// A refused upload of the process at hand, begun and answered at these places.
-    fn refusal(open: u64, begun_seq: u64, answered_seq: u64) -> CreateOnlyRefusal {
+    /// A refused upload of `key`, begun and answered at these places.
+    fn refusal(key: FileKey, open: u64, begun_seq: u64, answered_seq: u64) -> CreateOnlyRefusal {
         CreateOnlyRefusal {
-            key: staged(1),
+            key,
             open,
             begun_seq,
             answered_seq,
@@ -1095,19 +1114,57 @@ mod tests {
     /// answer was in is refused for the engine's own mistake (docs/decisions/D769.md).
     #[test]
     fn only_a_refusal_no_engine_could_foresee_is_excused() {
+        let (sent, merged) = (staged(3), fkey(1, 1, 2));
         // Uploads 1 and 2 were in flight when 1 was refused; 3 was begun after that answer.
-        let refusals = [refusal(1, 10, 12), refusal(2, 11, 14), refusal(3, 13, 15)];
+        let refusals = [
+            refusal(sent, 1, 10, 12),
+            refusal(merged, 2, 11, 14),
+            refusal(merged, 3, 13, 15),
+        ];
         assert_eq!(excused(&refusals, 0, 0), [(true, 1), (false, 2)]);
         // The first refusal came before the tail: the one in flight then is still excused.
         assert_eq!(excused(&refusals, 0, 1), [(false, 2)]);
         assert!(excused(&refusals, 0, 2).is_empty());
         // An upload begun right after the answer, with nothing between them, is not excused.
-        let next = [refusal(1, 10, 12), refusal(2, 13, 14)];
+        let next = [refusal(sent, 1, 10, 12), refusal(merged, 2, 13, 14)];
         assert_eq!(excused(&next, 0, 0), [(true, 1)]);
         // Each process asks again: a new one's first refusal is its own, and says nothing of
         // the refusals before it.
         assert_eq!(excused(&refusals, 2, 0), [(true, 3)]);
         assert!(excused(&refusals, 3, 0).is_empty());
+    }
+
+    /// The engine sends one staged file and one merge's output at a time, so of the uploads begun
+    /// before the first answer one besides the first is excused, and only the other kind's: an
+    /// engine that opened more than it may is failed for their bytes.
+    #[test]
+    fn a_third_upload_in_flight_at_the_first_refusal_is_not_excused() {
+        let (sent, merged) = (staged(3), fkey(1, 1, 2));
+        let three = |keys: [FileKey; 3]| {
+            let [one, two, three] = keys;
+            [
+                refusal(one, 1, 10, 13),
+                refusal(two, 2, 11, 14),
+                refusal(three, 3, 12, 15),
+            ]
+        };
+        let third_merged = three([sent, merged, fkey(2, 1, 2)]);
+        assert_eq!(excused(&third_merged, 0, 0), [(true, 1), (false, 2)]);
+        // The one place beside the first was taken before the tail, so the tail has none left.
+        assert!(excused(&third_merged, 0, 2).is_empty());
+        let third_sent = three([merged, sent, staged(4)]);
+        assert_eq!(excused(&third_sent, 0, 0), [(true, 1), (false, 2)]);
+        // Two of one kind are never both in flight, whichever was refused first.
+        let two_sent = three([sent, staged(4), merged]);
+        assert_eq!(excused(&two_sent, 0, 0), [(true, 1), (false, 3)]);
+        let two_merged = three([merged, fkey(2, 1, 2), sent]);
+        assert_eq!(excused(&two_merged, 0, 0), [(true, 1), (false, 3)]);
+        // The initial base is a staged file sent to the snapshot level.
+        let base = [
+            refusal(fkey(9, 1, 1), 1, 10, 12),
+            refusal(merged, 2, 11, 13),
+        ];
+        assert_eq!(excused(&base, 0, 0), [(true, 1), (false, 2)]);
     }
 
     /// Six commits of two frames under one snapshot may add twelve frames to the WAL and no more.
