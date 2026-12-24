@@ -210,6 +210,16 @@ fn a_replica_whose_page_is_not_the_counter_gives_no_evidence() {
     carries_on(&mut rig);
 }
 
+/// The file below the replica's newest, which holds the counter's page, does not verify. A boot
+/// answers for the newest file alone, so this one is no evidence.
+#[test]
+fn an_older_replica_file_that_does_not_verify_gives_no_evidence() {
+    let mut rig = redeployed();
+    super::witness::put_l0(&rig.remote.inner, 3, &[0x5a; 200]);
+    carries_on(&mut rig);
+    assert_eq!(rig.uncompared, [tx(4)]);
+}
+
 /// A takeover record short of the replica still stops whatever the counter says.
 #[test]
 fn a_takeover_record_short_of_the_replica_still_stops() {

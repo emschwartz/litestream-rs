@@ -3,7 +3,7 @@
 
 use super::local::run;
 use super::*;
-use crate::identity::counter::build::empty_schema_page;
+use crate::identity::counter::build::{counter_page, empty_schema_page, schema_page};
 use crate::store::WriteMode;
 
 /// Caught up through transaction 2, then the staging directory is gone and a
@@ -246,7 +246,7 @@ fn bytes_of_newest(rig: &Rig, from: usize) -> u64 {
 /// Staging is gone and the WAL holds no frame of the replica's newest file, since it restarted
 /// or was removed: no page of that file can change what the boot decides, so a file that can be
 /// the whole database is not downloaded for it. The boot reads its first piece and its header
-/// once more.
+/// once more. The database names no counter that could be compared with the file's.
 #[test]
 fn a_large_newest_file_the_wal_no_longer_holds_is_not_read_whole_at_boot() {
     for lose_the_wal in [FakeWal::force_restart, FakeWal::remove_file] {
@@ -265,6 +265,67 @@ fn a_large_newest_file_the_wal_no_longer_holds_is_not_read_whole_at_boot() {
         let read = bytes_of_newest(&rig, mark);
         assert!(read <= ONE_READ + 100, "{read} bytes read");
     }
+}
+
+/// A redeploy: staging is gone, the WAL restarted, and both the replica's newest file, 2, and the
+/// database hold the replicator's counter, at 5 and at `local`. The file is longer than one read
+/// and short enough for the counter walk; its size.
+fn redeployed_over_a_large_file(local: u32) -> (Rig, u64) {
+    let (mut rig, mut actor) = caught_up();
+    let mut pages = vec![(pg(1), schema_page(PS, 2)), (pg(2), counter_page(PS, 5))];
+    pages.extend((3..=2_400).map(|n| (pg(n), noise(n))));
+    rig.wal.append_tx(&pages, nz(2_400));
+    rig.settle(&mut actor, T0 + 1);
+    let size = Rig::files(&rig.remote, Level::ZERO)[0].size;
+    let walked = ONE_READ + 1..=crate::identity::COUNTER_FILE_BYTES;
+    assert!(walked.contains(&size), "{size}");
+    for (n, page) in &pages {
+        rig.db.write_page(*n, page);
+    }
+    rig.db.write_page(pg(2), &counter_page(PS, local));
+    rig.staging = Counting::default();
+    rig.wal.force_restart();
+    (rig, size)
+}
+
+/// Where that file ended in the WAL is in its first piece and its header. Its counter takes the
+/// whole file: no checksum covered the piece, so the counter walk does not use it. Three reads.
+#[test]
+fn a_large_newest_file_that_holds_the_counter_is_read_whole_for_it() {
+    let (mut rig, size) = redeployed_over_a_large_file(5);
+    let mark = rig.remote.reads_made();
+    let boot = rig.tick(&mut Actor::new(cfg()), T0 + 2);
+    assert_eq!(
+        event(&boot),
+        Some(&Event::Booted {
+            cause: Some(SnapshotCause::AheadOfReplica {
+                tip: Txid::new(2).unwrap()
+            })
+        })
+    );
+    assert!(rig.uncompared.is_empty());
+    assert_eq!(
+        rig.remote.reads_from(&newest_staged_file_key(), mark),
+        [(0, ONE_READ), (0, 100), (0, size)]
+    );
+}
+
+/// The same file damaged, under an older copy of the database. The counter walk is the first to
+/// read the file whole, and the boot fails on it, as it does when recovery meets the damage. Taken
+/// for a file with no counter in it, the older copy would go up above the replica.
+#[test]
+fn damage_the_counter_walk_finds_in_the_newest_file_fails_the_boot() {
+    let (mut rig, _) = redeployed_over_a_large_file(4);
+    damage_halfway(&rig, &newest_staged_file_key());
+    let seen = rig.follow(&mut Actor::new(cfg()), T0 + 2, 6);
+    assert!(
+        seen.iter()
+            .any(|tick| super::degraded_by(tick, DegradedCause::RemoteCorrupt)),
+        "{seen:?}"
+    );
+    assert!(rig.uncompared.is_empty());
+    assert!(staged(&rig).is_empty());
+    assert_eq!(ranges(&rig.remote), [(1, 1), (2, 2)]);
 }
 
 /// The same file with the WAL still holding it: the boot reads it whole, once, to compare it

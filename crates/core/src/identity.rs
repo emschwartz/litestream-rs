@@ -19,7 +19,9 @@
 //! reads, no request), then through at most [`COUNTER_FILES`] files of the replica's restore
 //! chain, each at most [`COUNTER_FILE_BYTES`] long and read whole and verified before its page
 //! is used. A file too long, a file that does not verify, or a walk that ends without the page is
-//! no evidence.
+//! no evidence. The replica's newest level-0 file is the exception: this can be the boot's first
+//! whole read of it, so one that does not verify fails the boot, as it does when recovery reads it
+//! (`docs/decisions/D766.md`).
 
 pub(crate) mod counter;
 #[cfg(test)]
@@ -158,6 +160,10 @@ enum Holds {
 /// file the boot already read whole, which is not asked for again. `None`
 /// when none read holds it, or the walk meets a file that does not verify or is longer than
 /// [`COUNTER_FILE_BYTES`].
+///
+/// # Errors
+/// A store's fault, or [`Fault::RemoteCorrupt`] when the replica's newest level-0 file does not
+/// verify.
 async fn newest_page<L: Role, R: Role>(
     (staging, remote, inventory): (&L, &R, &Inventory),
     tip: Txid,
@@ -183,6 +189,7 @@ async fn newest_page<L: Role, R: Role>(
     let Ok(chain) = plan(inventory, KeyTarget::Txid(tip)).into_chain() else {
         return Ok(None);
     };
+    let newest = crate::upload::listed_tail(inventory, tip).map(|info| info.key);
     let unread = chain
         .files()
         .iter()
@@ -204,6 +211,7 @@ async fn newest_page<L: Role, R: Role>(
         match holds(remote, read, root, R::fault).await? {
             Holds::Page(page) => return Ok(Some(page)),
             Holds::Absent => {}
+            Holds::Bad if newest == Some(file.key) => return Err(Fault::RemoteCorrupt),
             Holds::Bad => return Ok(None),
         }
     }
