@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lsr_core::{
-    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent, Fault,
+    Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
     Phase as EnginePhase, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource, WhyBlocked,
     blocks_writes, retry_wait, staged_past,
 };
@@ -1045,23 +1045,9 @@ impl Worker {
     }
 }
 
-/// Whether `event` is the failure that ends a one-try stop: a failed store call or local write,
-/// or a task degraded. The engine's own races with a writing application are retried, and a
-/// run of them degrades the task.
+/// Whether `event` ends a one-try stop: a task is degraded, so its failure has persisted (eight
+/// in a row) or waiting will not fix it.
 fn ends_one_try(event: &EngineEvent) -> bool {
-    if let EngineEvent::Retrying { fault, .. } = event {
-        return !matches!(
-            fault,
-            Fault::SqliteBusy
-                | Fault::ReadersHeld
-                | Fault::WalMoved
-                | Fault::WalIndexInconsistent
-                | Fault::WalChangedUnderRead
-                | Fault::NothingToSnapshot
-                | Fault::ReadTxLost
-                | Fault::StagedLost
-        );
-    }
     // A store without create-only writes degrades on its first refusal, and the replacing write
     // follows at once: nothing has persisted.
     matches!(

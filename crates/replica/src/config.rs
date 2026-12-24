@@ -105,8 +105,8 @@ pub struct Config {
     /// Bytes per sync step and files per upload tick.
     pub sync_limits: SyncLimits,
     /// How long a drop may drain (Go's shutdown sync timeout, 30 s, `db.go:36`). Zero means
-    /// what it means in Go: a drop drains nothing, and a stop given time of its own tries once,
-    /// ending at its first failure instead of retrying.
+    /// what it means in Go: a drop drains nothing, and a stop given time of its own is one try,
+    /// which ends early once a task is degraded.
     pub shutdown_grace: Duration,
     /// The `wal_autocheckpoint` the application's connections run, in frames, or `None` when every
     /// one of them sets it to 0 (`app_connection` does). Default: SQLite's own, 1000, since

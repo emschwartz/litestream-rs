@@ -683,40 +683,6 @@ fn a_later_shorter_stop_ends_an_earlier_wait() {
     drop(stall);
 }
 
-/// A shutdown grace of zero is Go's shutdown sync timeout of zero: one final sync and no
-/// retries (`db.go:1438`), so a stop ends at its first failure instead of waiting out a backoff.
-#[test]
-fn a_stop_with_no_shutdown_grace_tries_the_upload_once() {
-    let site = Site::new();
-    let faulty = site.faulty();
-    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
-    let (runtime, _clock) = fake();
-    let replicator = Replicator::start(
-        &site.db,
-        store,
-        StartOptions {
-            config: Config {
-                shutdown_grace: Duration::ZERO,
-                ..config()
-            },
-            runtime: Some(runtime),
-            ..StartOptions::default()
-        },
-    )
-    .unwrap();
-    wait(&replicator, |h| {
-        h.replicated.is_some() && h.unreplicated_since.is_none()
-    });
-    faulty.fail_uploads.store(true, Ordering::SeqCst);
-    site.commit(1);
-    let outcome = ended(replicator.stop(PATIENCE));
-    assert!(
-        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
-        "{outcome:?}"
-    );
-    assert_eq!(replicator.health().counters.retries, 1);
-}
-
 /// A replicator with a shutdown grace of zero, on a fake clock and caught up with `site`: a
 /// stop of it is one try.
 fn one_try(site: &Site, faulty: &Arc<common::Faulty>) -> (Replicator, FakeClockHandle) {
@@ -767,6 +733,45 @@ fn one_try_uploads_to_a_store_without_create_only_writes() {
         "{outcome:?}"
     );
     site.assert_restores(&*site.store());
+}
+
+/// One dropped connection is not a failure that persisted: the one try waits and sends again, as
+/// Go's eight attempts at one request do (`s3/replica_client.go:635`).
+#[test]
+fn one_try_outlasts_one_dropped_upload() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let stop = replicator.stop(PATIENCE);
+    wait(&replicator, |h| h.counters.retries == 1);
+    faulty.fail_uploads.store(false, Ordering::SeqCst);
+    moved_until(&replicator, &clock, (POLL, 240), has_ended);
+    let outcome = ended(stop);
+    assert!(
+        matches!(outcome, Some(StopOutcome::Drained { .. })),
+        "{outcome:?}"
+    );
+    site.assert_restores(&*site.store());
+}
+
+/// A shutdown grace of zero is Go's shutdown sync timeout of zero: one try, with no retries of
+/// the shutdown's own (`db.go:1438`). It is over when a task is degraded, after eight failures in
+/// a row, instead of at the stop's deadline.
+#[test]
+fn one_try_ends_once_a_task_is_degraded() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.health().counters.retries, 8);
 }
 
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait

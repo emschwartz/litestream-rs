@@ -181,10 +181,11 @@ fn once_is_not_cut_by_the_shutdown_sync_timeout() {
     restores_to(dir.path(), &replica, &app);
 }
 
-/// Go's `-once` returns at its first error. With no deadline, a run that retried instead would
-/// never end against a store that stays broken.
+/// With no deadline, a `-once` run that retried for ever would never end against a store that
+/// stays broken: it gives up once a database is degraded, after eight failures in a row, as Go
+/// fails a request after eight attempts (`s3/replica_client.go:635`).
 #[test]
-fn once_gives_up_at_the_first_failure() {
+fn once_gives_up_on_a_replica_that_stays_broken() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("app.db");
     let replica = dir.path().join("replica");
@@ -192,12 +193,16 @@ fn once_gives_up_at_the_first_failure() {
     std::fs::write(replica.join("ltx"), b"in the way").unwrap();
     let app = database(&db);
     write(&app, 5);
-    let cfg = config(dir.path(), &format!("dbs:\n{}", entry(&db, &replica)));
-    let mut daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
-    // The boot may fail once before the drain is asked for, and once in it.
-    wait_retrying_under(&mut daemon, &["msg=\"database not drained"], 3);
+    // A short interval: the waits double from it.
+    let cfg = config(
+        dir.path(),
+        &format!("dbs:\n{}      sync-interval: 1ms\n", entry(&db, &replica)),
+    );
+    let daemon = start(&["-once", "-config", cfg.to_str().unwrap()]);
     let (status, out) = finish(daemon);
     assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("msg=\"database not drained\""), "{out}");
+    assert!(out.matches("msg=retrying").count() >= 2, "{out}");
 }
 
 /// The first signal ends a `-once` run whose store never answers, within
