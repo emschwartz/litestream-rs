@@ -8,10 +8,10 @@
 //! interleave, and a scratch left by a crashed restore (the lock died with its
 //! process) is reclaimed instead of lingering at up to the database's size.
 //!
-//! A scratch that is also the target (a restore killed between the link and the unlink of the
-//! scratch's name leaves one file under both names) or that has any other name is never written:
-//! its name is dropped and a fresh file made, so the live database is neither truncated nor
-//! rewritten, whether the restore then fails or succeeds.
+//! A scratch that is also the target (an lsr that still published by hard link, killed before
+//! it unlinked the scratch's name, left one file under both names) or that has any other name
+//! is never written: its name is dropped and a fresh file made, so the live database is neither
+//! truncated nor rewritten, whether the restore then fails or succeeds.
 //!
 //! Journal files: SQLite replays a stale `<target>-wal` and treats a stale
 //! `<target>-journal` as a hot journal, either of which corrupts the restored
@@ -20,38 +20,39 @@
 //! caller clears them first with [clear_journal_files] (the normal path: a database
 //! deleted under SQLITE_FCNTL_PERSIST_WAL leaves its `-wal` behind).
 //!
-//! [FileSink::publish] makes the database visible, in this order: run the
-//! SQLite check the sink was given ([FileSink::with_integrity_check], none by
-//! default; see the [integrity] module), so a database SQLite finds invalid
-//! is refused with an [IntegrityFailure] and its scratch removed; fsync the
-//! scratch; check the target and all three journal files are still absent (else
-//! `AlreadyExists` naming the path, nothing touched); hard-link the scratch to
-//! the target, which fails when the target exists, so a database a rival
-//! created meanwhile is never overwritten; fsync the directory; unlink the
-//! scratch; fsync the directory. Nothing but the sink's own scratch is ever
-//! removed. A failed publish says which way it left the target ([PublishError],
-//! which is core's `PublishFailure`): a refused check
-//! ([PublishError::Integrity]) or a step before the link leaves nothing at
-//! the target ([PublishError::NotVisible]); a step after it leaves the target in
-//! place with its data already fsynced, but the name, or the scratch's removal,
-//! may not survive a crash ([PublishError::VisibleNotDurable]).
-//! An fsync is never retried: after a failed fsync the kernel may have dropped
-//! the dirty pages, and a second one would report success over lost data.
+//! [FileSink::publish] makes the database visible the same way in every mode, in this order:
 //!
-//! The hard link needs a filesystem that supports them (every Unix one a
-//! database lives on does).
+//! 1. Run the SQLite check the sink was given ([FileSink::with_integrity_check], none by
+//!    default; see the [integrity] module). A database SQLite finds invalid is refused with an
+//!    [IntegrityFailure] and its scratch removed.
+//! 2. Fsync the scratch, so the name can never point at pages a crash then loses.
+//! 3. Check that what is at the target may still be written over ([Existing]), else
+//!    `AlreadyExists` naming the path, with nothing touched.
+//! 4. Remove the target's journal files, under [Existing::Any] only.
+//! 5. Fsync the directory, so the journal files are gone for good before the new name exists.
+//!    Otherwise power loss could keep the rename and lose the unlinks, and SQLite would replay
+//!    the old database's WAL into the new one. The other modes need it too: whoever deleted the
+//!    old database and its journal files just before the restore may not have synced that.
+//! 6. Rename the scratch over the target.
+//! 7. Fsync the directory, so the name survives a crash.
+//!
+//! A failed publish says which way it left the target ([PublishError], which is core's
+//! `PublishFailure`): a refused check ([PublishError::Integrity]) or a step up to the rename
+//! puts nothing new at the target ([PublishError::NotVisible]); the fsync after the rename
+//! leaves the target in place with its data already fsynced, but the name may not survive a
+//! crash ([PublishError::VisibleNotDurable]). An fsync is never retried: after a failed fsync
+//! the kernel may have dropped the dirty pages, and a second one would report success over lost
+//! data.
+//!
+//! A file another process puts at the target after step 3 is replaced by the rename, unseen.
+//! That window is one directory fsync long; Go's is the whole download
+//! (docs/decisions/D770.md).
 //!
 //! Replacing ([FileSink::create_over], Go's `restore` over an empty output file, or any
-//! file with `-force`): the restore still builds the scratch and the existing target is
-//! untouched until publish, so a restore that fails leaves it as it was (Go deletes it
-//! before restoring). Publish then runs the check, fsyncs the scratch, checks the target
-//! is still replaceable, removes the target's journal files ([Existing::Any] only) and
-//! fsyncs the directory, then renames the scratch over the target and fsyncs the
-//! directory. The journal files go, durably, before the rename: otherwise power loss
-//! could keep the rename and lose the unlinks, and SQLite would replay the old database's
-//! WAL into the new one. A crash after the unlinks and before the rename leaves the old
-//! database without its journals, which the caller asked to overwrite; restoring again
-//! completes it.
+//! file with `-force`): the existing target is untouched until publish, so a restore that
+//! fails leaves it as it was (Go deletes it before restoring). A crash after step 4 and before
+//! the rename leaves the old database without its journals, which the caller asked to
+//! overwrite; restoring again completes it.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -73,7 +74,7 @@ const JOURNAL_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// What a restore may do with a file already at its target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Existing {
-    /// Refuse it: the default, and the only mode that never removes a file it did not create.
+    /// Refuse it, an empty file included: the default.
     Refuse,
     /// Replace it if it is an empty regular file (Go's `restore` without `-force`); journal
     /// files beside it are still refused.
@@ -148,41 +149,31 @@ pub enum PublishStep {
     Check,
     /// The fsync of the scratch's data.
     SyncScratch,
-    /// The check that the target and its journal files are still absent.
-    CheckAbsent,
-    /// The hard link of the scratch to the target.
-    Link,
-    /// The fsync of the directory that makes the target's name durable.
-    SyncName,
-    /// The unlink of the scratch's name.
-    RemoveScratch,
-    /// Replacing: the check that the target may still be replaced.
+    /// The check that what is at the target may still be written over.
     CheckReplaceable,
-    /// Replacing: the removal of the target's journal files.
+    /// The removal of the target's journal files, under [Existing::Any].
     RemoveJournals,
-    /// Replacing: the fsync of the directory that makes the removals durable before the
+    /// The fsync of the directory that makes the journal files' removal durable before the
     /// rename.
     SyncJournals,
-    /// Replacing: the rename of the scratch over the target.
+    /// The rename of the scratch over the target.
     Rename,
-    /// The fsync of the directory that makes the unlink durable.
-    SyncRemoval,
+    /// The fsync of the directory that makes the target's name durable.
+    SyncName,
 }
 
 impl PublishStep {
     /// Whether the target is visible once this step has failed.
     #[must_use]
-    pub const fn after_link(self) -> bool {
+    pub const fn after_rename(self) -> bool {
         match self {
             Self::Check
             | Self::SyncScratch
-            | Self::CheckAbsent
-            | Self::Link
             | Self::CheckReplaceable
             | Self::RemoveJournals
             | Self::SyncJournals
             | Self::Rename => false,
-            Self::SyncName | Self::RemoveScratch | Self::SyncRemoval => true,
+            Self::SyncName => true,
         }
     }
 }
@@ -192,15 +183,11 @@ impl std::fmt::Display for PublishStep {
         f.write_str(match self {
             Self::Check => "running SQLite's check of the restored database",
             Self::SyncScratch => "syncing the restored data",
-            Self::CheckAbsent => "checking the target is still absent",
-            Self::Link => "linking the restored file into place",
-            Self::SyncName => "syncing the directory after the link",
-            Self::RemoveScratch => "removing the scratch file",
-            Self::SyncRemoval => "syncing the directory after removing the scratch",
-            Self::CheckReplaceable => "checking the target may still be replaced",
+            Self::CheckReplaceable => "checking the target before the rename",
             Self::RemoveJournals => "removing the replaced database's journal files",
-            Self::SyncJournals => "syncing the directory after removing the journal files",
-            Self::Rename => "renaming the restored file over the target",
+            Self::SyncJournals => "syncing the directory before the rename",
+            Self::Rename => "renaming the restored file to the target",
+            Self::SyncName => "syncing the directory after the rename",
         })
     }
 }
@@ -212,7 +199,8 @@ pub enum PublishError {
     /// scratch is removed.
     #[error("{0}; nothing was published")]
     Integrity(IntegrityFailure),
-    /// Nothing was made visible: the target and its journal files are as they were.
+    /// Nothing new was made visible: the target is as it was, and so are its journal files
+    /// unless the step came after their removal ([Existing::Any]).
     #[error("{} was not published ({step}): {source}", .target.display())]
     NotVisible {
         /// The target.
@@ -222,9 +210,8 @@ pub enum PublishError {
         /// The I/O error.
         source: io::Error,
     },
-    /// The target exists with its data fsynced, but the step that failed means its name,
-    /// or the removal of the scratch, may not survive a crash. It is not removed: it is a
-    /// complete, verified database.
+    /// The target exists with its data fsynced, but the step that failed means its name may
+    /// not survive a crash. It is not removed: it is a complete, verified database.
     #[error("{} is published but may not survive a crash ({step}): {source}", .target.display())]
     VisibleNotDurable {
         /// The target.
@@ -239,7 +226,7 @@ pub enum PublishError {
 impl PublishError {
     fn at(target: &Path, step: PublishStep, source: io::Error) -> Self {
         let target = target.to_path_buf();
-        if step.after_link() {
+        if step.after_rename() {
             Self::VisibleNotDurable {
                 target,
                 step,
@@ -267,48 +254,22 @@ impl lsr_core::PublishFailure for PublishError {
 /// The file system steps of a publish, behind a trait so a test can fail each one.
 trait PublishFs {
     fn sync_scratch(&mut self) -> io::Result<()>;
-    fn first_present(&self) -> io::Result<Option<PathBuf>>;
-    fn link(&self) -> io::Result<()>;
-    fn sync_dir(&self) -> io::Result<()>;
-    fn remove_scratch(&self) -> io::Result<()>;
-}
-
-/// The publish steps after the SQLite check, in order, each failure tagged with its step.
-fn publish_steps(fs: &mut impl PublishFs, target: &Path) -> Result<(), PublishError> {
-    let at = |step| move |source| PublishError::at(target, step, source);
-    fs.sync_scratch().map_err(at(PublishStep::SyncScratch))?;
-    if let Some(path) = fs.first_present().map_err(at(PublishStep::CheckAbsent))? {
-        let source = io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} appeared during the restore", path.display()),
-        );
-        return Err(at(PublishStep::CheckAbsent)(source));
-    }
-    fs.link().map_err(at(PublishStep::Link))?;
-    fs.sync_dir().map_err(at(PublishStep::SyncName))?;
-    fs.remove_scratch()
-        .map_err(at(PublishStep::RemoveScratch))?;
-    fs.sync_dir().map_err(at(PublishStep::SyncRemoval))
-}
-
-/// The file system steps of a replacing publish.
-trait ReplaceFs {
-    fn sync_scratch(&mut self) -> io::Result<()>;
     fn not_replaceable(&self) -> io::Result<Option<PathBuf>>;
     fn remove_journals(&self) -> io::Result<()>;
     fn sync_dir(&self) -> io::Result<()>;
     fn rename(&self) -> io::Result<()>;
 }
 
-/// A replacing publish after the SQLite check, in order (see the module doc).
-fn replace_steps(fs: &mut impl ReplaceFs, target: &Path) -> Result<(), PublishError> {
+/// The publish steps after the SQLite check, in order (see the module doc), each failure
+/// tagged with its step.
+fn publish_steps(fs: &mut impl PublishFs, target: &Path) -> Result<(), PublishError> {
     let at = |step| move |source| PublishError::at(target, step, source);
     fs.sync_scratch().map_err(at(PublishStep::SyncScratch))?;
     let check = PublishStep::CheckReplaceable;
     if let Some(path) = fs.not_replaceable().map_err(at(check))? {
         let source = io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} changed during the restore", path.display()),
+            format!("{} appeared or changed during the restore", path.display()),
         );
         return Err(at(check)(source));
     }
@@ -319,19 +280,27 @@ fn replace_steps(fs: &mut impl ReplaceFs, target: &Path) -> Result<(), PublishEr
     fs.sync_dir().map_err(at(PublishStep::SyncName))
 }
 
-/// The first path that stops a replace of `target` under `existing`: a target that is not
-/// a regular file (or, for [Existing::Empty], not empty), or for [Existing::Empty] a
-/// journal file. `None` when the replace may go ahead.
-fn blocking(target: &Path, existing: Existing) -> io::Result<Option<PathBuf>> {
+/// Whether something is at `target` that `existing` does not let a restore write over.
+fn refused(target: &Path, existing: Existing) -> io::Result<bool> {
     match target.symlink_metadata() {
         Ok(meta) => {
-            let empty_enough = existing == Existing::Any || meta.len() == 0;
-            if !meta.file_type().is_file() || !empty_enough {
-                return Ok(Some(target.to_path_buf()));
-            }
+            let allowed = match existing {
+                Existing::Refuse => false,
+                Existing::Empty => meta.len() == 0,
+                Existing::Any => true,
+            };
+            Ok(!(allowed && meta.file_type().is_file()))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// The first path that stops a publish to `target` under `existing`: the target itself, or,
+/// except under [Existing::Any], a journal file.
+fn blocking(target: &Path, existing: Existing) -> io::Result<Option<PathBuf>> {
+    if refused(target, existing)? {
+        return Ok(Some(target.to_path_buf()));
     }
     if existing == Existing::Any {
         return Ok(None);
@@ -403,7 +372,8 @@ fn exists(path: &Path) -> io::Result<bool> {
 
 /// Removes the stale `-wal`, `-shm` and `-journal` files beside an absent
 /// target, fsyncs the directory, and returns what it removed. The caller
-/// decides to call this before a restore starts; publish never deletes.
+/// decides to call this before a restore starts; publish removes none
+/// except under [Existing::Any].
 ///
 /// # Errors
 /// [ClearError::TargetExists] when the target exists; otherwise the failing
@@ -449,25 +419,11 @@ pub fn preflight_over(target: &Path, existing: Existing) -> Result<Vec<PathBuf>,
         let path = path.to_path_buf();
         move |source| CreateError::Inspect { path, source }
     };
-    match existing {
-        Existing::Refuse => {
-            if exists(target).map_err(inspect(target))? {
-                return Err(CreateError::TargetExists(target.to_path_buf()));
-            }
-        }
-        Existing::Empty | Existing::Any => {
-            if blocking(target, Existing::Any)
-                .map_err(inspect(target))?
-                .is_some()
-                || (existing == Existing::Empty
-                    && target.symlink_metadata().is_ok_and(|m| m.len() > 0))
-            {
-                return Err(CreateError::TargetExists(target.to_path_buf()));
-            }
-            if existing == Existing::Any {
-                return Ok(Vec::new());
-            }
-        }
+    if refused(target, existing).map_err(inspect(target))? {
+        return Err(CreateError::TargetExists(target.to_path_buf()));
+    }
+    if existing == Existing::Any {
+        return Ok(Vec::new());
     }
     let mut present = Vec::new();
     for path in journal_files(target) {
@@ -476,15 +432,6 @@ pub fn preflight_over(target: &Path, existing: Existing) -> Result<Vec<PathBuf>,
         }
     }
     Ok(present)
-}
-
-fn first_present(target: &Path) -> io::Result<Option<PathBuf>> {
-    for path in std::iter::once(target.to_path_buf()).chain(journal_files(target)) {
-        if exists(&path)? {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
 }
 
 /// Opens the scratch for reading and writing without truncating it; `fresh` insists the name
@@ -568,8 +515,8 @@ impl FileSink {
             return Err(CreateError::RestoreInProgress(scratch));
         }
         if aliases_the_target(&file, target).map_err(scratch_fault)? {
-            // A restore killed between the link and the unlink of the scratch's name left the
-            // target and the scratch as one file. Truncating it is truncating the live
+            // An lsr that published by hard link, killed before it unlinked the scratch's name,
+            // left the target and the scratch as one file. Truncating it is truncating the live
             // database, and a restore that then fails leaves it damaged. Drop the name, which
             // leaves the target's, and start a fresh file: no sync is needed, since a crash
             // that brings the old name back brings it back to this same check.
@@ -628,7 +575,7 @@ impl FileSink {
     }
 }
 
-impl ReplaceFs for FileSink {
+impl PublishFs for FileSink {
     fn sync_scratch(&mut self) -> io::Result<()> {
         self.write_run()?;
         self.file.sync_all()
@@ -658,29 +605,6 @@ impl ReplaceFs for FileSink {
 
     fn rename(&self) -> io::Result<()> {
         fs::rename(&self.scratch, &self.target)
-    }
-}
-
-impl PublishFs for FileSink {
-    fn sync_scratch(&mut self) -> io::Result<()> {
-        self.write_run()?;
-        self.file.sync_all()
-    }
-
-    fn first_present(&self) -> io::Result<Option<PathBuf>> {
-        first_present(&self.target)
-    }
-
-    fn link(&self) -> io::Result<()> {
-        fs::hard_link(&self.scratch, &self.target)
-    }
-
-    fn sync_dir(&self) -> io::Result<()> {
-        sync_dir(&self.target)
-    }
-
-    fn remove_scratch(&self) -> io::Result<()> {
-        fs::remove_file(&self.scratch)
     }
 }
 
@@ -801,10 +725,7 @@ impl DatabaseSink for FileSink {
                 PublishError::at(&target, PublishStep::Check, source)
             }
         })?;
-        match self.existing {
-            Existing::Refuse => publish_steps(&mut self, &target)?,
-            Existing::Empty | Existing::Any => replace_steps(&mut self, &target)?,
-        }
+        publish_steps(&mut self, &target)?;
         self.published = true;
         Ok(())
     }
@@ -817,9 +738,6 @@ impl Drop for FileSink {
         }
     }
 }
-
-#[cfg(test)]
-mod publish_tests;
 
 #[cfg(test)]
 mod replace_tests;

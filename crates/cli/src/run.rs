@@ -1,8 +1,9 @@
 //! The commands: parse result in, a [`Done`] or a [`CliError`] out, and the one
 //! place that maps either to an [`Exit`] code.
 //!
-//! A restore never touches an existing target: [`FileSink::create`] refuses it
-//! and any stale journal file, and the executor publishes by hard link. With
+//! A restore leaves an existing target as it is until it publishes, by rename: without
+//! `-force`, [`FileSink::create_over`] refuses any but an empty file, and any stale journal
+//! file. With
 //! `--clear-journal-files` the stale files are removed first and a failure after that
 //! still reports what was removed. With `--integrity-check` the sink runs
 //! SQLite's check on the scratch before publishing; a database SQLite finds
