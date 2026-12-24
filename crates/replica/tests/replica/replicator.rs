@@ -774,6 +774,41 @@ fn one_try_ends_once_a_task_is_degraded() {
     assert_eq!(replicator.health().counters.retries, 8);
 }
 
+/// A panic degrades the replicator at once, so it ends the one try: a store that panics every
+/// time would otherwise be rebuilt for and tried again without end.
+#[test]
+fn a_panic_ends_the_one_try() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.health().counters.panics, 1);
+}
+
+/// So does a database that cannot be reopened after a panic.
+#[test]
+fn a_failed_reopen_ends_the_one_try() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    site.commit(1);
+    moved_until(&replicator, &clock, (POLL, 240), |h| h.counters.panics == 1);
+    faulty.panic_always.store(false, Ordering::SeqCst);
+    std::fs::rename(&site.db, site.db.with_extension("moved")).unwrap();
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+}
+
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait
 /// on the caller, closes the connections, and a start on the same file waits for it and then
 /// continues the same replica.
