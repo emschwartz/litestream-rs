@@ -22,8 +22,9 @@ pub(super) struct Booted {
 pub(super) enum BootStep {
     /// A fault; the boot runs again by its policy.
     Fault(Fault),
-    /// The replica's newest file did not read, and staging holds no copy: a fault too, and like
-    /// a listing that failed it leaves the boot nothing to decide from.
+    /// The replica's newest file, which a pending staged file must follow and staging holds no copy
+    /// of, did not read: a fault too, and like a listing that failed it leaves the boot nothing to
+    /// decide from.
     Unread(Fault),
     /// The boot would drop staged files the replica holds, and needs this
     /// takeover durable first.
@@ -435,9 +436,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let (tip_file, held) = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
         Some(file) => {
             let wal = boot_wal_of(reader.as_deref_mut(), end);
-            let (view, whole) = NewestStagedFile::load_remote_in(remote, wal, file.key)
-                .await
-                .map_err(BootStep::Unread)?;
+            let (view, whole) =
+                NewestStagedFile::load_remote_in(remote, wal, file.key, gate.fresh()).await?;
             (view, whole.map(|bytes| (file.key, bytes)))
         }
         None => (None, None),

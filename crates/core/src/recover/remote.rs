@@ -9,9 +9,9 @@
 //! without a snapshot exactly when it would have with the file still staged.
 //!
 //! The read is one GET of the key the boot's listing named newest, from byte 0 for up to
-//! [`NEWEST_STAGED_READ`] bytes, and the only one a boot makes of the file's body
-//! (`docs/decisions/D766.md`). A level-0 file holds one transaction, so most often this is
-//! the whole object, and the decoder verifies its checksum on that read. A longer file (the
+//! [`NEWEST_STAGED_READ`] bytes (`docs/decisions/D766.md`). A level-0 file holds one
+//! transaction, so most often this is the whole object, and the decoder verifies its checksum on
+//! that read. A longer file (the
 //! first snapshot of a database, at any size) goes on only when the WAL still holds the frame it
 //! ended on: the last page is then compared, so the rest is read, in the same bounded memory,
 //! and verified whole. When the WAL does not hold it, or there is none, no page can change the
@@ -51,17 +51,19 @@ impl NewestStagedFile {
         wal: Option<BootWal<'_, R>>,
         newest: Txid,
     ) -> Result<Option<Self>, Fault> {
-        let read = Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest)).await?;
+        let read =
+            Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest), false).await?;
         Ok(read.0)
     }
 
     /// [`Self::load_remote`] with each store as its role, for the replica's newest uploaded file
-    /// `key`. A file that one read held whole comes back too, verified, so that a later step of
-    /// the boot that needs its pages does not download it again.
+    /// `key`. With `keep`, a file that one read held whole comes back too, verified, so that a
+    /// later step of the boot that needs its pages does not download it again.
     pub(crate) async fn load_remote_in<S: Role, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,
         key: FileKey,
+        keep: bool,
     ) -> Result<(Option<Self>, Option<Vec<u8>>), Fault> {
         let first = remote
             .read(&key, 0, NEWEST_STAGED_READ)
@@ -77,7 +79,7 @@ impl NewestStagedFile {
             None => None,
         };
         let more = u64::try_from(first.len()).is_ok_and(|len| len >= NEWEST_STAGED_READ.get());
-        let whole = (!more).then(|| first.clone());
+        let whole = (keep && !more).then(|| first.clone());
         if more && compare.as_ref().is_none_or(Compare::settled) {
             // One small request, against the rest of a file that can be the whole database.
             if read_header(remote, &key, S::fault).await? != Some(header) {
