@@ -886,13 +886,14 @@ fn a_store_without_create_only_writes_keeps_the_short_passes_after_a_restart() {
         short += u32::from(second.short);
     }
     let lists = rig.remote.lists() - before;
+    // Four level-1 windows open, each one listing of level 0, and one retention check lists
+    // levels 0 and 1. With a restore point kept it was 8 whole, 0 short and 60 requests.
     assert_eq!(
-        (actor.kept_restore_point(), whole),
-        (None, 0),
-        "(kept restore point, seconds with a whole listing); {short} seconds with a short one, \
-         {lists} LIST requests in two minutes"
+        (actor.kept_restore_point(), whole, short, lists),
+        (None, 0, 5, 6),
+        "(kept restore point, seconds with a whole listing, seconds with a short one, LIST \
+         requests) in two minutes"
     );
-    assert!(short > 0, "no maintenance pass listed anything");
 }
 
 /// The backstop that bounds how long a foreign file can go unseen is measured on the engine's
