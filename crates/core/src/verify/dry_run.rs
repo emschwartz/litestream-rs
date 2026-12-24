@@ -12,9 +12,7 @@ use crate::inventory::Inventory;
 use crate::layout::{CreatedAt, FileInfo};
 use crate::layout::{FileKey, Level};
 use crate::plan::RestoreTarget;
-use crate::restore::{
-    DatabaseSink, MAX_ATTEMPTS, RestoreError, RestoreOptions, Restored, restore_within,
-};
+use crate::restore::{DatabaseSink, RestoreError, RestoreOptions, Restored, restore_within};
 use crate::store::{Listing, ObjectStore, PageLimit, ReadLen, StoreError, WriteMode};
 
 /// A [DatabaseSink] that keeps each page's checksum and nothing else: 8 bytes
@@ -183,7 +181,6 @@ pub(super) async fn digest_restore<S: ObjectStore>(
         target,
         RestoreOptions::default(),
         DigestSink { pages },
-        MAX_ATTEMPTS,
         &mut |_| {},
     )
     .await;

@@ -1148,7 +1148,7 @@ pub async fn compact<S: ObjectStore, D: ObjectStore>(
     inputs: &CompactionInputs,
     level: Level,
 ) -> Result<Compacted, CompactError> {
-    compact_in(&Replica(source), dest, inputs, level, WriteMode::Replace).await
+    compact_in(&Replica(source), dest, inputs, level).await
 }
 
 /// [`compact`] reading its inputs as the staged copies the engine's level-1 compaction
@@ -1165,22 +1165,20 @@ pub async fn compact_staged<S: ObjectStore, D: ObjectStore>(
     level: Level,
 ) -> Result<Compacted, CompactError> {
     let staged = crate::fault::role::Staging(source);
-    compact_in(&staged, dest, inputs, level, WriteMode::Replace).await
+    compact_in(&staged, dest, inputs, level).await
 }
 
 /// [`compact`] reading its inputs from `source` as its role: an input read
-/// that fails is that store's error ([`Role::compact_input`]). The output is
-/// written under `mode`: create-only, a key that is taken fails the commit with
-/// [`StoreError::AlreadyExists`] and what it holds stands.
+/// that fails is that store's error ([`Role::compact_input`]). The output
+/// replaces whatever its key holds.
 pub(crate) async fn compact_in<S: Role, D: ObjectStore>(
     source: &S,
     dest: &D,
     inputs: &CompactionInputs,
     level: Level,
-    mode: WriteMode,
 ) -> Result<Compacted, CompactError> {
     let budget = Budget::reading::<S>(inputs.files.len());
-    compact_with(source, dest, inputs, level, mode, budget).await
+    compact_with(source, dest, inputs, level, WriteMode::Replace, budget).await
 }
 
 async fn compact_with<S: Role, D: ObjectStore>(

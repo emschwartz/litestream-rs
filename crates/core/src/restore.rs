@@ -681,10 +681,10 @@ pub async fn restore_noting<S: ObjectStore, K: DatabaseSink>(
     sink: K,
     mut note: impl FnMut(&Replan) + Send,
 ) -> Result<Restored, RestoreError> {
-    restore_within(store, None, target, options, sink, MAX_ATTEMPTS, &mut note).await
+    restore_within(store, None, target, options, sink, &mut note).await
 }
 
-/// [restore], with each reason to start over allowed `limit` attempts and [MAX_TAIL_PLANS] plans of
+/// [restore], with each reason to start over allowed [MAX_ATTEMPTS] attempts and [MAX_TAIL_PLANS] plans of
 /// the rest after a kept part. Its first attempt plans over the borrowed `listed` when given
 /// instead of listing again. A retry after a vanished file always lists afresh. A caller that
 /// hands a listing is checking those files. `note` hears each [Replan].
@@ -694,13 +694,12 @@ pub(crate) async fn restore_within<S: ObjectStore, K: DatabaseSink>(
     target: RestoreTarget,
     options: RestoreOptions,
     mut sink: K,
-    limit: u8,
     note: &mut (dyn FnMut(&Replan) + Send),
 ) -> Result<Restored, RestoreError> {
     let mut attempt = 1_u8;
     let mut bytes_read = 0_u64;
     let mut created_at_read = 0_u64;
-    let mut retries = Retries::new(limit);
+    let mut retries = Retries::new(MAX_ATTEMPTS);
     let mut resume: Option<Box<Resume>> = None;
     let mut relisted: Option<Inventory> = None;
     loop {
