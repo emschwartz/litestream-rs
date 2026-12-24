@@ -1303,6 +1303,19 @@ mod tests {
         assert_eq!(daemon.left(daemon.now()), Duration::ZERO);
     }
 
+    /// The whole shutdown, the child's stop included, has `shutdown-timeout`, as Go's has
+    /// (`replicate.go:116`); `shutdown-sync-timeout` bounds each drain within it.
+    #[test]
+    fn the_sync_timeout_bounds_a_drain_and_not_the_shutdown() {
+        let text = "shutdown-sync-timeout: 200ms\nshutdown-timeout: 1m\ndbs: []\n";
+        let (daemon, _board) = start_from(text, Mode::Serving);
+        // A second into the shutdown: past the sync timeout.
+        let now = daemon.now().unix_millis();
+        let begun = lsr_ltx::Timestamp::from_unix_millis(now.saturating_sub(1_000));
+        assert!(daemon.left(begun) > Duration::from_secs(50));
+        assert_eq!(daemon.window(begun), Duration::from_millis(200));
+    }
+
     /// Plain `lsr replicate` defaults an unset `if-replication-stops` to `report`, `-exec`
     /// (flag or config key) defaults it to `hold-start`, and an explicit setting always wins
     /// (`docs/decisions/D744.md`).
