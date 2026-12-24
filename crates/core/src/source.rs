@@ -208,9 +208,9 @@ pub trait PageSource {
     fn read_page(&mut self, pgno: PageNo, buf: &mut [u8]) -> Result<(), SourceError>;
 }
 
-/// How hard a checkpoint tries. These are the only two modes Go's own policy
-/// uses (`db.go:1524`, `1546`, `1555`, `1580`); its RESTART and FULL path
-/// (`db.go:2743-2751`) is dropped.
+/// How hard a checkpoint tries. Go's own policy uses only PASSIVE and TRUNCATE
+/// (`db.go:1524`, `1546`, `1555`, `1580`); its RESTART and FULL path
+/// (`db.go:2743-2751`) is dropped. The other two here are the protocol's own PASSIVEs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointMode {
     /// Copy what no reader needs and return.
@@ -220,10 +220,6 @@ pub enum CheckpointMode {
     /// frame it waits, for what is left of that PASSIVE's bound, for readers on older marks to
     /// end, and never once a commit has landed past the engine's read (`docs/decisions/D565.md`).
     Truncate,
-    /// Copy everything, waiting for readers, and leave the WAL as it is: its frame counts stay
-    /// real, so a caller can tell exactly which frames were copied. The cure after a failed WAL
-    /// sync runs it to prove what it copied (issue #197).
-    Full,
     /// A PASSIVE that waits, for a bounded time, for readers on older snapshots to end so it
     /// can copy every frame, then retakes the read transaction. It runs under the barrier ahead
     /// of a TRUNCATE: with writers held out, readers that begin meanwhile need no frame it would

@@ -160,7 +160,6 @@ enum Call {
     Passive,
     PassiveWaiting,
     Truncate,
-    Full,
     Backlog,
     RenewRead,
     BumpSeq,
@@ -229,7 +228,6 @@ impl Checkpointer for RealCk {
             CheckpointMode::Passive => Call::Passive,
             CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
-            CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,
         };
         self.record(call, Some(run));
@@ -296,7 +294,6 @@ impl Checkpointer for ModelCk {
             CheckpointMode::Passive => Call::Passive,
             CheckpointMode::PassiveWaiting => Call::PassiveWaiting,
             CheckpointMode::Truncate => Call::Truncate,
-            CheckpointMode::Full => Call::Full,
             CheckpointMode::Backlog => Call::Backlog,
         };
         let event = self.next(call);
