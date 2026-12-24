@@ -1168,6 +1168,27 @@ fn a_course_begins_when_the_replicas_newest_file_does_not_read() {
     assert!(is_local(&actor));
 }
 
+/// The replica's newest transaction is the newest staged one, as in any idle restart. The first
+/// attempt's listing shows that, the attempt then fails on a read of the WAL, and the store goes
+/// down. Nothing the replica holds is above staging, so that listing holds no course back.
+#[test]
+fn a_course_begins_after_a_listing_that_ends_where_staging_does() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    assert_eq!(ranges(&rig.remote).last(), Some(&(2, 2)));
+    assert_eq!(staged(&rig).last(), Some(&2));
+    let mut actor = Actor::new(cfg());
+    let lists = rig.remote.lists();
+    rig.wal.inject(SourceOp::Len, SourceError::Busy);
+    let first = rig.tick(&mut actor, T0 + 1_000);
+    assert!(rig.remote.lists() > lists, "{first:?}");
+    assert!(!actor.booted(), "{first:?}");
+    down(&rig);
+    let at = (T0 + 1_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 1_001, at);
+    assert!(is_local(&actor));
+}
+
 /// A takeover record holds a course back only past what staging holds: staging whole through it
 /// lost nothing, so an outage must not leave the WAL to grow.
 #[test]
