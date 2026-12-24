@@ -68,7 +68,8 @@ impl Task {
 pub struct Degraded {
     /// The newest failure's cause.
     pub cause: DegradedCause,
-    /// When the task first failed this way without a success between.
+    /// When the task first failed this way without a success between; for `Bug`, the first
+    /// since the engine last ran [`MAX_BACKOFF`] without one.
     pub since: Timestamp,
     /// Failures in a row, the first included.
     pub retries: u32,
@@ -106,9 +107,6 @@ pub(super) struct Retry {
     /// The degraded state counts its own failures: a maintenance job whose
     /// level keeps the wait clears `attempts` on every failure.
     degraded: Option<Degraded>,
-    /// When a `Bug` degradation ends if no other bug comes: [`MAX_BACKOFF`] after the boot
-    /// that followed the last one.
-    clean_at: Option<Timestamp>,
 }
 
 impl Retry {
@@ -129,10 +127,6 @@ impl Retry {
     /// longer one the actor holds. The failure count stays for the doubling.
     pub(super) fn expire(&mut self, now: Timestamp) {
         self.until = self.until.filter(|until| *until > now);
-        if self.clean_at.is_some_and(|at| now >= at) {
-            self.clean_at = None;
-            self.degraded = self.degraded.filter(|was| was.cause != DegradedCause::Bug);
-        }
     }
 
     /// Lets the wait go at once, keeping the count for the doubling: fail-stop's probe at
@@ -194,12 +188,11 @@ impl Retry {
         })
     }
 
-    /// The failure count a regression's or a bug's degradation carries across successes, taken
-    /// up again before the next one of the same `cause` is counted, so its wait goes on doubling.
-    pub(super) fn resume(&mut self, cause: DegradedCause) {
-        self.clean_at = None;
+    /// The failure count a regression's degradation carries across successes, taken up again
+    /// before the next regression's failure is counted, so its wait goes on doubling.
+    pub(super) fn resume_regressed(&mut self) {
         if let Some(was) = self.degraded
-            && was.cause == cause
+            && was.cause == DegradedCause::RemoteRegressed
             && let Some(rounds) = NonZeroU32::new(was.retries)
         {
             self.attempts = self.attempts.max(Some(rounds));
@@ -227,24 +220,18 @@ impl Retry {
     /// A success: the next failure starts from the first attempt, and the
     /// task is no longer degraded, unless by a store without create-only writes
     /// (every later success is a replacing write, until the process restarts),
-    /// by a regression (until a listing shows the replica whole),
-    /// or by a bug (until [`MAX_BACKOFF`] without another, [`Self::booted`]).
+    /// or by a regression (until a listing shows the replica whole).
     pub(super) fn succeed(&mut self) {
         // A regression outlasts the success too, with its count: an upload that succeeds after
         // a listing that ended low proves nothing about the replica (a listing that hides the
         // newest file, a job that keeps deleting it), so the next listing that ends low waits
         // longer than the last instead of starting from the first wait again. Only a listing
-        // that shows the replica whole ends it ([`Self::listing_confirms`]). A bug is the same:
-        // the boot after it succeeding says nothing about whether it comes again.
+        // that shows the replica whole ends it ([`Self::listing_confirms`]).
         if let Some(was) = self.degraded
-            && matches!(
-                was.cause,
-                DegradedCause::RemoteRegressed | DegradedCause::Bug
-            )
+            && was.cause == DegradedCause::RemoteRegressed
         {
             *self = Self {
                 degraded: Some(was),
-                clean_at: self.clean_at,
                 ..Self::default()
             };
             return;
@@ -258,15 +245,6 @@ impl Retry {
             ..Self::default()
         };
     }
-
-    /// The engine booted: a bug's degradation ends [`MAX_BACKOFF`] from here
-    /// (`docs/decisions/D771.md`).
-    fn booted(&mut self, now: Timestamp) {
-        self.clean_at = self
-            .degraded
-            .filter(|was| was.cause == DegradedCause::Bug)
-            .map(|_| now.saturating_add(MAX_BACKOFF));
-    }
 }
 
 /// Every task's retry memory.
@@ -277,6 +255,13 @@ pub(super) struct Tasks {
     upload: Retry,
     prune: Retry,
     maintain: Retry,
+    /// The bugs met since the engine last ran [`MAX_BACKOFF`] without one: what degrades the
+    /// sync task when nothing else does, and the count that doubles the wait before a rebuild.
+    /// Apart from the tasks' own, which a success or another cause replaces
+    /// (`docs/decisions/D771.md`).
+    bug: Option<Degraded>,
+    /// When `bug` ends if no other comes: [`MAX_BACKOFF`] after the last boot.
+    clean_at: Option<Timestamp>,
 }
 
 impl Tasks {
@@ -316,10 +301,39 @@ impl Tasks {
         *self.get_mut(to) = std::mem::take(self.get_mut(from));
     }
 
+    pub(super) fn degraded(&self, task: Task) -> Option<Degraded> {
+        let bug = self.bug.filter(|_| task == Task::Sync);
+        self.get(task).degraded().or(bug)
+    }
+
     pub(super) fn any_degraded(&self) -> bool {
-        Task::ALL
-            .iter()
-            .any(|task| self.get(*task).degraded().is_some())
+        Task::ALL.iter().any(|task| self.degraded(*task).is_some())
+    }
+
+    /// Counts a bug met at `now`, which takes the sync task's degradation from any other.
+    pub(super) fn bug(&mut self, now: Timestamp) -> Degraded {
+        let (since, met) = self.bug.map_or((now, 0), |was| (was.since, was.retries));
+        let bug = Degraded {
+            cause: DegradedCause::Bug,
+            since,
+            retries: met.saturating_add(1),
+        };
+        self.bug = Some(bug);
+        self.clean_at = None;
+        self.sync.degraded = None;
+        bug
+    }
+
+    /// A stop does not sit out a bug's wait.
+    pub(super) const fn release_bug_wait(&mut self) {
+        if self.bug.is_some() {
+            self.sync.probe();
+        }
+    }
+
+    /// Starts the clean run that ends a bug's degradation: a boot succeeded.
+    pub(super) fn booted(&mut self, now: Timestamp) {
+        self.clean_at = self.bug.map(|_| now.saturating_add(MAX_BACKOFF));
     }
 
     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).
@@ -327,12 +341,9 @@ impl Tasks {
         for task in Task::ALL {
             self.get_mut(task).expire(now);
         }
-    }
-
-    /// Starts the clean run of every bug's degradation: a boot succeeded.
-    pub(super) fn booted(&mut self, now: Timestamp) {
-        for task in Task::ALL {
-            self.get_mut(task).booted(now);
+        if self.clean_at.is_some_and(|at| now >= at) {
+            self.bug = None;
+            self.clean_at = None;
         }
     }
 }

@@ -134,7 +134,7 @@ use crate::env::Clock;
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, Policy, STALLED_AFTER, SnapshotCause,
-    SnapshotCounts, Stall, StopCause, backoff_wait, policy,
+    SnapshotCounts, Stall, StopCause, backoff_wait, policy, retry_wait,
 };
 use crate::identity::{self, ByCounter};
 use crate::inventory::{EmptyLevels, Inventory};
@@ -688,7 +688,7 @@ impl Actor {
     /// The task's degraded state, if a persistent failure left it in one.
     #[must_use]
     pub fn degraded(&self, task: Task) -> Option<Degraded> {
-        let own = self.kept.tasks.get(task).degraded();
+        let own = self.kept.tasks.degraded(task);
         // Blocked TRUNCATEs are a report too: replication goes on, so they keep no restore point
         // and end with the state that counts them (`docs/decisions/D391.md`).
         if task == Task::Checkpoint
@@ -865,6 +865,10 @@ impl Actor {
     /// keeps the earlier of the two deadlines, so a second call can shorten
     /// it and never lengthen it.
     pub fn begin_shutdown(&mut self, deadline: Timestamp) {
+        // The drain gets one boot now rather than after a bug's wait (`docs/decisions/D771.md`).
+        if self.drain_deadline().is_none() && !self.booted() {
+            self.kept.tasks.release_bug_wait();
+        }
         self.kept.stop = self.kept.stop.drain(deadline);
     }
 
@@ -1173,17 +1177,26 @@ impl Actor {
                 // longer than the last one, up to the cap: the files sent again in between
                 // did not make it (issue #540).
                 if let Waiter::Task(task) = waiter {
-                    self.kept
-                        .tasks
-                        .get_mut(task)
-                        .resume(DegradedCause::RemoteRegressed);
+                    self.kept.tasks.get_mut(task).resume_regressed();
                 }
                 waiter
             }
             Action::Rebuild => {
+                // Counted and waited apart from the sync task's failures, which a success ends
+                // and the stall count reads.
                 self.rebuild();
-                self.kept.tasks.get_mut(Task::Sync).resume(cause);
-                Waiter::Task(Task::Sync)
+                let bug = self.kept.tasks.bug(now);
+                let attempt = NonZeroU32::new(bug.retries).unwrap_or(NonZeroU32::MIN);
+                let wait = retry_wait(attempt, self.kept.cfg.retry_interval);
+                let until = now.saturating_add(wait);
+                self.kept.tasks.get_mut(Task::Sync).hold(until);
+                let event = Event::Degraded {
+                    task: Task::Sync,
+                    cause,
+                    since: bug.since,
+                    until,
+                };
+                return self.ran(event, now);
             }
         };
         let task = match waiter {

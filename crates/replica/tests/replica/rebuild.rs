@@ -46,6 +46,39 @@ fn ended(sync: StopFuture) -> Option<StopOutcome> {
     rx.recv_timeout(BOUND).ok()
 }
 
+/// A stop does not sit out the wait before a rebuild: one boot is tried, and the drain gets the
+/// commits through.
+#[test]
+fn a_stop_during_a_rebuild_wait_boots_and_drains() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    faulty.panics.store(1, Ordering::SeqCst);
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: retrying_every(Duration::from_secs(60)),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| h.counters.panics == 1);
+    site.commit(1);
+    let stop = replicator.stop(Duration::from_secs(30));
+    for _ in 0..10 {
+        clock.advance(POLL);
+    }
+    let stopped = ended(stop);
+    assert!(
+        matches!(stopped, Some(StopOutcome::Drained { .. })),
+        "{stopped:?}"
+    );
+    site.assert_restores(&*site.store());
+}
+
 /// While a fresh engine waits to boot, health keeps what the engine the panic dropped knew:
 /// a staged file the replica lacks is still behind, and a stop whose deadline passes in that
 /// wait reports it, as the engine itself counts what it cannot read: high, never low.

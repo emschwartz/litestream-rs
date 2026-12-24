@@ -378,12 +378,61 @@ fn a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
     rig.settle(&mut actor, booted.saturating_add(1));
     assert_eq!(newest_replica_file(&rig), Some(2));
     rig.settle(&mut actor, clean_at.saturating_sub(1));
+    assert!(actor.kept_restore_point().is_some());
     let state = actor.degraded(Task::Sync).unwrap();
     assert_eq!((state.cause, state.retries), (DegradedCause::Bug, 11));
     rig.settle(&mut actor, clean_at);
     assert_eq!(actor.degraded(Task::Sync), None);
     let (wait, _) = bug_then_boot(&mut rig, &mut actor, clean_at.saturating_add(1));
     assert_eq!(wait, 1_000);
+}
+
+/// A failure with another cause between bugs, here a store error at the boot, does not start
+/// their count over, and the bugs do not make a stall of it.
+#[test]
+fn another_failure_between_bugs_does_not_start_their_wait_over() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    let mut now = T0 + 10;
+    for _ in 0..7 {
+        now = bug_then_boot(&mut rig, &mut actor, now).1.saturating_add(1);
+    }
+    let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(now));
+    let Some((_, DegradedCause::Bug, until)) = degraded(&failed) else {
+        panic!("{failed:?}");
+    };
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::List, transient(StoreOp::List));
+    let retried = rig.tick(&mut actor, until.unix_millis());
+    let Some(&Event::Retrying { until, .. }) = event(&retried) else {
+        panic!("{retried:?}");
+    };
+    now = until.unix_millis();
+    let boot = rig.tick(&mut actor, now);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    let state = actor.degraded(Task::Sync).map(|state| state.cause);
+    assert_eq!(state, Some(DegradedCause::Bug));
+    let (wait, _) = bug_then_boot(&mut rig, &mut actor, now.saturating_add(1));
+    assert_eq!(wait, 256_000);
+}
+
+/// A stop does not sit out a bug's wait: one boot is tried, and the drain gets the commits
+/// through. Here the bug is in maintenance, which a drain does not run.
+#[test]
+fn a_stop_during_a_bugs_wait_boots_once_and_drains() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    actor.fault(Task::Maintenance, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 500));
+    let seen = rig.follow(&mut actor, T0 + 11, 50);
+    assert!(
+        matches!(seen.last(), Some(Tick::Drained { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(newest_replica_file(&rig), Some(2));
 }
 
 /// Another writer stops uploads and maintenance under the default

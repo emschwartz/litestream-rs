@@ -434,6 +434,12 @@ impl Worker {
             self.sink = Some(sink);
         }
         if let Some(deadline) = commands.stop {
+            // A stop does not sit out a rebuild's wait: one boot is tried for the drain.
+            if self.stop.is_none()
+                && let Some(rebuilt) = self.rebuilt.as_mut()
+            {
+                rebuilt.until = Timestamp::from_unix_millis(0);
+            }
             let deadline = self.stop.map_or(deadline, |was| was.min(deadline));
             self.stop = Some(deadline);
             actor.begin_shutdown(deadline);
