@@ -489,7 +489,7 @@ fn a_fresh_wal_header_over_the_empty_generation_a_restart_left_justifies_a_snaps
 
 /// The same two changes of the WAL's header as above, a restart whose writer rolls back and then
 /// a fresh header from a connection that never restarted the WAL, with a tick between them that
-/// only sends the rest of a staged file: a file part-way sent goes ahead of the WAL step
+/// only sends a slice of a staged file: a file part-way sent goes ahead of the WAL step
 /// (docs/decisions/D217.md), so that tick never reads the WAL. The engine meets both changes at
 /// once in its next WAL step, as if no tick had run between them, and snapshots for
 /// `GenerationChanged`. A tick follows the changes before it only if it read the WAL.
@@ -508,7 +508,7 @@ fn two_wal_header_changes_around_a_tick_that_only_uploads_justify_a_snapshot() {
         Op::Tick,
         // The first change: the write restarts the WAL.
         Op::Spill,
-        // The file's last slice goes up, and the WAL is not read.
+        // Another slice of the file goes up, and the WAL is not read.
         Op::Tick,
         Op::Rollback,
         // The second change: a fresh header with random salts over the empty generation.

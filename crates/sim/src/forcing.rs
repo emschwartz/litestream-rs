@@ -747,7 +747,7 @@ mod tests {
         let mut forcings = Forcings::default();
         forcings.see_wal(Some((1, 2)), true);
         forcings.note(Forcing::WalEmptied);
-        forcings.see_wal_after_tick(None, true);
+        forcings.see_wal_after_tick(None, true, false);
         assert!(forcings.in_tick.contains(&Forcing::WalEmptied));
         assert!(forcings.window.contains(&Forcing::WalEmptied));
     }
