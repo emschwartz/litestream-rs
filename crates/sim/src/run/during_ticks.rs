@@ -673,12 +673,12 @@ impl Runner {
                     if *key == one.key && *digest == one.held)
             })
         };
+        let target = RestoreTarget::Txid(got);
         let on_path = older.iter().filter(|o| {
             o.key.range().max() <= got
-                && o.until.is_none_or(|until| got < until)
+                && !o.covered(target, got)
                 && (differs.is_none() || landed(o))
         });
-        let target = RestoreTarget::Txid(got);
         let mut checked = None;
         for one in on_path {
             let now = match checked {
