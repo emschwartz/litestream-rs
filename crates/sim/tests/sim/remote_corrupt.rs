@@ -425,12 +425,13 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
 /// since is in the WAL alone, and the drain gives up at its deadline and says so.
 ///
 /// The simulator does not ask a drain again that reported the damage before its deadline. The
-/// clock runs to the next try of a start, so every drain begins with one, and only a try that
-/// fails for another reason leaves the drain without that report: here the listing fails once as
+/// clock runs to the next try of a start, so the stop's drain begins with one, and only a try that
+/// fails for another reason leaves that drain without the report: here the listing fails once as
 /// the stop begins, and by then the wait before the try after it is longer than the drain's 10
 /// seconds. So that drain is asked again. The new process reads the short file and does not boot
-/// either, and what ends the wait for it is the excuse of docs/decisions/D478.md: a damaged newest
-/// file with no whole copy staged.
+/// either. The drain is asked again all the same, as nothing is staged: that process is idle at
+/// its second tick, while it waits to try again. The excuse for a damaged newest file
+/// (docs/decisions/D478.md) ends the wait one tick sooner; this scenario would pass without it.
 #[test]
 fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
     let ops = [
