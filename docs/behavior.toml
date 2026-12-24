@@ -1825,7 +1825,7 @@ response = "The drain begins. A run that did not end clean exits 1. A signal is 
 signal = "exit 1; `subprocess still running at the shutdown deadline; killing it`"
 at_risk = "As RUN-24. A child that uses the whole time leaves the drains none"
 recovery = "n/a; raise `shutdown-timeout` above what the application takes to stop"
-detected_by = "cli::`exec_lines_go_would_misread_are_refused`, sidecar::`the_sync_timeout_bounds_a_drain_and_not_the_shutdown`, cli::`a_child_that_ignores_the_signal_is_killed_at_the_deadline`, config::`shutdown_timeout_is_read_as_go_reads_it`"
+detected_by = "cli::`exec_lines_go_would_misread_are_refused`, sidecar::`the_sync_timeout_bounds_a_drain_and_not_the_shutdown`, sidecar::`a_child_is_waited_for_what_is_left_of_the_shutdown`, cli::`a_child_that_ignores_the_signal_is_killed_at_the_deadline`, config::`shutdown_timeout_is_read_as_go_reads_it`"
 
 [[row]]
 table = "Config and startup"
@@ -2212,7 +2212,7 @@ response = "as Go: the snapshot is written after the last upload, outside the sn
 signal = "exit 0; a database whose snapshot was not written logs `database drained, snapshot not written` with the reason and the run exits 1"
 at_risk = "None: a snapshot not written leaves the replica as the drain left it, and one published with a lost response is a whole file"
 recovery = "Operator: run it again"
-detected_by = "compat::`go_and_lsr_end_once_with_one_level_nine_snapshot`, compat::`a_second_run_at_the_same_position_writes_the_same_snapshot_on_both`, compat::`once_alone_writes_no_snapshot_on_either_side`, core::`the_snapshot_follows_the_last_upload_and_ends_the_drain`, core::`a_reset_wal_index_fails_the_snapshot_by_name`, core::`a_failed_write_ends_the_drain_without_a_snapshot`, core::`a_passed_deadline_does_not_cut_the_snapshot`, sim::`a_snapshot_published_with_a_lost_response_then_a_power_loss_restores`, cli::`once_replicates_everything_committed_and_exits`, cli::`once_with_a_snapshot_that_cannot_be_written_is_not_clean`; plant::`drain-end-read-before-the-drain`"
+detected_by = "compat::`go_and_lsr_end_once_with_one_level_nine_snapshot`, compat::`a_second_run_at_the_same_position_writes_the_same_snapshot_on_both`, compat::`once_alone_writes_no_snapshot_on_either_side`, core::`the_snapshot_follows_the_last_upload_and_ends_the_drain`, core::`the_final_snapshot_waits_for_the_level_zero_file_it_covers`, core::`a_reset_wal_index_fails_the_snapshot_by_name`, core::`a_failed_write_ends_the_drain_without_a_snapshot`, core::`a_passed_deadline_does_not_cut_the_snapshot`, sim::`a_snapshot_published_with_a_lost_response_then_a_power_loss_restores`, cli::`once_replicates_everything_committed_and_exits`, cli::`once_with_a_snapshot_that_cannot_be_written_is_not_clean`; plant::`drain-end-read-before-the-drain`"
 notes = "Go runs database by database and stops at the first error; every database runs here and each outcome is reported (D167). With `-enforce-retention` too, the snapshot comes first, and a snapshot that was not written skips that database's retention, as Go returns before it (CFG-47)"
 
 [[row]]
@@ -2327,9 +2327,9 @@ detected_by = "store-s3::`trust::tests::the_clients_built_for_a_configuration_tr
 table = "Config and startup"
 id = "CFG-56"
 circumstance = "`replicate -once`: how long it runs, and when it gives up"
-response = "as Go: no deadline until a signal, so boot, snapshot and every upload take as long as they take. A failed request is retried; a database gives up once it is degraded (eight failures in a row, about two minutes at the default `sync-interval`, or at once for a failure waiting will not fix), and every database runs; any failure exits 1. A database the application keeps writing ends once what was committed when its drain began is uploaded. The first SIGINT or SIGTERM begins the usual shutdown window, a second cuts the drains (`docs/decisions/D763.md`)"
+response = "as Go: no deadline until a signal, so boot, snapshot and every upload take as long as they take. A failed request is retried; a database gives up once it is degraded (eight failures in a row, or at once for a failure waiting will not fix), and every database runs; any failure exits 1. At the default `sync-interval` that is about two minutes against a store that fails at once, about ten against one that stops answering, about an hour when only a multipart upload's parts hang, and at most 35 minutes of waits against one that throttles. An application that writes WAL faster than a step reads it (64 MiB) holds the run for as long as it does. A database the application keeps writing ends once what was committed when its drain began is uploaded. The first SIGINT or SIGTERM begins the usual shutdown window, a second cuts the drains (`docs/decisions/D763.md`)"
 signal = "`database not drained` for one that gave up; exit 1"
-at_risk = "Every commit a database that gave up had not uploaded; a run started again sends it. A job that relied on the run ending after 30 s now waits for the upload, or for about two minutes against a store that stays broken"
+at_risk = "Every commit a database that gave up had not uploaded; a run started again sends it. A job that relied on the run ending after 30 s now waits for the upload, or for as long as the store takes to fail eight times"
 recovery = "Operator: run it again"
 detected_by = "cli::`once_is_not_cut_by_the_shutdown_sync_timeout`, cli::`once_gives_up_on_a_replica_that_stays_broken`, cli::`a_signal_ends_once_while_a_request_hangs`, replica::`one_try_outlasts_one_dropped_upload`, core::`a_drain_ends_while_the_application_keeps_committing`, core::`the_final_snapshot_is_written_while_the_application_keeps_committing`"
 

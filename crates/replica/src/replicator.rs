@@ -536,7 +536,8 @@ impl Replicator {
         self.shared.wait_for_health(deadline, done)
     }
 
-    /// Stops after syncing and uploading everything committed. The deadline is the earlier of
+    /// Stops after syncing and uploading everything committed when the drain begins; commits
+    /// made while it runs are left for the next start. The deadline is the earlier of
     /// this call's and any earlier stop's, so a second stop with a zero wait shortens a drain,
     /// and ends the earlier call's wait with it.
     /// The future needs no runtime: `.await` it or call [`StopFuture::wait`]. It resolves at the
@@ -575,7 +576,7 @@ impl Replicator {
         self.shared.command(|commands| commands.snapshot = true);
     }
 
-    /// Makes the next stop end with a retention pass once everything committed is uploaded, as
+    /// Makes the next stop end with a retention pass once what the drain owes is uploaded, as
     /// Go's `replicate -once -enforce-retention` does: the daemon's retention rules with level-0
     /// deletion off, until nothing more is to be deleted. [`Health::final_retention`] says how it
     /// ended. Ask before calling [`Replicator::stop`].

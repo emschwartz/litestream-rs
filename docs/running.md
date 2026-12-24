@@ -103,7 +103,16 @@ SIGINT or SIGTERM stops `lsr`. Every database syncs and uploads what is committe
 - `shutdown-sync-timeout: 0` makes the final sync one try instead of a time: it gives up once a database is degraded, which is after eight failures in a row, or at once for a failure that waiting will not fix.
 - SIGHUP is not caught, as in Go. It ends the process with no final sync, unless it is ignored (`nohup`).
 
-`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up once it is degraded (against a store that stays broken, after about two minutes at the default `sync-interval`), and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
+`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up once it is degraded, and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
+
+How long that takes against a store that does not work, at the default `sync-interval`:
+
+- A store that fails requests at once: about two minutes. The waits double from `sync-interval`, each at most five minutes, so a long interval makes it at most 35 minutes of waiting.
+- A store that throttles and names a wait: at most 35 minutes of waiting, as no wait is longer than five.
+- A store that stops answering: about ten minutes, as a request ends after 60 seconds without progress. A large file sent in parts can take about an hour, as each part is tried eight times too.
+- A file replica on a hung mount: until a signal.
+
+A run also does not end while the application writes WAL faster than `lsr` can read it (64 MiB to a step).
 
 ## Restore
 
