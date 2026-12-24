@@ -829,6 +829,24 @@ fn a_restore_that_could_use_the_snapshot_is_never_excused() {
     assert!(!held.passes(RestoreTarget::Latest, txid(3)));
 }
 
+/// A snapshot still listed counts by its listed time, which the engine goes by, where that differs
+/// from the one it was put with.
+#[test]
+fn a_listed_snapshot_ends_the_limit_at_its_listed_time() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    let remote = under_a_snapshot(&f, &ltx_pages(3, 3, TWO_PAGES[2], Some(restarted())));
+    let snapshot = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(&f.raw, fkey(9, 1, 3), 1_020, &snapshot);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let older = paths::older_held(&remote, &replica_files(&remote), &sent).unwrap();
+    let [held] = older.as_slice() else {
+        panic!("{older:?}");
+    };
+    assert!(held.passes(as_of(1_015), txid(3)));
+    assert!(!held.passes(as_of(1_021), txid(3)));
+}
+
 /// Whether anything shows the replacement is read on the path of the restore itself. The restore to
 /// transaction 3 starts from the snapshot and meets neither file; the one to an instant before it
 /// meets both, and must refuse them where file 3 does not continue the older content.

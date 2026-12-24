@@ -331,16 +331,20 @@ pub(crate) fn older_held(
         let newer = sent.newer.clone();
         let id = key.range().max();
         // A snapshot the recorder saw put closes the window for good, even once retention
-        // deletes it; one listed now and not put through the recorder closes it too.
-        let listed = files
+        // deletes it; one listed now and not put through the recorder closes it too. A listed
+        // one counts by its listed time alone, which is the one the engine goes by.
+        let listed: Vec<Snapshot> = files
             .iter()
             .filter(|f| f.key.level().is_snapshot())
             .map(|f| Snapshot {
                 end: f.key.range().max(),
                 created: created_of(f),
             })
-            .filter(|snapshot| snapshot.end >= id);
-        let snapshots = sent.snapshots.iter().copied().chain(listed).collect();
+            .filter(|snapshot| snapshot.end >= id)
+            .collect();
+        let gone = |put: &&Snapshot| listed.iter().all(|now| now.end != put.end);
+        let recorded = sent.snapshots.iter().filter(gone).copied();
+        let snapshots = recorded.chain(listed.iter().copied()).collect();
         out.push(OlderHeld {
             key,
             held: digest,
