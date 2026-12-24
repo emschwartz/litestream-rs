@@ -2,11 +2,11 @@
 //! unpinned: see docs/mutants.md.
 
 use lsr_ltx::{
-    DbChecksum, Decoder, Event, Header, HeaderFields, IndexError, PageIndex, PageSize, TRAILER_LEN,
-    Timestamp, Trailer, Txid, TxidRange,
+    DbChecksum, Decoder, Event, Header, HeaderFields, PageSize, TRAILER_LEN, Timestamp, Trailer,
+    Txid, TxidRange,
 };
 
-use crate::common::{RawHeader, assemble, block_frame, page, uvarint};
+use crate::common::{RawHeader, assemble, block_frame, page};
 
 const PS: u32 = 512;
 
@@ -66,35 +66,4 @@ fn trailer_encodes_post_apply_then_file_checksum_big_endian() {
         DbChecksum::from_raw(flag | 0x1122_3344_5566_7788)
     );
     assert_eq!(tracked.encode(), bytes);
-}
-
-fn index_region(size: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    for value in [1, 100, size, 0] {
-        uvarint(&mut out, value);
-    }
-    let len = u64::try_from(out.len()).unwrap();
-    out.extend_from_slice(&len.to_be_bytes());
-    out
-}
-
-/// The shortest frame is a page header, a block size and one block byte; the
-/// longest is what one page can need at worst. Both bounds are inclusive.
-#[test]
-fn index_frame_sizes_are_accepted_at_both_bounds_and_refused_beyond() {
-    let snapshot = Header::decode(&RawHeader::untracked(PS, 1, 1).bytes()).unwrap();
-    // 6 page header + 15 descriptor (magic, FLG, BD, content size, checksum)
-    // + 4 block size + the LZ4 bound + 4 block checksum + 4 end mark + 4
-    // content checksum.
-    let bound = u64::try_from(lz4_flex::block::get_maximum_output_size(512)).unwrap();
-    let (min, max) = (11, 37 + bound);
-    for size in [min, max] {
-        PageIndex::decode(&index_region(size), &snapshot).unwrap();
-    }
-    for size in [min - 1, max + 1] {
-        assert_eq!(
-            PageIndex::decode(&index_region(size), &snapshot),
-            Err(IndexError::FrameSize { pgno: 1, size })
-        );
-    }
 }

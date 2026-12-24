@@ -8,8 +8,9 @@
 //! **Threads per database.** One replicator thread for the database's life; one verify thread
 //! while a scheduled verify runs, when `validation.interval` is set; one short-lived watcher
 //! while a final sync is awaited. The daemon adds a fixed few for the whole process: the
-//! signal reader, the waiter for databases not created yet, the HTTP listener and its
-//! connections, and the `-exec` reaper. So N databases take N to 2N long-lived threads; a
+//! signal reader (and under `-once` one more that ends the run at a signal), the waiter for
+//! databases not created yet, the HTTP listener and its connections, the `-exec` reaper, and at
+//! the start one that restores the missing databases. So N databases take N to 2N long-lived threads; a
 //! pool is issue #17.
 
 use std::io;

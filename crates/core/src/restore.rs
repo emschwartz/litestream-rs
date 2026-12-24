@@ -11,8 +11,11 @@
 //! where a page lands follows from the page size and never from a slice length.
 //! The sink is truncated to the file's commit after every file, so newest wins,
 //! pages above the final commit are dropped, and a shrink followed by growth
-//! leaves zeros, never an older file's pages. The sink is published only after
-//! every file verified; any error leaves the target absent.
+//! never brings an older file's pages back. SQLite writes every page it grows
+//! into, so a chain that ends with a page it grew over and never wrote is
+//! missing that page: the sink would hold zeros there, and the restore refuses
+//! ([FileFault::PageNotWritten]). The sink is published only after every file
+//! verified; any error leaves the target absent.
 //!
 //! The retries here are the planner's own races: a file the plan named may be
 //! gone because compaction or retention ran in between ([StoreError::NotFound]),
@@ -81,7 +84,10 @@ mod mem_sink;
     reason = "test fixtures do index and size arithmetic on small bounded values"
 )]
 mod tests;
+mod unwritten;
 mod window;
+
+use unwritten::Unwritten;
 
 #[cfg(any(test, feature = "testing"))]
 pub use mem_sink::{Database, MemPublishError, MemSink};
@@ -102,6 +108,12 @@ const CHUNK_BYTES: u32 = 4 * 1024 * 1024;
 // `ReadLen::or_chunk` falls back to 1 MiB for a size it refuses, which would
 // silently change the memory per file this constant states.
 const _: () = assert!(CHUNK_BYTES >= 1 && CHUNK_BYTES <= ReadLen::MAX_RAW);
+
+/// Most separate runs of pages a chain may have grown the database over and not yet
+/// written, held while it is applied (32 bytes each). A sound chain holds none when it
+/// ends; past this many the restore no longer tells which pages were written
+/// ([FileFault::TooManyUnwrittenRuns]).
+const MAX_UNWRITTEN_RUNS: usize = 1024;
 
 /// What a restore does when an `AsOf` instant falls inside a compacted file
 /// ([PlanOutcome::AsOfInsideFile]).
@@ -280,6 +292,26 @@ pub enum FileFault {
     /// The chain ends in a database of zero pages.
     #[error("the restored database has no pages")]
     EmptyDatabase,
+    /// This file grew the database over a page that neither it nor a later file of
+    /// the chain holds. SQLite writes every page it grows into, so the replica is
+    /// missing it, and a restore would publish a zero page there.
+    #[error("grows the database over page {}, which neither it nor a later file holds", pgno.get())]
+    PageNotWritten {
+        /// The lowest such page.
+        pgno: PageNo,
+    },
+    /// The chain grew the database over more separate runs of pages it had not yet
+    /// written than a restore tracks ([MAX_UNWRITTEN_RUNS]), and did not cut
+    /// the database back below them, so whether later files wrote them is not known.
+    #[error(
+        "leaves more than {MAX_UNWRITTEN_RUNS} separate runs of pages it grew the database \
+         over unwritten, the first one not tracked at page {}",
+        pgno.get()
+    )]
+    TooManyUnwrittenRuns {
+        /// Where the lowest run that was dropped begins.
+        pgno: PageNo,
+    },
 }
 
 /// Why a restore failed. Nothing is published, except after a
@@ -578,6 +610,8 @@ struct Resume {
     applied: ContiguousChain,
     /// The last of them, which the next file must link to.
     last: Verified,
+    /// What they grew the database over and did not write.
+    unwritten: Unwritten,
     /// How many of them were never read ([`Applied::skipped`]).
     skipped: usize,
     /// The file that was gone.
@@ -878,6 +912,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
     let Resume {
         applied,
         last,
+        unwritten,
         skipped,
         missing,
         goal,
@@ -898,7 +933,7 @@ async fn attempt_tail<S: ObjectStore, K: DatabaseSink>(
     apply_chain(
         store,
         chain,
-        Some((done, skipped, last)),
+        Some((done, skipped, last, unwritten)),
         goal,
         sink,
         bytes_read,
@@ -991,14 +1026,18 @@ fn verify_end_state<K: DatabaseSink>(sink: &mut K, last: &Verified) -> Result<()
 async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     chain: ContiguousChain,
-    kept: Option<(usize, usize, Verified)>,
+    kept: Option<(usize, usize, Verified, Unwritten)>,
     goal: Goal,
     sink: &mut K,
     bytes_read: &mut u64,
 ) -> Result<Applied, Abort> {
-    let (done, skipped, mut last) = match kept {
+    // A start holds every page up to its commit, so it leaves nothing unwritten.
+    let (done, skipped, mut last, mut unwritten) = match kept {
         Some(kept) => kept,
-        None => start(store, &chain, goal.before, sink, bytes_read).await?,
+        None => {
+            let (done, skipped, last) = start(store, &chain, goal.before, sink, bytes_read).await?;
+            (done, skipped, last, Unwritten::default())
+        }
     };
     {
         let mut files = window::Lookahead::new(store, chain.files(), done);
@@ -1007,7 +1046,8 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
             let applied = index.checked_sub(1).and_then(|at| chain.files().get(at));
             let previous = applied.unwrap_or(chain.snapshot()).key;
             let held = (Some((previous, &last)), goal.before);
-            match apply_file(info, &mut *stream, held, sink, bytes_read).await {
+            let built = (&mut *sink, &mut unwritten);
+            match apply_file(info, &mut *stream, held, built, bytes_read).await {
                 Ok(verified) => last = verified,
                 // Nothing of the missing file reached the sink, which holds exactly the files
                 // before it; a file gone part-way leaves pages no file vouches for.
@@ -1018,6 +1058,7 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
                     return Err(Abort::Kept(Box::new(Resume {
                         applied,
                         last,
+                        unwritten,
                         skipped,
                         missing,
                         goal,
@@ -1029,6 +1070,7 @@ async fn apply_chain<S: ObjectStore, K: DatabaseSink>(
     }
     let key = chain.files().last().map_or(chain.snapshot().key, |f| f.key);
     not_empty(key, &last)?;
+    unwritten.judge()?;
     Ok(Applied {
         chain,
         last,
@@ -1062,7 +1104,8 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
     }
     let snapshot = chain.snapshot();
     let mut stream = window::stream(store, snapshot);
-    let base = apply_file(snapshot, &mut *stream, (None, before), sink, bytes_read).await?;
+    let built = (sink, &mut Unwritten::default());
+    let base = apply_file(snapshot, &mut *stream, (None, before), built, bytes_read).await?;
     Ok((1, 0, base))
 }
 
@@ -1163,18 +1206,21 @@ fn read_abort(key: FileKey, fault: ReadFault<Abort>) -> Abort {
     }
 }
 
-/// Applies one file, held to the file before it and to the instant of an `AsOf` target.
+/// Applies one file, held to the file before it and to the instant of an `AsOf` target, into
+/// the sink and the account of what the chain grew over and did not write.
 async fn apply_file<K: DatabaseSink>(
     info: &FileInfo,
     stream: &mut (dyn ReadStream + '_),
     held: (Previous<'_>, Option<Timestamp>),
-    sink: &mut K,
+    (sink, unwritten): (&mut K, &mut Unwritten),
     bytes_read: &mut u64,
 ) -> Result<Verified, Abort> {
     let key = info.key;
     let mut read = LtxRead::new(key, chunk_len());
     let applied = read
-        .read_verified_from(stream, |event| on_event(info, held, sink, event))
+        .read_verified_from(stream, |event| {
+            on_event(info, held, (&mut *sink, &mut *unwritten), event)
+        })
         .await;
     *bytes_read = bytes_read.saturating_add(read.bytes_read());
     let verified = applied.map_err(|fault| read_abort(key, fault))?;
@@ -1187,7 +1233,7 @@ async fn apply_file<K: DatabaseSink>(
 fn on_event<K: DatabaseSink>(
     info: &FileInfo,
     (previous, before): (Previous<'_>, Option<Timestamp>),
-    sink: &mut K,
+    (sink, unwritten): (&mut K, &mut Unwritten),
     event: Event<'_>,
 ) -> Result<(), Abort> {
     match event {
@@ -1195,9 +1241,14 @@ fn on_event<K: DatabaseSink>(
             let key = info.key;
             check_header(key, &header, previous)
                 .map_err(|fault| RestoreError::File { key, fault })?;
+            if let Some((_, previous)) = previous {
+                let grown_from = previous.header().pages();
+                unwritten.resize(grown_from, header.pages(), header.page_size(), key);
+            }
             Ok(StampedLater::check(info, &header, before)?)
         }
         Event::Page(page) => {
+            unwritten.write(page.pgno(), page.size());
             let written = sink.write_page(page);
             Ok(written.map_err(sink_fault(SinkOp::WritePage))?)
         }

@@ -16,7 +16,7 @@
 //! target is a refusal, never a quiet success. A directory with no `ltx/` folder,
 //! or none at all, is an empty replica to a restore, as Go's file replica lists it
 //! (it ends as [`Skip::NoLtxFolder`] or [`CliError::NoLtxFolder`], so the reason is
-//! named); `verify` and `files` still refuse it as a wrong path. `--dry-run` runs
+//! named); `verify` still refuses it as a wrong path. `--dry-run` runs
 //! the restore's own checks of the output read-only (`preflight`), lists and plans
 //! exactly as the restore does, and stops before the first write; as in Go
 //! (`cmd/litestream/restore.go:119-122`) it ignores `--if-replica-exists`, so an
@@ -41,13 +41,14 @@ use lsr_replica::local::{
     ClearError, CreateError, Existing, FileSink, IntegrityCheck, IntegrityFailure, PublishError,
     clear_journal_files, create_parents, preflight, remove_created,
 };
+use lsr_replica::{RESTORE_LISTING_BUDGET, retried_for_restore};
 use lsr_store_fs::FsStore;
 use lsr_store_s3::{ConfigError, CredentialError, S3Credentials};
 use thiserror::Error;
 
 use crate::args::{
-    Command, DatabasesArgs, FilesArgs, LtxArgs, LtxFrom, Replica, RestoreArgs, RestoreFrom,
-    TrustLocalArgs, UsageError, VerifyArgs,
+    Command, DatabasesArgs, LtxArgs, LtxFrom, Replica, RestoreArgs, RestoreFrom, TrustLocalArgs,
+    UsageError, VerifyArgs,
 };
 use crate::render;
 use crate::replica::{self, Remote};
@@ -271,17 +272,6 @@ pub enum Done {
         /// Whether to print JSON.
         json: bool,
     },
-    /// A replica was listed.
-    Files {
-        /// Every file.
-        inventory: Inventory,
-        /// For an S3 replica listed with `--created-at`, how many files had no stored
-        /// created-at time and show the object's `LastModified` instead (replicas from Go
-        /// v0.5.0 have no created-at times).
-        created_at_fallbacks: Option<u64>,
-        /// Whether to print JSON.
-        json: bool,
-    },
     /// `lsr trust-local` recorded a takeover, through this transaction (`None`: the replica is
     /// empty and nothing was recorded), in this meta directory.
     TrustedLocal {
@@ -502,7 +492,6 @@ pub fn exit_for_done(done: &Done) -> Exit {
         | Done::Databases { .. }
         | Done::Ltx { .. }
         | Done::TrustedLocal { .. }
-        | Done::Files { .. }
         | Done::DaemonHelp(_)
         | Done::Help
         | Done::Version
@@ -603,7 +592,6 @@ pub async fn run(command: Command) -> Result<Done, CliError> {
         Command::Databases(args) => databases_command(&args),
         Command::Ltx(args) => ltx_command(args).await,
         Command::Verify(args) => verify_command(args).await,
-        Command::Files(args) => files_command(args).await,
         Command::TrustLocal(args) => trust_local_command(args).await,
         Command::Daemon(args) => match lsr_sidecar::run(&args)? {
             lsr_sidecar::Outcome::Help(text) => Ok(Done::DaemonHelp(text)),
@@ -923,8 +911,14 @@ async fn restore_or_plan(
         ),
     };
     let finished = match (opened, dry_run) {
-        (Opened::Dir(store), false) => restore_on(&store, output, how).await,
-        (Opened::Dir(store), true) => plan_on(&store, output, how).await,
+        (Opened::Dir(store), false) => {
+            let store = retried_for_restore(store, RESTORE_LISTING_BUDGET);
+            restore_on(&store, output, how).await
+        }
+        (Opened::Dir(store), true) => {
+            let store = retried_for_restore(store, RESTORE_LISTING_BUDGET);
+            plan_on(&store, output, how).await
+        }
         (Opened::S3(store), false) => {
             let done = restore_on(&store, output, how).await;
             name_listing_timeout(done, &store, &opening.replica)
@@ -1261,41 +1255,6 @@ fn meta_dir_of(database: &Path) -> Result<PathBuf, CliError> {
         .ok_or_else(|| CliError::NoMetaDir {
             path: database.to_owned(),
         })
-}
-
-async fn files_command(args: FilesArgs) -> Result<Done, CliError> {
-    match open(&args.replica)? {
-        Opened::Dir(store) => Ok(Done::Files {
-            inventory: Inventory::load(&store).await?,
-            created_at_fallbacks: None,
-            json: args.json,
-        }),
-        Opened::S3(store) => files_on_s3(&store, args.json, args.resolved).await,
-    }
-}
-
-async fn files_on_s3<T: lsr_store_s3::Transport>(
-    store: &Remote<T>,
-    json: bool,
-    resolved: bool,
-) -> Result<Done, CliError> {
-    let inventory = Inventory::load(store).await?;
-    if !resolved {
-        return Ok(Done::Files {
-            inventory,
-            created_at_fallbacks: None,
-            json,
-        });
-    }
-    let inventory = inventory
-        .with_created_at(store)
-        .await
-        .map_err(InventoryError::Store)?;
-    Ok(Done::Files {
-        inventory,
-        created_at_fallbacks: Some(store.inner().created_at_stats().fell_back),
-        json,
-    })
 }
 
 #[cfg(test)]

@@ -42,7 +42,8 @@
 //! ([InputFault::PageSurvivesShrink]) and the inputs are left alone. The same
 //! goes for a regrow that skips a page above an earlier shrink and is held by
 //! no later input ([InputFault::PageNotRewritten]): a merge would show the
-//! base's copy where an in-order apply shows zeros.
+//! base's copy where an in-order apply has none, and a restore of that chain
+//! is refused too ([crate::FileFault::PageNotWritten]).
 //!
 //! The output level must be above every input's level
 //! ([InputsError::LevelNotAbove]), checked before any store call.
@@ -237,8 +238,8 @@ pub enum InputFault {
     },
     /// This input shrank the database below the page, a later input grew it
     /// back over the page, and no input after the shrink holds the page. An
-    /// in-order apply leaves it zero while a merge would leave whatever the
-    /// base held, and a zero page is never invented here.
+    /// in-order apply has no page to put there while a merge would leave
+    /// whatever the base held, and neither is invented here.
     #[error("page {} is regrown over without being rewritten", pgno.get())]
     PageNotRewritten {
         /// The first such page.
@@ -789,11 +790,15 @@ impl Merge {
 }
 
 /// The first page in `lo..hi` past the end of `shortest` (the smallest
-/// database among the inputs) that a file can hold: never the lock page.
+/// database among the inputs) that a file can hold.
 fn first_unrewritten(lo: u32, hi: u32, shortest: DbPages, size: PageSize) -> Option<PageNo> {
-    let past = shortest.get().saturating_add(1);
-    let pgno = PageNo::new(lo.max(past), size)
-        .or_else(|| PageNo::new(lo.max(past).saturating_add(1), size))?;
+    first_holdable(lo.max(shortest.get().saturating_add(1)), hi, size)
+}
+
+/// The first page in `lo..hi` (hi excluded) that a file can hold: never page 0 or the
+/// lock page, so no rule about missing pages reports them.
+pub(crate) fn first_holdable(lo: u32, hi: u32, size: PageSize) -> Option<PageNo> {
+    let pgno = PageNo::new(lo, size).or_else(|| PageNo::new(lo.saturating_add(1), size))?;
     (pgno.get() < hi).then_some(pgno)
 }
 

@@ -66,7 +66,6 @@ test before cargo-mutants' timeout. No survivor revealed a bug.
 
 | Where | Mutation | Resolution |
 | --- | --- | --- |
-| `index/lookup.rs` `check_page` (6 mutants) | its guards and its `pgno > commit` comparison | Gone. `check_page` restated `PageSequence::push`'s first two checks (above the commit, then the lock page) for an entry `decode_frame` is handed; index entries come from an index already checked against the header, so no test reached the copy. Both now call `PageSequence::fits`, which the streaming decoder's tests pin. |
 | `page.rs` `DbPages::get` (2 mutants) | returns `0` or `1` | Caught: `a_database_holds_the_pages_up_to_its_length` now reads the length back. lsr-core and lsr-sqlite read it, but this crate's tests did not. |
 
 ## core

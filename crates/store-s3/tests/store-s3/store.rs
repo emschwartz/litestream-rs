@@ -21,9 +21,7 @@ mod cases {
         Upload,
     };
     use lsr_ltx::Timestamp;
-    use lsr_store_s3::{
-        FakeS3, Fault, FaultTransport, ListStats, S3Store, Shape, WriteStats, object_key,
-    };
+    use lsr_store_s3::{FakeS3, Fault, FaultTransport, S3Store, Shape, WriteStats, object_key};
 
     lsr_core::conformance_suite!(FakeHarness::new);
 
@@ -87,7 +85,6 @@ mod cases {
         assert_eq!(page.files.len(), 3);
         assert_eq!(count(&h.wire, Shape::Head), before);
         assert!(page.files.iter().all(|f| f.created_at().is_none()));
-        assert_eq!(h.store.created_at_stats(), ListStats::default());
     }
 
     #[test]
@@ -312,7 +309,6 @@ mod cases {
             block_on(h.store.created_at(&file)),
             Err(StoreError::NotFound { key: k })
         );
-        assert_eq!(h.store.created_at_stats().vanished, 1);
     }
 
     /// A batch delete the store refuses for one key (object lock, a deny on
@@ -353,7 +349,6 @@ mod cases {
             panic!("a listed file carries LastModified: {file:?}");
         };
         assert_eq!(created_at.at(), listed);
-        assert_eq!(h.store.created_at_stats().fell_back, 1);
     }
 
     #[test]

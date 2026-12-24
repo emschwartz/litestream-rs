@@ -43,7 +43,7 @@ fn a_file_compacted_away_while_the_snapshot_downloads_keeps_the_snapshot() {
     let store = compacting_during_the_snapshot(four_file_replica());
     let (result, sink, notes) = run_noting(&store, RestoreTarget::Latest);
     let restored = result.unwrap();
-    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 0, 7]);
+    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 6, 7]);
     assert_eq!(store.reads_of(key(9, 1, 1)), 1);
     assert_eq!(sink.calls(SinkOp::Reset), 0);
     assert_eq!((restored.reached(), restored.attempts()), (txid(4), 2));
@@ -97,7 +97,7 @@ fn files_after_the_kept_part_gone_under_a_newer_snapshot_start_over_on_that_list
     let store = wrap(four_file_replica());
     let (result, sink, notes) = run_noting(&store, RestoreTarget::Latest);
     assert_eq!(result.unwrap().reached(), txid(4));
-    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 0, 7]);
+    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 6, 7]);
     assert_eq!(sink.calls(SinkOp::Reset), 1);
     let [tail, no_tail] = notes.as_slice() else {
         panic!("{notes:?}");

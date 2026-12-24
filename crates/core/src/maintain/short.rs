@@ -77,7 +77,8 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 use super::retain::short_level_zero;
 use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
-    created_after, is_snapshot_start, next_window, plan_level, snapshot_step, soonest,
+    created_after, is_snapshot_start, next_window, plan_level, snapshot_closed, snapshot_step,
+    soonest,
 };
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
@@ -110,8 +111,8 @@ pub(crate) enum Gate {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Remembered {
     newest: BTreeMap<Level, FileInfo>,
-    /// The newest snapshot that starts a history: whether its window is still open is read
-    /// from its time, as a level's is from its newest file's.
+    /// The newest snapshot that starts a history: whether its window is still open is judged
+    /// from it ([`snapshot_closed`]).
     snapshot: Option<FileInfo>,
     cover: Option<TxidRange>,
     /// The first level-0 transaction the last listing showed: while it stays the same (a file the
@@ -411,12 +412,20 @@ impl Remembered {
         !matches!((frontier, dest), (Some(source), Some(dest)) if source <= dest)
     }
 
-    /// When the snapshot's window opens, if the current one is closed.
-    fn snapshot_closed_until(&self, config: &Maintenance, now: Timestamp) -> Option<Timestamp> {
+    /// When the snapshot can next be due, if it is not now: when its next window opens, if the
+    /// current one is closed, or after its wait, if a try failed. No listing is needed to learn
+    /// either. With no snapshot known no window is closed: the planner writes one in any.
+    fn snapshot_closed_until(
+        &self,
+        config: &Maintenance,
+        state: &MaintainState,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
         let (start, next) = next_window(now, config.snapshot_interval());
         self.snapshot
-            .is_some_and(|info| created_after(&info, start))
+            .is_some_and(|newest| snapshot_closed(state, &newest, start))
             .then_some(next)
+            .or_else(|| state.backing_off_until(Level::SNAPSHOT, now))
     }
 
     /// Whether the last whole listing found a file at a level above the configured top. A short
@@ -453,7 +462,7 @@ impl Remembered {
             })
         };
         Plan {
-            snapshot: self.snapshot_closed_until(config, now).is_none(),
+            snapshot: self.snapshot_closed_until(config, state, now).is_none(),
             retention: matches!(
                 (config.retention(), config.l0_retention()),
                 (RetentionMode::Enforce, super::L0Retention::After(_))
@@ -499,7 +508,7 @@ impl Remembered {
             check(2),
             self.retention_wake,
             self.full_by,
-            self.snapshot_closed_until(config, now),
+            self.snapshot_closed_until(config, state, now),
         ]
         .into_iter()
         .flatten()

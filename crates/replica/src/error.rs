@@ -160,6 +160,9 @@ pub enum RestoreError {
         /// What the file system said.
         kind: io::ErrorKind,
     },
+    /// [`crate::Cancel::cancel`] was called while the restore ran: nothing was published.
+    #[error("the restore was cancelled")]
+    Cancelled,
 }
 
 /// Why [`crate::trust_local`] recorded nothing.

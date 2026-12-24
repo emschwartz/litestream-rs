@@ -25,7 +25,7 @@ use crate::config::{
 use crate::duration::GoDuration;
 use crate::error::{KeyPath, ProblemKind, WarningKind};
 use crate::expand::{Env, clean, expand_path};
-use crate::walk::{Fields, Listed, Walk};
+use crate::walk::{Fields, Listed, Value, Walk};
 
 const MIN_HEARTBEAT: GoDuration = GoDuration::from_secs(60);
 
@@ -74,6 +74,7 @@ pub(crate) fn build(top: &Fields, env: &dyn Env, walk: &mut Walk) -> GoConfig {
         shutdown_sync_timeout: top
             .duration("shutdown-sync-timeout", walk)
             .unwrap_or(defaults::SHUTDOWN_SYNC_TIMEOUT),
+        shutdown_timeout: shutdown_timeout(top, walk),
         validation_interval: top
             .map("validation", walk)
             .and_then(|v| v.duration("interval", walk)),
@@ -81,6 +82,28 @@ pub(crate) fn build(top: &Fields, env: &dyn Env, walk: &mut Walk) -> GoConfig {
         dbs: dbs.into_iter().map(|(_, _, db)| db).collect(),
         rust,
     }
+}
+
+/// `shutdown-timeout`, which Go reads leniently: anything but a positive duration string is
+/// warned about and the default used (`main.go:794-803`).
+fn shutdown_timeout(top: &Fields, walk: &mut Walk) -> GoDuration {
+    let used = defaults::SHUTDOWN_TIMEOUT;
+    let Some(field) = top.get("shutdown-timeout") else {
+        return used;
+    };
+    if matches!(field.value, Value::Null) {
+        return used;
+    }
+    let given = if let Value::Str(text) = &field.value {
+        GoDuration::parse(text).ok()
+    } else {
+        None
+    };
+    given.filter(|d| d.nanos() > 0).unwrap_or_else(|| {
+        let kind = WarningKind::UnusableShutdownTimeout { used };
+        walk.warn(top.path.key("shutdown-timeout"), Some(field.line), kind);
+        used
+    })
 }
 
 fn positive(fields: &Fields, name: &'static str, walk: &mut Walk) {

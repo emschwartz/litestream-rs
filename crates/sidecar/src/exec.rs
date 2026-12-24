@@ -40,7 +40,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 /// What wakes the daemon's main thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
-    /// The first SIGINT, SIGTERM or SIGHUP.
+    /// The first SIGINT or SIGTERM.
     Signal(i32),
     /// The `-exec` child exited (or could not be started).
     ChildExited,

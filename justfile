@@ -389,7 +389,7 @@ compat-regen *args:
 # for x86_64-unknown-linux-musl, where the address sanitizer cannot link and nightly has no std.
 fuzz_triple := "$(rustc +nightly -vV | sed -n 's/^host: //p')"
 
-# Run one fuzz target (decode, flip, index, plan, plan_contract, plan_lazy, key, wal) for N seconds;
+# Run one fuzz target (decode, flip, plan, plan_contract, plan_lazy, key, wal) for N seconds;
 # new inputs join fuzz/corpus.
 fuzz target seconds:
     cargo +nightly fuzz run {{target}} --fuzz-dir fuzz --target "{{fuzz_triple}}" -- -max_total_time={{seconds}} -max_len=32768 -rss_limit_mb=2048 -print_final_stats=1

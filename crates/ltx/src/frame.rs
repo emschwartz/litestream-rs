@@ -26,9 +26,10 @@
 //!   wrote correct ones, so a mismatch is corruption.
 //! - Every LZ4 block, compressed in either encoding, must end in a token that
 //!   holds only literals and whose match-length nibble is zero
-//!   ([`FrameError::BlockEnd`]). No decoder reads that nibble, but every
-//!   compressor this crate reads (Go's `pierrec/lz4`, `lz4_flex`) writes zero,
-//!   so a nonzero nibble is corruption the page bytes would never show.
+//!   ([`FrameError::BlockEnd`]). Go's `pierrec/lz4` decoder refuses any other
+//!   block and `lz4_flex` ignores the nibble, so without this check lsr would
+//!   accept, and upload as it is, a file no Go release can restore. Every
+//!   compressor this crate reads writes zero.
 //!
 //! What remains is aliasing: an LZ4 block is one of many encodings of its page,
 //! and a changed offset or match length can copy equal bytes from elsewhere
@@ -52,9 +53,6 @@ use crate::xxh32::xxh32;
 
 /// Bytes in a page header.
 pub(crate) const PAGE_HEADER_LEN: usize = 6;
-/// The smallest possible frame: a page header, a length and a one-byte block.
-#[cfg(any(test, feature = "testing"))]
-pub(crate) const MIN_FRAME_LEN: usize = PAGE_HEADER_LEN + 4 + 1;
 
 const FLAG_SIZE_PREFIX: u16 = 1;
 const LZ4_MAGIC: [u8; 4] = 0x184d_2204_u32.to_le_bytes();
@@ -101,9 +99,6 @@ pub enum FrameError {
     /// The page header names page zero with a flag set.
     #[error("page header names page 0")]
     ZeroPageNumber,
-    /// A lone frame turned out to be the end-of-pages marker.
-    #[error("frame is the end-of-pages marker, not a page")]
-    EndMarker,
     /// A block length is zero or larger than the page allows.
     #[error("LZ4 block of {len} bytes, at most {max} allowed")]
     BlockLen {
@@ -543,6 +538,10 @@ mod tests {
     fn frame_limit_is_enforced_mid_frame_and_exactly_at_the_limit() {
         let size = PageSize::new(PS).unwrap();
         let max = max_frame_len(size);
+        // Page header 6, descriptor 15 (magic, FLG, BD, content size, checksum),
+        // block size 4, the LZ4 bound, block checksum 4, end mark 4 and content
+        // checksum 4. The tolerant reader refuses anything longer.
+        assert_eq!(max, 37 + get_maximum_output_size(512));
         let mut parser = FrameParser::new(size);
         let mut page_header = 1_u32.to_be_bytes().to_vec();
         page_header.extend_from_slice(&[0, 0]);

@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Cursor;
 
-use lsr_ltx::{DbChecksum, Encoder, Event, INDEX_TAIL_LEN, PageIndex, ReadDecoder, decode_frame};
+use lsr_ltx::{DbChecksum, Encoder, Event, ReadDecoder};
 
 use crate::common::{Decoded, decode, decode_chunked, expect, fixtures, sha256_hex};
 
@@ -123,31 +123,6 @@ fn read_decoder_matches_the_push_decoder() {
         }
         assert_eq!(reader.finish().unwrap(), whole.verified);
         assert_eq!(pages, whole.pages);
-    }
-}
-
-#[test]
-fn page_index_reads_every_page_out_of_order() {
-    for (_, path) in fixtures() {
-        let bytes = fs::read(&path).unwrap();
-        let whole = decode(&bytes).unwrap();
-        let tail: &[u8; INDEX_TAIL_LEN] = bytes[bytes.len() - INDEX_TAIL_LEN..].try_into().unwrap();
-        let region_len = usize::try_from(PageIndex::region_len(tail)).unwrap();
-        let region_end = bytes.len() - lsr_ltx::TRAILER_LEN;
-        let index =
-            PageIndex::decode(&bytes[region_end - region_len..region_end], &whole.header).unwrap();
-        assert_eq!(index.entries().len(), whole.pages.len());
-        let mut out = Vec::new();
-        for (entry, (pgno, data)) in index.entries().iter().zip(&whole.pages).rev() {
-            assert_eq!(index.get(entry.pgno()), Some(entry));
-            let start = usize::try_from(entry.offset()).unwrap();
-            let end = start + usize::try_from(entry.size()).unwrap();
-            assert_eq!(
-                decode_frame(&bytes[start..end], &whole.header, entry, &mut out).unwrap(),
-                entry.pgno()
-            );
-            assert_eq!((entry.pgno().get(), &out), (*pgno, data));
-        }
     }
 }
 

@@ -15,11 +15,10 @@ Put the database, its WAL and the working folder (`.<name>-litestream` beside th
 | `lsr replicate` | Replicates every database in the config, or one database to one replica URL, until a signal |
 | `lsr restore` | Rebuilds a database from a replica |
 | `lsr verify` | Checks a replica for damage and gaps without restoring |
-| `lsr files` | Lists a replica's files with sizes and times |
 | `lsr trust-local` | Tells a stopped replicator that the local database is the right one |
 | `lsr config check` | Reads a config as a start would and prints every refusal and warning; the file is an argument or `-config` |
 | `lsr version` | Prints Go's version line: the commit it was built from as `(development build <commit>)`, or the `LSR_VERSION` the build set |
-| `lsr databases`, `lsr ltx`, `lsr wal` | Go's listing commands |
+| `lsr databases`, `lsr ltx`, `lsr wal` | Go's listing commands: the config's databases, and a replica's files with sizes and times |
 
 Flags go after the command: `lsr -config f replicate` is a usage error. As in Go, the flags of `replicate` and `restore` come before the database path and the replica URL.
 
@@ -88,9 +87,31 @@ On AWS the keys need the policy in Litestream's S3 guide. Two more actions are o
 lsr replicate -config litestream.yml -exec "myapp --port 8080"
 ```
 
-`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under `-exec` the default `if-replication-stops` is `hold-start`, so the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; with no backup yet it starts normally, and when a restore fails the command is not started and `lsr` exits 1.
+`lsr` starts the command once every database is ready, forwards signals to it, and exits when it exits, after a final sync. Under `-exec` the default `if-replication-stops` is `hold-start`, so the command is not started when a replicator stops at start or the store refuses its credentials. Add `-restore-if-db-not-exists` to restore a missing database from the replica first; every database is restored before any replicates, with no backup yet one starts normally, and when a restore fails the command is not started and `lsr` exits 1.
 
 `-exec` is not required: other processes can write to the database while `lsr` runs beside them. Without `-exec`, an unset `if-replication-stops` defaults to `report` so a sidecar restart cannot lock out a live application's writes ([decisions/D744.md](decisions/D744.md)). Set `if-replication-stops: hold-start` explicitly to hold writes in that mode too, where "held" means a write fails with SQLite's "database is locked" ([how-it-works.md](how-it-works.md)).
+
+## Stopping, and `-once`
+
+SIGINT or SIGTERM stops `lsr`. Every database syncs and uploads what is committed, all at once, for up to `shutdown-sync-timeout` (30 seconds by default).
+
+- The whole shutdown gets the longer of `shutdown-timeout` (30 seconds by default) and `shutdown-sync-timeout`. Under `-exec` the signal goes to the command first and its stop comes out of the same time, so set `shutdown-timeout` above what your application takes to stop.
+- A second signal kills the command and gives up on the uploads.
+- A stop uploads what was committed when it began. Commits made while it uploads wait for the next start.
+- A signal while a database is still being restored at start cancels the restore, removes what it made, and ends the run with exit 1, before anything replicates.
+- `shutdown-sync-timeout: 0` makes the final sync one try instead of a time: it gives up once a database is degraded, which is after eight failures in a row, or at once for a failure that waiting will not fix.
+- SIGHUP is not caught, as in Go. It ends the process with no final sync, unless it is ignored (`nohup`).
+
+`-once` replicates what is there and exits. It has no deadline, so the first upload of a large database takes as long as it takes. Each database gives up once it is degraded, and the exit code is 1 if any did or if a database does not exist. A signal starts the shutdown above.
+
+How long that takes against a store that does not work, at the default `sync-interval`:
+
+- A store that fails requests at once: about two minutes. The waits double from `sync-interval`, each at most five minutes, so a long interval makes it at most 35 minutes of waiting.
+- A store that throttles and names a wait: at most 35 minutes of waiting, as no wait is longer than five.
+- A store that stops answering: about ten minutes, as a request ends after 60 seconds without progress. A large file sent in parts can take about an hour, as each part is tried eight times too.
+- A file replica on a hung mount: until a signal.
+
+A run also does not end while the application writes WAL faster than `lsr` can read it (64 MiB to a step).
 
 ## Restore
 
@@ -108,7 +129,7 @@ The first form is Go's and reads a bare URL as AWS S3. The second restores the r
 - `--integrity-check quick` or `full` runs SQLite's check on the result before it is put in place. The default is `none`, as Go's. We recommend `quick` for any restore you mean to run the application on: file checksums cannot tell when pages from two writers were mixed, and `quick` catches the broken b-trees that result ([#346](https://github.com/emschwartz/litestream-rs/issues/346)). `full` adds index-against-table checks. Neither detects a restore that returned an older valid state. Measured on a warm database, `quick` costs about 5.8 s per GB and `full` 12.6 s per GB, against about 10 s per GB to restore from Tigris, so `quick` adds roughly 60%. `-restore-if-db-not-exists` on `replicate` runs no check ([decisions/D323.md](decisions/D323.md)).
 - A restore of a database the config names records, in that database's working folder, that it came from the replica, so a replicator started on it afterwards does not stop with `other_writer`. A restore to any other path leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
-`lsr verify --replica <url or dir>` reads and checks every file and reports what is restorable. `lsr files --replica <url or dir>` lists them.
+`lsr verify --replica <url or dir>` reads and checks every file and reports what is restorable. `lsr ltx -level all <replica URL or database path>` lists them, as Go's `litestream ltx` does; a directory replica is `file:///its/absolute/path`.
 
 ## Log lines
 
@@ -126,7 +147,7 @@ Logs go to standard output, as Go's do, in Go's `slog` text format, `time=... le
 | `writes blocked` with `held_by=refused_at_start` | The store refused a request the start needs (credentials, or a permission such as listing the bucket). Writes stay held until it accepts |
 | `replicate refused: the replica holds transactions up to ...`, then `replication stopped` with `cause=OtherWriter` | The bucket holds files this database cannot account for. See "When it stops" |
 | `database drained` with `txid=` | At shutdown, everything committed reached the replica |
-| `database not drained: deadline reached, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default) with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it could not be counted |
+| `database not drained, the replica lacks every commit after last_replicated_txid` | Shutdown ran out of time (`shutdown-sync-timeout`, 30 seconds by default), or `-once` or a zero timeout gave up at a failure, with changes not uploaded. A restore lacks every commit after `last_replicated_txid` (`none`: no transaction of this database was confirmed on the replica) until the next start uploads them; `unsynced_wal_bytes` and `staged_not_uploaded` say how much, counted high, or `unknown` when it was not or could not be counted |
 | `litestream shut down` with `clean=true` or `false` | The last line |
 
 ## Exit codes
@@ -139,7 +160,7 @@ Go's commands (`replicate`, `restore`, `databases`, `ltx`, `wal`) exit as Go doe
 | 1 | Any failure. Under `-exec` that includes a child that failed, whatever its own code; the child's code is in the log |
 | 4 | `replicate -exec` only: replication stopped, so the application was stopped or never started |
 
-`lsr`'s own commands (`verify`, `files`, `trust-local`, `config check`) use a code per kind of failure:
+`lsr`'s own commands (`verify`, `trust-local`, `config check`) use a code per kind of failure:
 
 | Code | Meaning |
 |---|---|

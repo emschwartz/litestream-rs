@@ -1,0 +1,16 @@
+diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
+index 655218cec..9e974031d 100644
+--- a/crates/core/src/actor/sync.rs
++++ b/crates/core/src/actor/sync.rs
+@@ -54,7 +54,10 @@ impl Actor {
+         // Whatever this step staged: the pages are of the proof's transaction, and are handed
+         // over once the replica holds it (`Live::take`). Waiting for a step that stages nothing
+         // would never read them under a writer that commits during every upload.
+-        if wants_live && let Some(proof) = &proof {
++        if wants_live
++            && let Some(proof) = &proof
++            && Some(proof.position().txid()) == self.engine.reach.confirmed()
++        {
+             match read_live(proof, env.wal, env.db) {
+                 Ok(live) => self.kept.live = Live::Read(live),
+                 Err(fault) => return Some(self.fault(Task::Sync, fault, now)),

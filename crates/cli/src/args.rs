@@ -3,7 +3,7 @@
 //! `restore`, `databases` and `ltx` read Go's flag grammar (`restore.rs`, `inspect.rs`,
 //! `lsr-sidecar`'s `goflag`), and each lists its flags for the help text in a table beside
 //! the table of flags it defines; a test holds the two together. `lsr`'s own commands
-//! (`verify`, `files`, `trust-local`, `config check`) are read by clap, built from
+//! (`verify`, `trust-local`, `config check`) are read by clap, built from
 //! the [`Command`](clap::Command)s below; the help text lists their flags from the
 //! same definitions, so it cannot document a flag the parser does not know. A
 //! flag takes its value as the next argument (`--replica dir`); a value that
@@ -53,8 +53,6 @@ pub enum CommandName {
     Wal,
     /// `lsr verify`.
     Verify,
-    /// `lsr files`.
-    Files,
     /// `lsr trust-local <db>`.
     TrustLocal,
     /// `lsr replicate`.
@@ -67,13 +65,12 @@ pub enum CommandName {
 
 impl CommandName {
     /// Every command, in help order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Restore,
         Self::Databases,
         Self::Ltx,
         Self::Wal,
         Self::Verify,
-        Self::Files,
         Self::TrustLocal,
         Self::Replicate,
         Self::Config,
@@ -88,7 +85,6 @@ impl CommandName {
             Self::Ltx => "ltx",
             Self::Wal => "wal",
             Self::Verify => "verify",
-            Self::Files => "files",
             Self::TrustLocal => "trust-local",
             Self::Replicate => "replicate",
             Self::Config => "config",
@@ -107,12 +103,7 @@ impl CommandName {
             Self::Restore => Some("[DB_PATH | REPLICA_URL]"),
             Self::Ltx | Self::Wal => Some("<DB_PATH | REPLICA_URL>"),
             Self::TrustLocal => Some("<db>"),
-            Self::Databases
-            | Self::Verify
-            | Self::Files
-            | Self::Replicate
-            | Self::Config
-            | Self::Version => None,
+            Self::Databases | Self::Verify | Self::Replicate | Self::Config | Self::Version => None,
         }
     }
 
@@ -127,7 +118,6 @@ impl CommandName {
             | Self::Ltx
             | Self::Wal
             | Self::Verify
-            | Self::Files
             | Self::TrustLocal
             | Self::Version => None,
         }
@@ -145,7 +135,6 @@ impl CommandName {
             }
             Self::Wal => "Go's deprecated name for ltx: warns, then does the same",
             Self::Verify => "check a replica for damage and gaps without restoring",
-            Self::Files => "list every file of a replica with its size and stored time",
             Self::TrustLocal => {
                 "trust the local database <db> over what the replica holds now, after a replicator refused replica files this database has no record of writing: records a takeover through the replica's newest transaction in <db>'s meta directory, so the next start replicates above them. If the replica is the right one, run lsr restore instead"
             }
@@ -161,7 +150,7 @@ impl CommandName {
 /// Every word `lsr` takes first, for the error that names them; a test holds it to
 /// [`CommandName::ALL`].
 const COMMAND_WORDS: &str =
-    "replicate, restore, databases, ltx, wal, config, verify, files, trust-local, version";
+    "replicate, restore, databases, ltx, wal, config, verify, trust-local, version";
 
 /// One flag of a command's help text.
 #[derive(Debug)]
@@ -219,8 +208,6 @@ pub enum Command {
     Ltx(LtxArgs),
     /// Check a replica.
     Verify(VerifyArgs),
-    /// List a replica's files.
-    Files(FilesArgs),
     /// Trust the local database over the replica: record a takeover.
     TrustLocal(TrustLocalArgs),
     /// Go's `replicate` daemon: the arguments after `replicate`, read by `lsr-sidecar`.
@@ -270,17 +257,6 @@ pub struct VerifyArgs {
     pub json: bool,
 }
 
-/// `lsr files`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct FilesArgs {
-    /// The replica.
-    pub replica: Replica,
-    /// JSON instead of text.
-    pub json: bool,
-    /// Read every file's stored time instead of printing the listed one.
-    pub resolved: bool,
-}
-
 /// Why the command line is not a command.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum UsageError {
@@ -296,6 +272,11 @@ pub enum UsageError {
         /// What was typed.
         name: String,
     },
+    /// `lsr files`, which was removed for `ltx` (`docs/decisions/D767.md`).
+    #[error(
+        "lsr files was removed: use lsr ltx -level all <DB_PATH | REPLICA_URL> (a directory replica is file:///its/absolute/path)"
+    )]
+    FilesRemoved,
     /// A flag before the command: `lsr -config c.yml replicate`.
     #[error(
         "flags go after the command, not before it: {flag:?} came first; write lsr <command> [flags], where <command> is one of {COMMAND_WORDS}"
@@ -423,6 +404,9 @@ pub enum UsageError {
     /// More than one positional argument.
     #[error("too many arguments")]
     GoTooManyArguments,
+    /// `restore` with a `-follow-lock-timeout` of zero or less.
+    #[error("-follow-lock-timeout must be positive")]
+    GoFollowLockTimeout,
     /// A positional argument and `--replica`.
     #[error("give a DB_PATH or REPLICA_URL, or --replica, not both")]
     ReplicaAndPositional,
@@ -537,14 +521,6 @@ fn own_command(command: CommandName) -> Option<clap::Command> {
                 ))
                 .arg(switch("json", "print one JSON object instead of text")),
         ),
-        CommandName::Files => Some(
-            replica_flags(base)
-                .arg(switch(
-                    "created-at",
-                    "s3 only: read each file's stored time with one HEAD per file (default: the listed times, no HEADs)",
-                ))
-                .arg(switch("json", "print one JSON object instead of text")),
-        ),
         CommandName::TrustLocal => Some(replica_flags(base).arg(value_flag(
             "meta-dir",
             "<dir>",
@@ -562,7 +538,7 @@ pub fn help_flags(command: CommandName) -> Vec<HelpFlag> {
             CommandName::Ltx | CommandName::Wal => inspect::LTX_HELP,
             CommandName::Version => inspect::VERSION_HELP,
             CommandName::Replicate | CommandName::Config => &[],
-            CommandName::Verify | CommandName::Files | CommandName::TrustLocal => &[],
+            CommandName::Verify | CommandName::TrustLocal => &[],
         };
         return rows.iter().map(FlagRow::help_flag).collect();
     };
@@ -580,14 +556,13 @@ pub fn help_flags(command: CommandName) -> Vec<HelpFlag> {
 }
 
 /// The names of `lsr`'s own flags, to give a clap error the `&'static str` a [`UsageError`] holds.
-const OWN_FLAGS: [&str; 8] = [
+const OWN_FLAGS: [&str; 7] = [
     "--replica",
     "--endpoint",
     "--region",
     "--force-path-style",
     "--meta-dir",
     "--depth",
-    "--created-at",
     "--json",
 ];
 
@@ -746,6 +721,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
     match first.as_str() {
         "-h" | "--help" | "help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
+        "files" => return Err(UsageError::FilesRemoved),
         _ => {}
     }
     let Some(command) = CommandName::from_word(first) else {
@@ -765,16 +741,14 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         CommandName::Ltx | CommandName::Wal => {
             Ok(inspect::parse_ltx(rest, command == CommandName::Wal)?.command(Command::Ltx))
         }
-        CommandName::Verify | CommandName::Files | CommandName::TrustLocal => {
-            parse_own(command, rest)
-        }
+        CommandName::Verify | CommandName::TrustLocal => parse_own(command, rest),
         CommandName::Version => Ok(inspect::parse_version(rest)?.command(Command::VersionLine)),
         CommandName::Replicate => Ok(Command::Daemon(rest.to_vec())),
         CommandName::Config => parse_config(rest),
     }
 }
 
-/// `verify`, `files` and `trust-local <db>`: read by clap. `trust-local` takes the database path
+/// `verify` and `trust-local <db>`: read by clap. `trust-local` takes the database path
 /// first, then its flags.
 fn parse_own(command: CommandName, rest: &[String]) -> Result<Command, UsageError> {
     let (database, flags) = match (command, rest.split_first()) {
@@ -798,22 +772,6 @@ fn parse_own(command: CommandName, rest: &[String]) -> Result<Command, UsageErro
             depth: depth_of(&matches)?,
             json,
         }),
-        CommandName::Files => {
-            let replica = replica_of_matches(&matches)?;
-            let resolved = matches.get_flag("created-at");
-            // A directory lists the times it has and there is nothing to read one by one, so
-            // the flag would change nothing there: refused, as the S3 flags are.
-            if resolved && matches!(replica, Replica::Dir(_)) {
-                return Err(UsageError::S3FlagForDirectory {
-                    flag: "--created-at",
-                });
-            }
-            Command::Files(FilesArgs {
-                replica,
-                json,
-                resolved,
-            })
-        }
         CommandName::TrustLocal => Command::TrustLocal(TrustLocalArgs {
             database,
             replica: replica_of_matches(&matches)?,

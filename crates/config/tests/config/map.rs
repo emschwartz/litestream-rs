@@ -286,6 +286,30 @@ fn shutdown_sync_timeout_is_the_drain_grace_and_the_shared_deadline() {
     );
 }
 
+/// Go's `TestShutdownTimeoutConfig`: anything but a positive duration string leaves the 30 s
+/// default.
+#[test]
+fn shutdown_timeout_is_read_as_go_reads_it() {
+    for (value, secs) in [
+        ("", 30),
+        ("null", 30),
+        ("0s", 30),
+        ("-1s", 30),
+        ("invalid", 30),
+        ("42", 30),
+        ("true", 30),
+        ("[1s]", 30),
+        ("2m", 120),
+    ] {
+        let plan = planned(&format!("shutdown-timeout: {value}\n{}", db_with("")));
+        assert_eq!(
+            plan.shutdown_timeout(),
+            Duration::from_secs(secs),
+            "{value}"
+        );
+    }
+}
+
 /// Go's `validation.interval` is the scheduled verify's interval for every database; at zero
 /// or less Go starts no validation monitor (`store.go:268`), and neither does litestream-rs. The
 /// replica-level `validation-interval` Go parses and never reads, so it changes nothing.
