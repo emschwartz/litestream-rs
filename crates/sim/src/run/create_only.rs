@@ -358,7 +358,7 @@ impl Runner {
     pub(super) fn refuse_create_only(&mut self) {
         self.w.remote_raw.refuse_create_only();
         self.w.no_create_only = true;
-        self.expect(StopCause::ConditionalWritesUnsupported);
+        self.expect(DegradedCause::ConditionalWritesUnsupported);
         self.report.reach.bump("remote.no_create_only");
     }
 

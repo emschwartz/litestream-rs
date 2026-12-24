@@ -53,7 +53,7 @@ fn one_damaged_below_the_tip() -> (Runner, FileKey, FileKey) {
 #[test]
 fn a_refused_merge_input_must_be_the_damaged_object() {
     let (mut runner, damaged, sound) = one_damaged_below_the_tip();
-    assert!(runner.stop_expected(StopCause::RemoteCorrupt));
+    assert!(runner.cause_expected(DegradedCause::RemoteCorrupt));
     runner.job_reads.insert(damaged);
     runner.note_job_damage();
     runner.corrupt_input = Some(damaged);
