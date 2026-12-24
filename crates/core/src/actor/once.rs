@@ -139,7 +139,9 @@ impl Actor {
         };
         self.kept.tasks.get_mut(Task::Sync).succeed();
         let stamp = self.stamp(env.clock.wall());
-        let written = write_snapshot(&proof, &mut *env.wal, &mut *env.db, env.remote, stamp).await;
+        let confirmed = self.engine.reach.confirmed();
+        let (wal, db) = (&mut *env.wal, &mut *env.db);
+        let written = write_snapshot(&proof, wal, db, env.remote, stamp, confirmed).await;
         Some(match written {
             Ok(info) => {
                 self.kept.final_snapshot = FinalSnapshot::Written(info);

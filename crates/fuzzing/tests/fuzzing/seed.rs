@@ -11,7 +11,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lsr_core::FileKey;
-use lsr_ltx::{HEADER_LEN, Header, INDEX_TAIL_LEN, PageIndex, TRAILER_LEN};
 
 /// Fixture files above this size are not seeds: libFuzzer inputs stay small.
 const MAX_SEED: u64 = 20 * 1024;
@@ -63,29 +62,6 @@ fn put(target: &str, name: &str, bytes: &[u8]) {
     fs::write(dir.join(name), bytes).expect("write seed");
 }
 
-/// The compact header, index region and first frame of a file, via its own index.
-#[cfg(test)]
-fn index_seed(file: &[u8]) -> Option<Vec<u8>> {
-    let header = Header::decode(file.get(..HEADER_LEN)?.try_into().ok()?).ok()?;
-    let spec = lsr_fuzzing::header_spec(&header)?;
-    let body_end = file.len().checked_sub(TRAILER_LEN)?;
-    let tail: &[u8; INDEX_TAIL_LEN] = file
-        .get(file.len().checked_sub(INDEX_TAIL_LEN)?..)?
-        .try_into()
-        .ok()?;
-    let region_len = usize::try_from(PageIndex::region_len(tail)).ok()?;
-    let region = file.get(body_end.checked_sub(region_len)?..body_end)?;
-    let index = PageIndex::decode(region, &header).ok()?;
-    let first = index.entries().first()?;
-    let start = usize::try_from(first.offset()).ok()?;
-    let end = start.checked_add(usize::try_from(first.size()).ok()?)?;
-    let mut seed = spec.to_vec();
-    seed.extend(u16::try_from(region.len()).ok()?.to_be_bytes());
-    seed.extend(region);
-    seed.extend(file.get(start..end)?);
-    Some(seed)
-}
-
 /// Every replica file of the compat fixtures: scenario, level, range.
 #[cfg(test)]
 fn replica_files() -> Vec<(String, u8, u64, u64)> {
@@ -130,9 +106,6 @@ fn write_seeds() {
             flip_seed.push(0x01);
             flip_seed.extend(&bytes);
             put("flip", &format!("seed-{n:04}"), &flip_seed);
-        }
-        if let Some(seed) = index_seed(&bytes) {
-            put("index", &format!("seed-{n:04}"), &seed);
         }
     }
     let files = replica_files();

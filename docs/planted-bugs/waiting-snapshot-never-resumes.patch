@@ -1,14 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index a21d42d11..4198597fa 100644
+index 8b151482f..f4cfa4f3e 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -488,6 +488,9 @@ impl Actor {
+@@ -481,7 +481,7 @@ impl Actor {
          env: &mut Env<'_, W, P, C, L, R>,
          now: Timestamp,
      ) -> Option<Tick> {
+-        if self.engine.snapshot_held() {
 +        if !self.sliced_ready() {
-+            return None;
-+        }
+             return None;
+         }
          let SlicedJob {
-             job,
-             sliced,

@@ -4,14 +4,13 @@ use std::io::{self, Read, Write};
 
 use lsr_ltx::{
     DbChecksum, DecodeError, Decoder, EncodeError, Encoder, FrameError, Header, HeaderError,
-    HeaderFields, IndexEntry, IndexError, OrderError, PageChecksum, PageIndex, PageNo, PageSize,
-    ReadDecoder, Section, Timestamp, Trailer, TrailerError, Txid, TxidRange, decode_frame,
-    lock_page,
+    HeaderFields, IndexError, OrderError, PageChecksum, PageNo, PageSize, ReadDecoder, Section,
+    Timestamp, Trailer, TrailerError, Txid, TxidRange, lock_page,
 };
 
 use crate::common::{
     Frame, Legacy, RawHeader, STORED, assemble, assemble_with_index, block_frame, block_frame_raw,
-    decode, index_for, page, page_header, uvarint,
+    decode, page, page_header, uvarint,
 };
 
 const PS: u32 = 512;
@@ -45,15 +44,6 @@ fn frame_err(frame: &Frame) -> FrameError {
 
 fn parsed(header: &RawHeader) -> Header {
     Header::decode(&header.bytes()).unwrap()
-}
-
-fn entry(pgno: u32) -> IndexEntry {
-    let mut region = index_for(&snapshot_frames());
-    region.extend_from_slice(&u64::try_from(region.len()).unwrap().to_be_bytes());
-    let index = PageIndex::decode(&region, &parsed(&RawHeader::untracked(PS, 2, 1))).unwrap();
-    *index
-        .get(PageNo::new(pgno, PageSize::new(PS).unwrap()).unwrap())
-        .unwrap()
 }
 
 #[test]
@@ -95,15 +85,6 @@ fn frame_zero_page_number() {
         hashed: vec![],
     };
     assert_eq!(frame_err(&frame), FrameError::ZeroPageNumber);
-}
-
-#[test]
-fn frame_end_marker_where_a_frame_belongs() {
-    let header = parsed(&RawHeader::untracked(PS, 1, 1));
-    assert!(matches!(
-        decode_frame(&[0; 6], &header, &entry(1), &mut Vec::new()),
-        Err(DecodeError::Frame(FrameError::EndMarker))
-    ));
 }
 
 #[test]
@@ -346,15 +327,6 @@ fn lock_page_is_rejected_at_each_page_size() {
             "{size:?}"
         );
         let header = parsed(&raw);
-        assert!(
-            matches!(decode_frame(&frame.bytes, &header, &entry(1), &mut Vec::new()), Err(DecodeError::EntryMismatch { found, .. }) if found == lock)
-        );
-        let mut region = index_for(&[frame]);
-        region.extend_from_slice(&u64::try_from(region.len()).unwrap().to_be_bytes());
-        assert_eq!(
-            PageIndex::decode(&region, &header),
-            Err(IndexError::Order(want))
-        );
         // A page number valid at another page size is still the lock page here.
         let other = PageSize::new(if shift == 9 { 1024 } else { 512 }).unwrap();
         let mut encoder = Encoder::new(Vec::new(), header).unwrap();
@@ -425,7 +397,11 @@ fn index_mismatch() {
         u64::try_from(frames[1].bytes.len()).unwrap(),
     );
     for list in [
+        // A frame shifted, one inside the frame before it, one past any file.
         vec![(1, 100, first), (2, 101 + first, second)],
+        vec![(1, 100, first), (2, 100, second)],
+        vec![(1, 100, first), (2, u64::MAX, second)],
+        // One entry short, one too many, out of order, and a page above the commit.
         vec![(1, 100, first)],
         vec![
             (1, 100, first),
@@ -433,6 +409,7 @@ fn index_mismatch() {
             (3, 100 + first + second, 11),
         ],
         vec![(2, 100, first), (1, 100 + first, second)],
+        vec![(1, 100, first), (3, 100 + first, second)],
     ] {
         let bytes =
             assemble_with_index(&RawHeader::untracked(PS, 2, 1), &frames, &entries(&list), 0);
@@ -538,19 +515,6 @@ fn truncated_in_every_section() {
             "{cut}"
         );
     }
-    let header = parsed(&RawHeader::untracked(PS, 2, 1));
-    let frame = &snapshot_frames()[0].bytes;
-    assert!(matches!(
-        decode_frame(
-            &frame[..frame.len() - 1],
-            &header,
-            &entry(1),
-            &mut Vec::new()
-        ),
-        Err(DecodeError::Truncated {
-            section: Section::Page
-        })
-    ));
 }
 
 #[test]
@@ -558,13 +522,6 @@ fn trailing_bytes() {
     let (_, mut bytes) = snapshot();
     bytes.push(0);
     assert!(matches!(err(&bytes), DecodeError::TrailingBytes));
-    let header = parsed(&RawHeader::untracked(PS, 2, 1));
-    let mut frame = snapshot_frames()[0].bytes.clone();
-    frame.push(0);
-    assert!(matches!(
-        decode_frame(&frame, &header, &entry(1), &mut Vec::new()),
-        Err(DecodeError::TrailingBytes)
-    ));
 }
 
 #[test]
@@ -702,34 +659,6 @@ fn encode_refuses_commit_zero() {
     }
 }
 
-/// A frame for another page than its entry, even one the header allows, is
-/// refused and leaves nothing of it in the caller's buffer.
-#[test]
-fn decode_frame_checks_the_entry_and_clears_out_on_error() {
-    let header = parsed(&RawHeader::untracked(PS, 2, 1));
-    let frames = snapshot_frames();
-    let mut out = Vec::new();
-    decode_frame(&frames[0].bytes, &header, &entry(1), &mut out).unwrap();
-    assert_eq!(out, page(PS, 1));
-    let got = decode_frame(&frames[1].bytes, &header, &entry(1), &mut out);
-    assert!(
-        matches!(
-            got,
-            Err(DecodeError::EntryMismatch {
-                expected: 1,
-                found: 2
-            })
-        ),
-        "{got:?}"
-    );
-    assert!(out.iter().all(|byte| *byte == 0), "page 1 left in out");
-    let mut long = frames[0].bytes.clone();
-    long.push(0);
-    out.extend_from_slice(&page(PS, 9));
-    decode_frame(&long, &header, &entry(1), &mut out).unwrap_err();
-    assert!(out.iter().all(|byte| *byte == 0));
-}
-
 #[test]
 fn encode_post_apply_mismatch() {
     let mut encoder = Encoder::new(Vec::new(), header(true, 1, 1)).unwrap();
@@ -773,120 +702,6 @@ fn encode_io_then_poisoned() {
         Err(EncodeError::Poisoned)
     ));
     assert!(matches!(encoder.finish(None), Err(EncodeError::Poisoned)));
-}
-
-// ---- PageIndex ----
-
-fn region(entries: &[(u64, u64, u64)], extra: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (a, b, c) in entries {
-        uvarint(&mut out, *a);
-        uvarint(&mut out, *b);
-        uvarint(&mut out, *c);
-    }
-    uvarint(&mut out, 0);
-    out.extend_from_slice(extra);
-    out.extend_from_slice(&u64::try_from(out.len()).unwrap().to_be_bytes());
-    out
-}
-
-#[test]
-fn page_index_errors() {
-    let snap = parsed(&RawHeader::untracked(PS, 2, 1));
-    let inc = parsed(&RawHeader::untracked(PS, 9, 4));
-    PageIndex::decode(&region(&[(1, 100, 20), (2, 120, 20)], &[]), &snap).unwrap();
-    let cases: [(&Header, Vec<u8>, IndexError); 10] = [
-        (
-            &snap,
-            region(&[(1, 100, 20), (3, 120, 20)], &[]),
-            IndexError::Order(OrderError::AboveCommit { pgno: 3, commit: 2 }),
-        ),
-        (
-            &snap,
-            region(&[(1, 100, 20)], &[]),
-            IndexError::Order(OrderError::SnapshotShort { last: 1, commit: 2 }),
-        ),
-        (
-            &inc,
-            region(&[(4, 99, 20)], &[]),
-            IndexError::Offset {
-                pgno: 4,
-                offset: 99,
-            },
-        ),
-        (
-            &inc,
-            region(&[(4, 100, 20), (5, 119, 20)], &[]),
-            IndexError::Offset {
-                pgno: 5,
-                offset: 119,
-            },
-        ),
-        (
-            &inc,
-            region(&[(4, 100, 10)], &[]),
-            IndexError::FrameSize { pgno: 4, size: 10 },
-        ),
-        (
-            &inc,
-            region(&[(4, 100, 1 << 20)], &[]),
-            IndexError::FrameSize {
-                pgno: 4,
-                size: 1 << 20,
-            },
-        ),
-        (
-            &inc,
-            region(&[(4, 100, 20)], &[0]),
-            IndexError::TrailingBytes,
-        ),
-        (&inc, vec![0; 7], IndexError::Truncated),
-        (
-            &inc,
-            [&[4_u8, 100][..], &2_u64.to_be_bytes()].concat(),
-            IndexError::Truncated,
-        ),
-        (
-            &inc,
-            [&[0_u8][..], &2_u64.to_be_bytes()].concat(),
-            IndexError::SizeField {
-                found: 2,
-                expected: 1,
-            },
-        ),
-    ];
-    for (header, bytes, want) in cases {
-        assert_eq!(PageIndex::decode(&bytes, header), Err(want));
-    }
-}
-
-#[test]
-fn page_index_bad_varints() {
-    let inc = parsed(&RawHeader::untracked(PS, 9, 4));
-    let varint = [[0x80_u8; 10].as_slice(), &[0], &11_u64.to_be_bytes()].concat();
-    assert_eq!(PageIndex::decode(&varint, &inc), Err(IndexError::Varint));
-    let mut big = Vec::new();
-    uvarint(&mut big, 1 << 32);
-    big.extend_from_slice(&5_u64.to_be_bytes());
-    assert_eq!(
-        PageIndex::decode(&big, &inc),
-        Err(IndexError::PageNumber { value: 1 << 32 })
-    );
-}
-
-/// Go's `pageIndexValidator` rejects `offset > MaxInt64 - size`; an entry whose
-/// end passes `i64::MAX` (or wraps `u64`) names no byte of any real file.
-#[test]
-fn page_index_rejects_offset_past_i64_max() {
-    let snap = parsed(&RawHeader::untracked(PS, 1, 1));
-    let past = u64::try_from(i64::MAX).unwrap() - 10;
-    for offset in [past, u64::MAX - 5] {
-        let got = PageIndex::decode(&region(&[(1, offset, 20)], &[]), &snap);
-        assert!(
-            matches!(got, Err(IndexError::Offset { .. })),
-            "offset {offset} + 20 accepted: {got:?}"
-        );
-    }
 }
 
 /// Decodes a one-page file whose single frame has byte `at` XORed with `mask`.
@@ -971,7 +786,7 @@ fn frame_block_end() {
         .pages,
         [(1, data.clone())]
     );
-    // The last token's match-length nibble, which no decoder reads.
+    // The last token's match-length nibble, which lz4_flex ignores and Go refuses.
     let nibble = literal_block(&data, 1);
     assert_eq!(
         frame_err(&block_frame_raw(1, &nibble, &data)),

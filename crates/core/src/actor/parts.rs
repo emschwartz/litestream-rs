@@ -293,7 +293,7 @@ impl Kept {
             last_stamp: *last_stamp,
             task_restore_point: *task_restore_point,
             verify_restore_point: *verify_restore_point,
-            live: live.rebuilt(),
+            live: live.read_again(),
             snapshot_asked: *snapshot_asked,
             app: observer,
             suspect_staged: *suspect_staged,
@@ -561,8 +561,12 @@ impl Sliced {
         }
     }
 
-    pub(super) const fn is_snapshot(&self) -> bool {
-        matches!(self, Self::Snapshot(_))
+    /// Whether it still reads the database, under a read transaction no checkpoint may end.
+    pub(super) fn reads_database(&self) -> bool {
+        match self {
+            Self::Snapshot(snapshot) => !snapshot.whole(),
+            Self::Merge(_) => false,
+        }
     }
 
     /// Whether it reads staged copies, which the staging prune must leave alone.
@@ -607,6 +611,15 @@ impl SlicedJob {
 impl Engine {
     pub(super) fn slicing(&self) -> Option<&Sliced> {
         self.sliced.as_ref().map(|job| &*job.sliced)
+    }
+
+    /// Whether the job part-way is a snapshot that waits for its transaction's level-0 file
+    /// ([`Snapshotting::held`]): no slice of it is work until that upload is confirmed.
+    pub(super) fn snapshot_held(&self) -> bool {
+        self.slicing().is_some_and(|sliced| match sliced {
+            Sliced::Snapshot(snapshot) => snapshot.held(self.reach.confirmed()),
+            Sliced::Merge(_) => false,
+        })
     }
 
     /// Whether a job part-way sent the last slice.
