@@ -23,6 +23,7 @@ mod created_ahead;
 mod lookahead;
 mod replaced;
 mod tail;
+mod unwritten;
 mod window;
 
 fn txid(n: u64) -> Txid {
@@ -160,7 +161,7 @@ fn fill_four(store: MemStore) -> MemStore {
     );
     put_spec(&store, 0, &Spec::plain(512, 3, 2, 2, &[(2, 9)]));
     put_spec(&store, 0, &Spec::plain(512, 2, 3, 3, &[(1, 5)]));
-    put_spec(&store, 0, &Spec::plain(512, 4, 4, 4, &[(4, 7)]));
+    put_spec(&store, 0, &Spec::plain(512, 4, 4, 4, &[(3, 6), (4, 7)]));
     store
 }
 
@@ -170,9 +171,9 @@ fn applies_files_oldest_first_and_newest_page_wins() {
     let (result, sink) = run(&store, RestoreTarget::Latest);
     let restored = result.unwrap();
     let db = sink.published().unwrap();
-    // Page 3 was dropped by the shrink and the regrowth never wrote it:
-    // zeros, not the snapshot's 3.
-    assert_eq!(seeds(&db), [5, 9, 0, 7]);
+    // Page 3 was dropped by the shrink and written again by the regrowth: not
+    // the snapshot's 3.
+    assert_eq!(seeds(&db), [5, 9, 6, 7]);
     assert_eq!(restored.reached(), txid(4));
     assert_eq!(restored.commit(), DbPages::new(4));
     assert_eq!(restored.files(), 4);
@@ -892,7 +893,7 @@ fn a_listed_size_is_never_trusted() {
     store.zero_sizes = true;
     let (result, sink) = run(&store, RestoreTarget::Latest);
     result.unwrap();
-    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 0, 7]);
+    assert_eq!(seeds(&sink.published().unwrap()), [5, 9, 6, 7]);
 }
 
 fn xorshift(state: &mut u64) -> u8 {
@@ -1031,7 +1032,8 @@ fn a_sink_that_cannot_reset_ends_the_restore() {
 
 /// The one slow test (seconds): a snapshot holds every page, so crossing the lock page means
 /// a gigabyte of 512-byte pages. At that size the lock page is 2,097,153, and a database of
-/// 2,097,154 pages crosses it; the snapshot holds every page but that one.
+/// 2,097,154 pages crosses it; the snapshot holds every page but that one. Then the database
+/// shrinks below it and grows across it again, writing every page it grows into.
 #[test]
 fn the_lock_page_is_never_written_and_reads_as_zeros() {
     let ps = size(512);
@@ -1059,6 +1061,9 @@ fn the_lock_page_is_never_written_and_reads_as_zeros() {
     }
     let store = MemStore::new();
     put(&store, 9, 1, 1, &encoder.finish(None).unwrap().0);
+    put_spec(&store, 0, &Spec::plain(512, lock - 2, 2, 2, &[(1, 0)]));
+    let across = [(lock - 1, 7), (commit, 7)];
+    put_spec(&store, 0, &Spec::plain(512, commit, 3, 3, &across));
     let (result, sink) = run(&store, RestoreTarget::Latest);
     assert_eq!(result.unwrap().commit().get(), commit);
     let db = sink.published().unwrap();

@@ -13,6 +13,7 @@ use super::*;
 use crate::conformance::block_on;
 use crate::mem::MemStore;
 use crate::mem::wrapped::Wrapped;
+use crate::restore::FileFault;
 use crate::store::WriteMode;
 use crate::store::{StoreOp, Upload};
 
@@ -297,12 +298,11 @@ fn the_page_size_reference_is_the_base_even_when_the_odd_file_is_read_first() {
     );
 }
 
-/// A database that shrinks and grows again reads as zeros where it did not
-/// write: the dry run's sink drops the truncated pages as a file would.
+/// A database that shrinks and grows again verifies clean: the dry run's sink drops the
+/// truncated pages as a file would, and takes the ones the growth writes.
 #[test]
 fn a_database_that_shrinks_then_grows_verifies_clean() {
     let ps = size(512);
-    let zero = PageChecksum::of(PageNo::new(3, ps).unwrap(), &[0; 512]);
     let mut snap = Spec::plain(512, 1, 1, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
     snap.tracked = true;
     let four = checksum(ps, &BTreeMap::from([(1, 1), (2, 2), (3, 3), (4, 4)]));
@@ -313,10 +313,13 @@ fn a_database_that_shrinks_then_grows_verifies_clean() {
     shrink.pre = Some(four);
     let two = checksum(ps, &BTreeMap::from([(1, 5), (2, 2)]));
     shrink.post = Some(two);
-    let mut grow = Spec::plain(512, 3, 3, &[(4, 7)]);
+    let mut grow = Spec::plain(512, 3, 3, &[(3, 6), (4, 7)]);
     grow.tracked = true;
     grow.pre = Some(two);
-    grow.post = Some(checksum(ps, &BTreeMap::from([(1, 5), (2, 2), (4, 7)])).toggle(zero));
+    grow.post = Some(checksum(
+        ps,
+        &BTreeMap::from([(1, 5), (2, 2), (3, 6), (4, 7)]),
+    ));
     let files: Fixture = vec![
         (9, 1, 1, snap.encode()),
         (0, 2, 2, shrink.encode()),
@@ -326,6 +329,39 @@ fn a_database_that_shrinks_then_grows_verifies_clean() {
     restore_outcome(&store).unwrap();
     let report = contents(&store);
     assert!(report.findings().is_empty(), "{:?}", report.findings());
+}
+
+/// A snapshot of 4 pages and a file that grows the database to 6, writing page 6 alone.
+fn grown_over_page_5() -> MemStore {
+    let store = MemStore::new();
+    snapshot(&store, 1);
+    let mut grow = Spec::plain(512, 2, 2, &[(6, 6)]);
+    grow.commit = 6;
+    put(&store, 0, 2, 2, &grow.encode());
+    store
+}
+
+/// No listing and no one file shows it: only the dry run, which is the restore.
+#[test]
+fn a_page_the_database_grew_over_and_no_file_holds_is_unrestorable() {
+    let store = grown_over_page_5();
+    assert!(names(&store).findings().is_empty());
+    let report = contents(&store);
+    let finding = only(&report);
+    assert!(
+        matches!(
+            finding,
+            Finding::LatestRestoreFails {
+                key: Some(k),
+                error: RestoreError::File {
+                    fault: FileFault::PageNotWritten { pgno },
+                    ..
+                },
+            } if *k == key(0, 2, 2) && pgno.get() == 5
+        ),
+        "{finding:?}"
+    );
+    assert_eq!(report.worst(), Some(Severity::Unrestorable));
 }
 
 #[test]
@@ -1176,6 +1212,27 @@ mod against {
         let got = compared(&store, &live(2, &AT_3));
         assert!(
             matches!(got, Compared::Merged { txid: t } if t == txid(2)),
+            "{got:?}"
+        );
+    }
+
+    /// The scheduled verify runs the same restore, so it fails on the page no file holds,
+    /// whatever the live database has there.
+    #[test]
+    fn a_page_the_database_grew_over_and_no_file_holds_fails_to_restore() {
+        let live = live(2, &[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]);
+        let got = compared(&grown_over_page_5(), &live);
+        assert!(
+            matches!(
+                &got,
+                Compared::RestoreFails {
+                    txid: t,
+                    error: RestoreError::File {
+                        key: k,
+                        fault: FileFault::PageNotWritten { pgno },
+                    },
+                } if *t == txid(2) && *k == key(0, 2, 2) && pgno.get() == 5
+            ),
             "{got:?}"
         );
     }
