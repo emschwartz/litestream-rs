@@ -1,0 +1,62 @@
+name: sim-replay
+# Replays one simulator seed at a chosen commit, started by hand. The land rule asks whether a
+# fresh seed that fails on a branch fails the same way on main (docs/decisions/D442.md), and a
+# nightly failure asks which commit first fails its seed. This answers both without a build on
+# anyone's machine: the log ends with the run's operations and its verdict, and the job fails when
+# the seed does.
+#
+#   gh workflow run sim-replay.yml -f ref=main -f seed=0x2a -f steps=140 \
+#     -f settings="LSR_SIM_CAPPED=1 LSR_SIM_NIGHTLY_LAWS=1"
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The commit, branch or tag to replay at
+        default: main
+      seed:
+        description: The seed, as the failing line prints it (0x2a)
+        required: true
+      steps:
+        description: How many steps, as the failing line prints them
+        default: "300"
+      settings:
+        description: The LSR_SIM_ settings of the failing line, separated by spaces
+        default: ""
+      recipe:
+        description: sim-replay prints the run; sim-shrink cuts it down to a scenario
+        type: choice
+        options: [sim-replay, sim-shrink]
+        default: sim-replay
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      # The inputs reach the shell as environment values and are checked there, never pasted
+      # into the script: a setting is exported only if it is an LSR_SIM_ name and a plain value.
+      - run: |
+          set -euo pipefail
+          [[ "$SEED" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || { echo "seed: not a number: $SEED"; exit 2; }
+          [[ "$STEPS" =~ ^[0-9]+$ ]] || { echo "steps: not a number: $STEPS"; exit 2; }
+          for setting in $SETTINGS; do
+            [[ "$setting" =~ ^LSR_SIM_[A-Z0-9_]+=[A-Za-z0-9_.-]+$ ]] || { echo "settings: not LSR_SIM_NAME=value: $setting"; exit 2; }
+            export "$setting"
+          done
+          git rev-parse HEAD
+          just "$RECIPE" "$SEED" "$STEPS"
+        env:
+          SEED: ${{ inputs.seed }}
+          STEPS: ${{ inputs.steps }}
+          SETTINGS: ${{ inputs.settings }}
+          RECIPE: ${{ inputs.recipe }}
