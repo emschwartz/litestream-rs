@@ -7,7 +7,6 @@ use crate::waiting;
 
 use std::cell::Cell;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -30,6 +29,10 @@ use lsr_store_fs::FsStore;
 
 const POLL: Duration = Duration::from_secs(1);
 const EVERY: Duration = Duration::from_secs(60);
+
+/// How long a wait that no clock step ends may take in real time: under the 180 s at which
+/// nextest kills a test without a word, so a wait that never ends says which one it was.
+const REAL_PATIENCE: Duration = Duration::from_secs(60);
 
 fn verifying() -> Config {
     Config {
@@ -618,17 +621,23 @@ fn a_wrong_page_in_the_replica_is_degraded_with_the_page_and_txid_and_pins_the_l
 /// the gate: a scheduled verify stuck in a slow store call.
 struct Gated {
     inner: FsStore,
-    open: Mutex<bool>,
-    entered: AtomicBool,
+    gate: Mutex<Gate>,
     changed: Condvar,
+}
+
+/// Both facts sit under the one lock the condition variable waits with: a change made without
+/// it can fall between a waiter's look and its wait, and its wake is lost.
+#[derive(Default)]
+struct Gate {
+    entered: bool,
+    open: bool,
 }
 
 impl Gated {
     fn new(site: &Site) -> Self {
         Self {
             inner: FsStore::new(&site.replica),
-            open: Mutex::new(false),
-            entered: AtomicBool::new(false),
+            gate: Mutex::new(Gate::default()),
             changed: Condvar::new(),
         }
     }
@@ -637,27 +646,27 @@ impl Gated {
         if std::thread::current().name() != Some("lsr-verify") {
             return;
         }
-        self.entered.store(true, Ordering::SeqCst);
+        let mut gate = self.gate.lock().unwrap();
+        gate.entered = true;
         self.changed.notify_all();
-        let open = self.open.lock().unwrap();
-        let (_open, timeout) = self
+        let (_gate, timeout) = self
             .changed
-            .wait_timeout_while(open, PATIENCE, |open| !*open)
+            .wait_timeout_while(gate, PATIENCE, |gate| !gate.open)
             .unwrap();
         assert!(!timeout.timed_out(), "the test never opened the gate");
     }
 
     fn wait_entered(&self) {
-        let open = self.open.lock().unwrap();
-        let (_open, timeout) = self
+        let gate = self.gate.lock().unwrap();
+        let (_gate, timeout) = self
             .changed
-            .wait_timeout_while(open, PATIENCE, |_| !self.entered.load(Ordering::SeqCst))
+            .wait_timeout_while(gate, REAL_PATIENCE, |gate| !gate.entered)
             .unwrap();
         assert!(!timeout.timed_out(), "the verify never listed");
     }
 
     fn release(&self) {
-        *self.open.lock().unwrap() = true;
+        self.gate.lock().unwrap().open = true;
         self.changed.notify_all();
     }
 }
