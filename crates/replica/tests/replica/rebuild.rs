@@ -52,7 +52,6 @@ fn ended(sync: StopFuture) -> Option<StopOutcome> {
 fn a_stop_during_a_rebuild_wait_boots_and_drains() {
     let site = Site::new();
     let faulty = site.faulty();
-    faulty.panics.store(1, Ordering::SeqCst);
     let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
     let (runtime, clock) = fake();
     let replicator = Replicator::start(
@@ -65,7 +64,12 @@ fn a_stop_during_a_rebuild_wait_boots_and_drains() {
         },
     )
     .unwrap();
-    wait(&replicator, |h| h.counters.panics == 1);
+    // The panic comes after a boot: one before the replica was first listed keeps the
+    // application's writes held through the wait (`hold-start`).
+    moved_until(&replicator, &clock, (POLL, 240), caught_up);
+    faulty.upload_panics.store(1, Ordering::SeqCst);
+    site.commit(1);
+    moved_until(&replicator, &clock, (POLL, 30), |h| h.counters.panics == 1);
     site.commit(1);
     let stop = replicator.stop(Duration::from_secs(30));
     for _ in 0..10 {

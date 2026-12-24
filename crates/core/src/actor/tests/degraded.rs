@@ -442,6 +442,18 @@ fn a_stop_during_a_bugs_wait_boots_once_and_drains() {
     assert_eq!(newest_replica_file(&rig), Some(2));
 }
 
+/// The release is once: a bug met in a drain waits its wait, however often the stop is asked
+/// again.
+#[test]
+fn a_stop_asked_again_does_not_release_a_bugs_wait_again() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    actor.begin_shutdown(ts(T0 + 5_000));
+    actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
+    actor.begin_shutdown(ts(T0 + 5_000));
+    rig.tick(&mut actor, T0 + 11);
+    assert!(!actor.booted(), "the second stop tried a boot early");
+}
+
 /// Another writer stops uploads and maintenance under the default
 /// responses, and the cause stays.
 #[test]
