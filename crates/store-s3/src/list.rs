@@ -341,10 +341,16 @@ pub(crate) fn page_of(
     lead: &str,
     level: Level,
 ) -> Result<ListPage, StoreError> {
-    let next_token = out.next_continuation_token().map(str::to_owned);
-    if out.is_truncated() == Some(true) && next_token.is_none() {
-        return Err(invalid_data(op));
-    }
+    // Only a truncated page goes on, as for Go's paginator: a token beside `IsTruncated` false,
+    // even an empty one, asks for nothing.
+    let next_token = match out.is_truncated() {
+        Some(true) => Some(
+            out.next_continuation_token()
+                .ok_or_else(|| invalid_data(op))?
+                .to_owned(),
+        ),
+        Some(false) | None => None,
+    };
     let mut page = ListPage {
         files: Vec::new(),
         unrecognized: Vec::new(),

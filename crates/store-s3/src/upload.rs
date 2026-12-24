@@ -44,7 +44,8 @@
 //! buffer it still holds, or its source's cells), a bounded number of times and with a capped
 //! wait between tries, as
 //! Go's uploader retries a part (`multipart.rs`, `docs/decisions/D313.md`); the parts already
-//! uploaded stay. A source that gave nothing is never retried here. The first part that fails
+//! uploaded stay. The create and the complete are sent again the same way. A source that gave
+//! nothing is never retried here. The first part that fails
 //! for good is the upload's failure, returned by the call that collects it. Parts not yet on
 //! the wire are then not sent, and the caller restarts the upload. A failed upload sends no AbortMultipartUpload itself: its id
 //! goes on the orphan list (`orphans.rs`).
