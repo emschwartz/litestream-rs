@@ -24,6 +24,13 @@ pub trait Clock: Send + Sync {
     fn wall(&self) -> Timestamp {
         self.now()
     }
+
+    /// How far [`Self::wall`] reads ahead of [`Self::now`], in milliseconds (below zero: behind).
+    /// The wall clock is read first, so it is never taken as further ahead than it is.
+    fn wall_ahead(&self) -> i64 {
+        let wall = self.wall().unix_millis();
+        wall.saturating_sub(self.now().unix_millis())
+    }
 }
 
 /// Suspends the calling future. Retry waits are the only caller in core.
@@ -211,6 +218,7 @@ mod fakes {
             clock.advance(Duration::from_millis(5));
             assert_eq!(clock.now().unix_millis(), 15);
             assert_eq!(clock.wall().unix_millis(), 85);
+            assert_eq!(clock.wall_ahead(), 70);
         }
 
         #[test]

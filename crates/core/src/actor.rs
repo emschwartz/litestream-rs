@@ -1036,11 +1036,13 @@ impl Actor {
             .map_or(wall, |clock| clock.engine_when(wall))
     }
 
-    /// Reads the two clocks together for maintenance, and not the tick's own time, which may be
-    /// a sync older. The wall clock comes first, so it is never taken as later than it is.
-    fn see_wall(&mut self, clock: &dyn Clock) {
-        let wall = clock.wall();
-        let now = self.on_engine_clock(clock.now());
+    /// Notes for maintenance what the wall clock read at engine time `now`, the tick's own. The
+    /// clock is asked for the distance and not for the time: a reading taken now would be later
+    /// than `now` by whatever the tick has done since.
+    fn see_wall(&mut self, clock: &dyn Clock, now: Timestamp) {
+        let host = self.kept.clock.map_or(now, |engine| engine.wall_at(now));
+        let wall = host.unix_millis().saturating_add(clock.wall_ahead());
+        let wall = Timestamp::from_unix_millis(wall);
         self.engine.maintain.state.see_wall(now, wall);
     }
 
