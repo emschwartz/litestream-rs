@@ -221,6 +221,38 @@ mod fakes {
             assert_eq!(clock.wall_ahead(), 70);
         }
 
+        /// Two clocks 100 ms apart on which every reading takes a millisecond, and the readings
+        /// made of them.
+        #[derive(Default)]
+        struct Slow(Mutex<Vec<&'static str>>);
+
+        impl Slow {
+            fn read(&self, which: &'static str) -> i64 {
+                let mut readings = self.0.lock().unwrap();
+                readings.push(which);
+                i64::try_from(readings.len()).unwrap()
+            }
+        }
+
+        impl Clock for Slow {
+            fn now(&self) -> Timestamp {
+                Timestamp::from_unix_millis(self.read("now"))
+            }
+
+            fn wall(&self) -> Timestamp {
+                Timestamp::from_unix_millis(self.read("wall").saturating_add(100))
+            }
+        }
+
+        /// The time between the two readings makes the distance smaller, never larger, so a window
+        /// is not taken as open before the wall clock says so.
+        #[test]
+        fn the_wall_clock_is_read_first() {
+            let clock = Slow::default();
+            assert_eq!(clock.wall_ahead(), 99);
+            assert_eq!(*clock.0.lock().unwrap(), ["wall", "now"]);
+        }
+
         #[test]
         fn entropy_is_below_the_bound_and_repeats_per_seed() {
             let (a, b) = (SeededEntropy::new(7), SeededEntropy::new(7));
