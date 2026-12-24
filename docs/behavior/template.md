@@ -463,7 +463,7 @@ Every `SnapshotCause` variant (`core/src/fault.rs`). A snapshot reads every page
 
 <!-- enum: StopCause -->
 
-Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
+Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). Its replicator ends the read transaction while it holds no writes, so the WAL can restart (FS-1). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
 
 Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve never do (`docs/decisions/D610.md`).
 
