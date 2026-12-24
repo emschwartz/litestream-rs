@@ -8,7 +8,9 @@ use super::*;
 use crate::model::{Model, PageImage};
 use crate::sqlite::AppCommit;
 use crate::store::Recorder;
-use crate::testkit::{PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, txid, wal_end};
+use crate::testkit::{
+    PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, put_at, txid, wal_end,
+};
 
 /// Three one-frame commits of page 1 filled 10, 11, 12, and a replica that
 /// holds them faithfully as three level-0 files.
@@ -766,6 +768,29 @@ fn a_wrong_file_past_a_key_holding_its_older_content_still_fails() {
 #[test]
 fn a_restore_past_a_replaced_key_is_counted_where_the_next_file_starts_a_wal() {
     let done = with_three(&ltx_pages(3, 3, TWO_PAGES[2], Some(restarted()))).unwrap();
+    assert!(done.restores_through_older > 0, "{done:?}");
+    assert_eq!(done.restores_refused_older, 0, "{done:?}");
+}
+
+/// The same with a snapshot of 1 to 3 on the replica, written after file 3. A restore to transaction
+/// 3 starts from the snapshot and is right. A restore to an instant no later than the snapshot's
+/// created-at time cannot use it: it reaches 3 through the older content of key 2, the same limit.
+#[test]
+fn a_restore_to_an_instant_before_the_snapshot_still_passes_the_replaced_key() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    let three = ltx_pages(3, 3, TWO_PAGES[2], Some(restarted()));
+    put(&f.raw, 0, 3, 3, &three);
+    block_on(f.raw.delete(&[fkey(0, 4, 4)])).unwrap();
+    let snapshot = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(&f.store, fkey(9, 1, 3), 1_010, &snapshot);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let ground = Ground {
+        sent_twice: &sent,
+        ..Ground::default()
+    };
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let done = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap();
     assert!(done.restores_through_older > 0, "{done:?}");
     assert_eq!(done.restores_refused_older, 0, "{done:?}");
 }
