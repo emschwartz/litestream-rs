@@ -337,12 +337,23 @@ fn short_newest_file(lost: bool) -> Vec<Op> {
     ops
 }
 
-/// The files a drain put on the replica after its deadline cut the one before it.
-fn puts_after_a_cut_drain(seen: &[Seen]) -> usize {
+/// What the run saw from the first drain its deadline cut on.
+fn after_a_cut_drain(seen: &[Seen]) -> impl Iterator<Item = &Seen> {
     seen.iter()
         .skip_while(|seen| !matches!(seen, Seen::Stop(StopCause::Shutdown)))
-        .filter(|seen| matches!(seen, Seen::Event(Event::Uploaded(Did::Put(_)))))
+}
+
+fn puts<'a>(seen: impl Iterator<Item = &'a Seen>) -> usize {
+    seen.filter(|seen| matches!(seen, Seen::Event(Event::Uploaded(Did::Put(_)))))
         .count()
+}
+
+/// The files that went up between the first drain its deadline cut and the check of the replica
+/// that follows the last drain. That check comes before the end of the run commits anything of its
+/// own, so these are files the drains owed. A drain that ended at a report of the damage is not
+/// asked again and sends none.
+fn puts_when_asked_again(seen: &[Seen]) -> usize {
+    puts(after_a_cut_drain(seen).take_while(|seen| !matches!(seen, Seen::Oracle)))
 }
 
 /// Nothing can repair the newest file, and the running engine, which read it whole after its
@@ -365,10 +376,10 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
             Ok(report) => report,
             Err(failure) => panic!("seed {seed}: {failure}"),
         };
-        // No drain ended with files it owed behind the damage.
+        // No drain that was asked again still owed files behind the damage.
         assert_eq!(report.reach.get("drain.damaged_tip"), 0, "seed {seed}");
         let cut = report.cut_drains.iter().any(|cut| cut.staged > 0);
-        if cut && !report.remote_damaged.is_empty() && puts_after_a_cut_drain(&report.seen) > 0 {
+        if cut && !report.remote_damaged.is_empty() && puts_when_asked_again(&report.seen) > 0 {
             sent += 1;
         }
     }
@@ -426,7 +437,7 @@ fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
     );
     let cut = report.cut_drains.last().expect("no drain was cut");
     assert!(cut.unstaged && cut.staged == 0, "{cut:?}");
-    assert_eq!(puts_after_a_cut_drain(&report.seen), 0);
+    assert_eq!(puts(after_a_cut_drain(&report.seen)), 0);
 }
 
 /// The engine's own snapshot at the replica's next id is on its way when another writer puts
@@ -555,25 +566,23 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_torn() {
     };
     let report = run_ops(Seed::new(1), &ops, &opts).unwrap_or_else(|failure| panic!("{failure}"));
     assert!(!report.remote_damaged.is_empty(), "no damage on record");
-    // No drain ended on the excuse for a torn local copy.
+    // No drain that was asked again needed the excuse for a torn local copy.
     assert_eq!(report.reach.get("drain.damaged_tip_torn_copy"), 0);
     assert!(report.cut_drains.iter().any(|cut| cut.staged > 0));
     assert!(
-        puts_after_a_cut_drain(&report.seen) > 0,
+        puts_when_asked_again(&report.seen) > 0,
         "the start after the cut drain sent nothing"
     );
-    let reported = (report.seen.iter())
-        .skip_while(|seen| !matches!(seen, Seen::Stop(StopCause::Shutdown)))
-        .any(|seen| {
-            matches!(
-                seen,
-                Seen::Event(Event::Degraded {
-                    task: Task::Maintenance,
-                    cause: DegradedCause::RemoteCorrupt,
-                    ..
-                })
-            )
-        });
+    let reported = after_a_cut_drain(&report.seen).any(|seen| {
+        matches!(
+            seen,
+            Seen::Event(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::RemoteCorrupt,
+                ..
+            })
+        )
+    });
     assert!(reported, "maintenance did not report the short file");
 }
 
