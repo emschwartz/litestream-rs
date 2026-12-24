@@ -1069,6 +1069,22 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     assert!(!course);
 }
 
+/// The listing answers, but the replica's newest file, which staging no longer holds and the
+/// staged 3 must follow, does not read. The boot cannot decide, as when the listing fails, so the
+/// WAL must not grow until an operator acts: a course begins.
+#[test]
+fn a_course_begins_when_the_replicas_newest_file_does_not_read() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
+    block_on(rig.staging.inner.delete(&[l0(2)])).unwrap();
+    super::second_writer::put_whole(&rig.remote.inner, &l0(2), &[0x5a; 200]);
+    let mut actor = Actor::new(cfg());
+    let at = (T0 + 1_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 1_000, at);
+    assert!(is_local(&actor));
+}
+
 /// A takeover record holds a course back only past what staging holds: staging whole through it
 /// lost nothing, so an outage must not leave the WAL to grow.
 #[test]

@@ -22,6 +22,9 @@ pub(super) struct Booted {
 pub(super) enum BootStep {
     /// A fault; the boot runs again by its policy.
     Fault(Fault),
+    /// The replica's newest file did not read, and staging holds no copy: a fault too, and like
+    /// a listing that failed it leaves the boot nothing to decide from.
+    Unread(Fault),
     /// The boot would drop staged files the replica holds, and needs this
     /// takeover durable first.
     Vouch(TakeoverRecord),
@@ -253,7 +256,8 @@ pub(super) struct BootStaged {
 /// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
 /// once it is booted, so a boot that stops part-way (a takeover to record) keeps the doubt
 /// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
-/// with all after it, once a second pass agrees; two passes that disagree retry the boot.
+/// with all after it, once a second pass agrees, which reads the replica's newest file whole if the
+/// answer rests on it; two passes that disagree retry the boot.
 ///
 /// The listing leaves a torn newest key unconfirmed, for its staged copy to
 /// be uploaded over it. When that copy is the file refused and a read finds
@@ -288,18 +292,16 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
         gate.vouch(tip)?;
         drop_staged_from(staging, from, unsent, Remember::Record).await?;
     }
+    let base = |read| Base::Replica(remote, tip, tip_file.map(|key| (key, read)));
+    let within = wal.as_mut().map(BootWal::reborrow);
     let Scan {
         through: _,
         bad,
         scanned,
-    } = scan(
-        staging,
-        Base::Replica(remote, tip, tip_file),
-        wal.as_mut().map(BootWal::reborrow),
-    )
-    .await?;
+    } = scan(staging, base(LinkRead::Header), within).await?;
     let (lost, refused) = match bad {
         None => (None, None),
+        Some((_, Bad::Unlinked(fault))) => return Err(BootStep::Unread(fault)),
         Some((key, Bad::Unreadable)) if *suspect != Some(key) => {
             *suspect = Some(key);
             return Err(Fault::StagedLost.into());
@@ -311,11 +313,13 @@ async fn boot_staged<L: Role, R: Role, W: std::io::Read + std::io::Seek>(
             (Some(from), None)
         }
         Some(refused @ (key, Bad::Unchained)) => {
-            if scan(staging, Base::Replica(remote, tip, tip_file), wal)
-                .await?
-                .bad
-                != Some(refused)
-            {
+            // The first pass may rest on a header alone, which no checksum covers. This one
+            // reads the whole file, as a refusal deletes what the replica may not hold.
+            let again = scan(staging, base(LinkRead::Whole), wal).await?.bad;
+            if let Some((_, Bad::Unlinked(fault))) = again {
+                return Err(BootStep::Unread(fault));
+            }
+            if again != Some(refused) {
                 return Err(Fault::LocalIo.into());
             }
             let from = key.range().min();
@@ -425,7 +429,9 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     let (tip_file, held) = match wanted.and_then(|tip| crate::upload::listed_tail(inventory, tip)) {
         Some(file) => {
             let wal = boot_wal_of(reader.as_deref_mut(), end);
-            let (view, whole) = NewestStagedFile::load_remote_in(remote, wal, file.key).await?;
+            let (view, whole) = NewestStagedFile::load_remote_in(remote, wal, file.key)
+                .await
+                .map_err(BootStep::Unread)?;
             (view, whole.map(|bytes| (file.key, bytes)))
         }
         None => (None, None),
@@ -646,7 +652,7 @@ impl Actor {
     /// before it drops staged files.
     fn boot_step(&mut self, step: BootStep, took: Duration, now: Timestamp) -> Tick {
         match step {
-            BootStep::Fault(fault) => self.boot_failed(fault, took, now),
+            BootStep::Fault(fault) | BootStep::Unread(fault) => self.boot_failed(fault, took, now),
             BootStep::Vouch(record) => self.want_takeover(self.boot_task(), record, now),
             BootStep::Refused(through) => {
                 self.kept.refused_through = Some(through);
@@ -762,7 +768,13 @@ impl Actor {
                 },
         } = match boot_judge(env, listed, suspect, &unsent).await {
             Ok(found) => found,
-            Err(step) => return self.boot_step(step, took(), now),
+            Err(step) => {
+                let tick = self.boot_step(step, took(), now);
+                if matches!(step, BootStep::Unread(_)) {
+                    return self.or_local(env, tick, now).await;
+                }
+                return tick;
+            }
         };
         // A refusal or a drop the sweep and the staged-file check already proved explains the
         // snapshot; only a verdict resting on the newest staged file's one read is doubted.

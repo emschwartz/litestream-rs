@@ -141,20 +141,26 @@ fn holding(files: &[(u64, Option<WalOrigin>)]) -> MemStore {
 }
 
 /// The boot's pass with no WAL to compare with.
-fn try_pass(staging: &MemStore, remote: &MemStore, confirmed: Option<u64>) -> Result<Scan, Fault> {
+fn pass_reading(
+    read: LinkRead,
+    staging: &MemStore,
+    remote: &MemStore,
+    confirmed: Option<u64>,
+) -> Scan {
     block_on(scan(
         &Staging(staging),
         Base::Replica(
             &Replica(remote),
             confirmed.map(txid),
-            confirmed.map(|n| FileKey::staged(txid(n))),
+            confirmed.map(|n| (FileKey::staged(txid(n)), read)),
         ),
         None::<BootWal<'_, Cursor<Vec<u8>>>>,
     ))
+    .unwrap()
 }
 
 fn pass(staging: &MemStore, remote: &MemStore, confirmed: Option<u64>) -> Scan {
-    try_pass(staging, remote, confirmed).unwrap()
+    pass_reading(LinkRead::Header, staging, remote, confirmed)
 }
 
 /// The newest pending transaction the pass found whole and chained.
@@ -256,11 +262,22 @@ fn the_replicas_newest_file_links_the_first_pending_file_when_staging_lacks_it()
 /// refused for it. A file at the first frame needs no word from it.
 #[test]
 fn a_replica_tail_that_does_not_decode_condemns_no_staged_file() {
-    for bytes in [b"not an ltx file".to_vec(), file_from(3, 7, span(0, 1, 5))] {
+    // The first salt changed behind a header that decodes: only the whole file shows it.
+    let mut salted = file_from(1, 7, span(0, 1, 5));
+    salted[64] ^= 1;
+    let unread = Some((key(2), Bad::Unlinked(Fault::RemoteCorrupt)));
+    let unchained = Some((key(2), Bad::Unchained));
+    for (bytes, by_header) in [
+        (b"not an ltx file".to_vec(), unread),
+        (file_from(3, 7, span(0, 1, 5)), unread),
+        (salted, unchained),
+    ] {
         let remote = MemStore::new();
         put(&remote, key(1), &bytes);
-        let got = try_pass(&holding(&[(2, span(1, 1, 5))]), &remote, Some(1));
-        assert_eq!(got.err(), Some(Fault::RemoteCorrupt));
+        let staging = holding(&[(2, span(1, 1, 5))]);
+        assert_eq!(pass(&staging, &remote, Some(1)).bad, by_header);
+        let whole = pass_reading(LinkRead::Whole, &staging, &remote, Some(1));
+        assert_eq!(whole.bad, unread);
     }
     let remote = MemStore::new();
     put(&remote, key(1), b"not an ltx file");

@@ -26,6 +26,7 @@ use lsr_wal::{Salts, WalOffset};
 use crate::fault::role::Role;
 use crate::fault::{BugSite, Fault};
 use crate::layout::FileKey;
+use crate::ltx_read::verified;
 use crate::recover::{BootWal, Compare, NewestStagedFile, Origin, Scanned, read_header};
 use crate::store::{ObjectStore, ReadLen, StoreError};
 use crate::upload::StagedPages;
@@ -40,6 +41,9 @@ pub(crate) enum Bad {
     /// It does not follow the file before it: a gap in the transactions, a WAL range that
     /// does not chain, or a file past the cap, which is not read.
     Unchained,
+    /// Nothing is known against it: the replica's newest file, which it must follow, did not
+    /// read. The fault is the replica's.
+    Unlinked(Fault),
 }
 
 /// What a boot's one pass over the staged files found.
@@ -61,13 +65,23 @@ pub(crate) struct StagedRead {
     pub(crate) view: NewestStagedFile,
 }
 
+/// How much of the replica's newest file is read to learn where in the WAL it ended.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LinkRead {
+    /// Its header: 100 bytes of a file that can be the whole database. No checksum covers them,
+    /// so they may keep a staged file and never refuse one.
+    Header,
+    /// All of it, verified: what a refusal rests on.
+    Whole,
+}
+
 /// Where the boot's pass starts, which says which staged files are pending.
 #[derive(Debug)]
 pub(crate) enum Base<'a, S> {
     /// The replica, its newest transaction (`None`: it holds nothing) and that transaction's
-    /// uploaded file, if one is listed: the staged files above the transaction are pending, and
-    /// the first of them must follow that file.
-    Replica(&'a S, Option<Txid>, Option<FileKey>),
+    /// uploaded file, if one is listed, with how to read it: the staged files above the
+    /// transaction are pending, and the first of them must follow that file.
+    Replica(&'a S, Option<Txid>, Option<(FileKey, LinkRead)>),
     /// The oldest staged file, with no replica to ask (`docs/decisions/D220.md`): it stands
     /// where the replica's newest file would, and every file after it is pending.
     Oldest,
@@ -79,15 +93,12 @@ pub(crate) enum Base<'a, S> {
 /// a pending file (one above `confirmed`), compares its pages with what `wal` holds in its
 /// range. The first pending file must
 /// start at the first frame or follow the replica's newest file. Where that file ended is read
-/// from staging when it is still there, else from its header on the replica: 100 bytes of a file
-/// that can be the whole database (`docs/decisions/D766.md`). No checksum covers that read, so
-/// the pass that must agree before a file is refused reads it again.
-/// The pass ends at the first file that cannot stay.
+/// from staging when it is still there, else from the replica as `base` says
+/// (`docs/decisions/D766.md`). The pass ends at the first file that cannot stay, or that the
+/// replica's newest file did not read for ([`Bad::Unlinked`]).
 ///
 /// # Errors
-/// A store read or a WAL read that failed; that says nothing about the bytes.
-/// [`Fault::RemoteCorrupt`] when the replica's header is needed and does not decode or names
-/// another range than its key.
+/// A read of staging or of the WAL that failed; that says nothing about the bytes.
 pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
     staging: &L,
     base: Base<'_, S>,
@@ -138,8 +149,14 @@ pub(crate) async fn scan<L: Role, S: Role, R: Read + Seek>(
                     None => false,
                     Some(link) if link.start == first_frame => true,
                     Some(link) => {
-                        if let Some((remote, key)) = unlinked {
-                            prev = replica_link(remote, key).await?;
+                        if let Some((remote, (key, read))) = unlinked {
+                            prev = match replica_link(remote, key, read).await {
+                                Ok(link) => link,
+                                Err(fault) => {
+                                    scan.bad = Some((info.key, Bad::Unlinked(fault)));
+                                    return Ok(scan);
+                                }
+                            };
                         }
                         prev.is_some_and(|prev| prev.salts == link.salts && prev.end == link.start)
                     }
@@ -238,13 +255,25 @@ fn link_of(header: &Header) -> Option<Link> {
     })
 }
 
-/// Where the replica's file `key` sits in its WAL, from its header.
-async fn replica_link<S: Role>(remote: &S, key: FileKey) -> Result<Option<Link>, Fault> {
-    let header = read_header(remote, &key, S::fault)
-        .await?
-        .filter(|header| header.txids() == key.range())
-        .ok_or(Fault::RemoteCorrupt)?;
-    Ok(link_of(&header))
+/// Where the replica's file `key` sits in its WAL.
+///
+/// # Errors
+/// The replica's fault when a read fails. [`Fault::RemoteCorrupt`] when what was read does not
+/// decode, or verify when that is all of it, or names another range than its key.
+async fn replica_link<S: Role>(
+    remote: &S,
+    key: FileKey,
+    read: LinkRead,
+) -> Result<Option<Link>, Fault> {
+    let header = match read {
+        LinkRead::Header => read_header(remote, &key, S::fault)
+            .await?
+            .filter(|header| header.txids() == key.range()),
+        LinkRead::Whole => verified(remote, &key, READ, S::fault)
+            .await?
+            .map(|file| *file.header()),
+    };
+    header.as_ref().map(link_of).ok_or(Fault::RemoteCorrupt)
 }
 
 /// Reads `key` whole through the decoder, handing every header

@@ -341,6 +341,31 @@ fn a_pending_file_above_a_newest_file_that_does_not_read_stays_staged() {
     assert_eq!(staged(&rig), before);
 }
 
+/// The same with one bit of the WAL salts in file 2's header changed on the replica: the header
+/// still decodes, and says that file 3 does not follow it. No checksum covers a header read on its
+/// own, so only the whole file, which does not verify, may refuse file 3.
+#[test]
+fn a_replica_header_with_other_salts_refuses_no_pending_file() {
+    let (mut rig, mut actor) = caught_up();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    stage_held(&mut rig, &mut actor, &[3], T0 + 1);
+    block_on(rig.staging.inner.delete(&[newest_staged_file_key()])).unwrap();
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let mut bytes = block_on((rig.remote.inner).read(&newest_staged_file_key(), 0, all)).unwrap();
+    // The first byte of the first salt.
+    bytes[64] ^= 1;
+    super::witness::put_l0(&rig.remote.inner, 2, &bytes);
+    let before = staged(&rig);
+    let mut actor = Actor::new(cfg());
+    let seen = rig.follow(&mut actor, T0 + 2, 6);
+    assert!(
+        seen.iter()
+            .any(|tick| super::degraded_by(tick, DegradedCause::RemoteCorrupt)),
+        "{seen:?}"
+    );
+    assert_eq!(staged(&rig), before);
+}
+
 /// Staging put back from before the replica's newest file, over a WAL that restarted, under a
 /// takeover record that lets the boot go on. The boot asks the replica for its page size, and
 /// already holds the listing that names the newest files.

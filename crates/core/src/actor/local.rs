@@ -7,7 +7,7 @@
 //! stages and checkpoints through the same outage.
 //!
 //! Once boot attempts have failed for [`super::lag::BOOT_UNDECIDED_BOUND`] without the listing
-//! answering (the moment the application's writes are released, `docs/decisions/D207.md`), the
+//! answering, or without the replica's newest file reading when staging lacks it (the moment the application's writes are released, `docs/decisions/D207.md`), the
 //! engine reads every staged file once and the WAL. When they agree ([`Agreed`]: every staged
 //! file reads whole, each starts where the one before it ended, and the WAL continues from the
 //! newest), it takes the position they prove and runs the WAL side of a booted engine from
@@ -194,7 +194,8 @@ impl Actor {
         }
     }
 
-    /// `tick`, the end of a boot attempt that failed before the replica's listing answered.
+    /// `tick`, the end of a boot attempt that failed before the replica's listing answered, or
+    /// because its newest file, which staging lacks, did not read.
     /// When such failures have lasted the bound, and this process has not tried before, the
     /// engine begins the local course if staging and the WAL agree: boot attempts move to
     /// the upload task with their run of failures, and the sync task starts clean.

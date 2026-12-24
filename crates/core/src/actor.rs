@@ -160,7 +160,7 @@ use crate::upload::{
     drop_staged_from, inventory_fault, plan_upload, staged_past, upload_step,
 };
 use crate::verify::LivePages;
-use crate::witness::{Bad, Base, Scan, scan};
+use crate::witness::{Bad, Base, LinkRead, Scan, scan};
 
 /// What one tick may touch, lent for that tick only.
 pub struct Env<'a, W, P, C, L, R> {
