@@ -113,11 +113,16 @@ impl<S: PageSource> PageSource for Paced<S> {
 
     fn read_page(&mut self, pgno: PageNo, buf: &mut [u8]) -> Result<(), SourceError> {
         let read = self.inner.read_page(pgno, buf);
-        if let Some(pace) = &mut self.pace {
-            let due = pace.charge(self.runtime.clock.now(), buf.len());
-            while let Some(due) = due.filter(|due| self.runtime.clock.now() < *due) {
+        if let Some(pace) = &mut self.pace
+            && let Some(due) = pace.charge(self.runtime.clock.now(), buf.len())
+        {
+            while self.runtime.clock.now() < due {
                 self.runtime.park.park(Some(due));
             }
+            // The wait is on the thread's own park, which keeps one wake: a stop, a commit or a
+            // finished verify that landed meanwhile ended the wait here and was spent. Hand it
+            // on to the thread's loop, at the price of one idle turn.
+            self.runtime.park.unpark();
         }
         read
     }
