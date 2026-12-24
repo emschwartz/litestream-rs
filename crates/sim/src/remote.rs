@@ -423,6 +423,30 @@ pub enum RemoteBackend {
     S3(Arc<S3Remote>),
 }
 
+/// The lanes an upload sends its parts in, and the file it writes.
+#[derive(Debug)]
+pub struct UploadLanes {
+    landing: Landing,
+    key: FileKey,
+}
+
+impl UploadLanes {
+    /// The engine asks the upload about its parts.
+    fn at_question(&self) {
+        self.landing.at_question();
+        self.landing.note_asked(&self.key);
+    }
+
+    /// A write or a commit that failed told the engine of a part's refusal, if one had been met,
+    /// as an answer to a question about the parts does ([`Landing::note_asked`]). One that
+    /// succeeded may have collected no answer, so it says nothing.
+    fn note_failed<T>(&self, answer: &Result<T, StoreError>) {
+        if answer.is_err() {
+            self.landing.note_asked(&self.key);
+        }
+    }
+}
+
 /// An upload through [`RemoteBackend`].
 #[derive(Debug)]
 pub enum RemoteUpload {
@@ -430,7 +454,7 @@ pub enum RemoteUpload {
     Mem(<MemStore as ObjectStore>::Upload),
     /// Through the S3 store, with its parts' lanes and the file it writes when the run sends in
     /// parts. Boxed: the S3 upload is several times the size of the other.
-    S3(Box<(S3Upload<WireTransport>, Option<(Landing, FileKey)>)>),
+    S3(Box<(S3Upload<WireTransport>, Option<UploadLanes>)>),
 }
 
 /// The replica as the harness reads and edits it (module doc).
@@ -1235,8 +1259,9 @@ impl ObjectStore for RemoteBackend {
                 .begin_sized_upload(key, created_at, mode, len)
                 .await
                 .map(|upload| {
-                    let landing = s.landing.clone().map(|landing| (landing, *key));
-                    RemoteUpload::S3(Box::new((upload, landing)))
+                    let landing = s.landing.clone();
+                    let lanes = landing.map(|landing| UploadLanes { landing, key: *key });
+                    RemoteUpload::S3(Box::new((upload, lanes)))
                 }),
         }
     }
@@ -1281,23 +1306,16 @@ impl ObjectStore for RemoteBackend {
     }
 }
 
-/// A write or a commit that failed told the engine of a part's refusal, if one had been met, as
-/// an answer to a question about the parts does ([`Landing::note_asked`]). One that succeeded may
-/// have collected no answer, so it says nothing.
-fn note_failed<T>(landing: Option<&(Landing, FileKey)>, answer: &Result<T, StoreError>) {
-    if let (Some((landing, key)), Err(_)) = (landing, answer) {
-        landing.note_asked(key);
-    }
-}
-
 impl Upload for RemoteUpload {
     async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
         match self {
             Self::Mem(u) => u.write(chunk).await,
             Self::S3(u) => {
-                let (upload, landing) = &mut **u;
+                let (upload, lanes) = &mut **u;
                 let wrote = upload.write(chunk).await;
-                note_failed(landing.as_ref(), &wrote);
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&wrote);
+                }
                 wrote
             }
         }
@@ -1307,9 +1325,11 @@ impl Upload for RemoteUpload {
         match self {
             Self::Mem(u) => u.write_from(chunk, again).await,
             Self::S3(u) => {
-                let (upload, landing) = &mut **u;
+                let (upload, lanes) = &mut **u;
                 let wrote = upload.write_from(chunk, again).await;
-                note_failed(landing.as_ref(), &wrote);
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&wrote);
+                }
                 wrote
             }
         }
@@ -1319,9 +1339,11 @@ impl Upload for RemoteUpload {
         match self {
             Self::Mem(u) => u.commit().await,
             Self::S3(u) => {
-                let (upload, landing) = *u;
+                let (upload, lanes) = *u;
                 let committed = upload.commit().await;
-                note_failed(landing.as_ref(), &committed);
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&committed);
+                }
                 committed
             }
         }
@@ -1331,14 +1353,13 @@ impl Upload for RemoteUpload {
         match self {
             Self::Mem(u) => u.flight(rest).await,
             Self::S3(u) => {
-                let (upload, landing) = &mut **u;
-                if let Some((landing, key)) = landing {
-                    landing.at_question();
-                    landing.note_asked(key);
+                let (upload, lanes) = &mut **u;
+                if let Some(lanes) = lanes {
+                    lanes.at_question();
                 }
                 let flight = upload.flight(rest).await;
-                if let Some((landing, _)) = landing {
-                    landing.answered(flight.as_ref().copied());
+                if let Some(lanes) = lanes {
+                    lanes.landing.answered(flight.as_ref().copied());
                 }
                 flight
             }
