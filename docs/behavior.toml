@@ -1436,6 +1436,16 @@ recovered_by = "sim::`run::tests::wal_seam::a_forced_snapshot_clears_the_refused
 
 [[row]]
 table = "Restore"
+id = "REST-22"
+circumstance = "A file of the chain grows the database over a page that neither it nor a later file of the chain holds, a new page or one a shrink dropped. SQLite writes every page it grows into, so the replica is missing it. The lock page is never written and does not count"
+response = "refuse, `RestoreError::File` with `FileFault::PageNotWritten`, naming the lowest such page and the file that grew over it (`docs/decisions/D761.md`). Judged where the chain ends: a later file may write the page or cut the database back below it. Past 1,024 separate runs of unwritten pages the highest are not tracked, and the chain is refused with `FileFault::TooManyUnwrittenRuns` unless a later file cuts below them. `lsr verify` and the scheduled verify run the same restore and report it"
+signal = "exit 1; the error names the file and the page. Go's restore fails on a plain growth, and after a shrink restores the older copy of the page and exits 0"
+at_risk = "None from the restore"
+recovery = "Restore to a transaction before the file, or wait for the next level-9 snapshot"
+detected_by = "core::`a_growth_that_skips_a_page_is_refused`, core::`a_page_a_shrink_dropped_and_the_regrowth_left_out_is_refused`, core::`a_page_left_out_in_the_kept_part_is_judged_after_the_rest_is_planned_again`, core::`past_the_runs_tracked_a_fill_of_every_page_is_still_refused`, core::`the_runs_say_what_a_set_of_pages_says`, core::`a_page_the_database_grew_over_and_no_file_holds_is_unrestorable`, core::`a_page_the_database_grew_over_and_no_file_holds_fails_to_restore`"
+
+[[row]]
+table = "Restore"
 id = "REST-6"
 circumstance = "A store read fails"
 response = "refuse. Every restore (the library's, the sidecar's at start, the command's) reads through the retry layer, so a passing failure is sent again first, up to 5 tries (docs/decisions/D764.md)"
@@ -1475,7 +1485,7 @@ signal = "none"
 at_risk = "A restored database that no commit made"
 recovery = "None in restore. Only a comparison with the live database finds it (VERIFY-3)"
 no_test = "accepted, undetected"
-notes = "Accepted limit (L1). It is why BOOT-18 and BOOT-19 are silent at restore"
+notes = "Accepted limit (L1). It is why BOOT-18 and BOOT-19 are silent at restore. One part of a missing change does show, a page the database grew over that no file holds, and is refused (REST-22)"
 
 [[row]]
 table = "Restore"
