@@ -106,6 +106,67 @@ fn a_panic_keeps_what_is_left_in_health_and_the_deadline_report() {
     assert!(staged_not_uploaded >= Some(1), "{stopped:?}");
 }
 
+/// A panic that recurs after each boot waits longer each time, to the cap, and health keeps
+/// saying `Bug` while the booted engine runs, until it has run for `MAX_BACKOFF` without one.
+/// The next panic then waits as a first one.
+#[test]
+fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: retrying_every(Duration::from_secs(10)),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    moved_until(&replicator, &clock, (POLL, 240), caught_up);
+    // The clock time from the panic numbered `seen` to the next, in seconds.
+    let next_panic = |seen: u64| {
+        let from = clock.now();
+        moved_until(&replicator, &clock, (POLL, 400), |h| {
+            h.counters.panics > seen
+        });
+        clock.now().saturating_duration_since(from).as_secs()
+    };
+    faulty.upload_panics.store(7, Ordering::SeqCst);
+    site.commit(1);
+    next_panic(0);
+    for (seen, want) in (1..).zip([10, 20, 40, 80, 160, 300]) {
+        let waited = next_panic(seen);
+        assert!(
+            (want..=want + 3).contains(&waited),
+            "the wait after panic {seen} was {waited} s, not {want}"
+        );
+    }
+    // The eighth upload goes through: the engine booted and runs, and still says why it waited.
+    let running = moved_until(&replicator, &clock, (POLL, 400), caught_up);
+    assert_eq!(
+        running.task(Task::Sync).map(|d| d.cause),
+        Some(DegradedCause::Bug),
+        "{running:?}"
+    );
+    clock.advance(lsr_core::MAX_BACKOFF);
+    wait(&replicator, |h| !h.is_degraded());
+    faulty.upload_panics.store(2, Ordering::SeqCst);
+    site.commit(1);
+    next_panic(7);
+    let waited = next_panic(8);
+    assert!(
+        (10..=13).contains(&waited),
+        "the wait after a clean run was {waited} s, not 10"
+    );
+    assert!(matches!(
+        stopped(&replicator, &clock),
+        StopOutcome::Drained { .. }
+    ));
+}
+
 /// The deadline report while a fresh engine waits counts every staged file past the
 /// newest transaction the replica held, the one staged in the tick that panicked among
 /// them, and none the replica already holds, past the first listing page as well.

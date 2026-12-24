@@ -2,7 +2,7 @@
 //! trying with the capped backoff and the others run, or the actor stops.
 
 use super::*;
-use crate::fault::BugSite;
+use crate::fault::{BugSite, MAX_BACKOFF};
 
 fn degraded(tick: &Tick) -> Option<(Task, DegradedCause, Timestamp)> {
     match event(tick) {
@@ -337,6 +337,46 @@ fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
     rig.commit(2);
     rig.settle(&mut actor, until.unix_millis() + 1);
     assert_eq!(newest_replica_file(&rig), Some(2));
+}
+
+/// A bug met at `now`, and the boot when its wait ends: how long that wait was, and when the
+/// actor booted again.
+fn bug_then_boot(rig: &mut Rig, actor: &mut Actor, now: i64) -> (i64, i64) {
+    let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(now));
+    let Some((_, DegradedCause::Bug, until)) = degraded(&failed) else {
+        panic!("{failed:?}");
+    };
+    let until = until.unix_millis();
+    let boot = rig.tick(actor, until);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    (until - now, until)
+}
+
+/// A boot that succeeds says nothing about a bug met after it: the wait before the next rebuild
+/// goes on doubling, to the cap, and health keeps saying `Bug`, until the engine has run for
+/// [`MAX_BACKOFF`] without one.
+#[test]
+fn a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    let mut booted = T0 + 10;
+    let mut waits = Vec::new();
+    for _ in 0..11 {
+        let (wait, at) = bug_then_boot(&mut rig, &mut actor, booted + 1);
+        waits.push(wait / 1_000);
+        booted = at;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+    let clean = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
+    rig.settle(&mut actor, booted + clean - 1);
+    let state = actor.degraded(Task::Sync).unwrap();
+    assert_eq!((state.cause, state.retries), (DegradedCause::Bug, 11));
+    rig.settle(&mut actor, booted + clean);
+    assert_eq!(actor.degraded(Task::Sync), None);
+    let (wait, _) = bug_then_boot(&mut rig, &mut actor, booted + clean + 1);
+    assert_eq!(wait, 1_000);
 }
 
 /// Another writer stops uploads and maintenance under the default
