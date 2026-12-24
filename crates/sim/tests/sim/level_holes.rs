@@ -10,7 +10,7 @@
 //! the run for, or, with an older level-1 file still waiting below them, for another window.
 
 use lsr_sim::run::run_ops;
-use lsr_sim::{Op, Opts, RecorderEvent, Seed};
+use lsr_sim::{Op, Opts, Reach, RecorderEvent, Seed};
 
 fn commit() -> Op {
     Op::Commit {
@@ -23,31 +23,29 @@ fn ticks(n: usize) -> impl Iterator<Item = Op> {
     std::iter::repeat_n(Op::Tick, n)
 }
 
-#[test]
-fn level_one_files_that_share_a_window_all_reach_level_two() {
-    // The simulator's day ends 6400 seconds into a run, and an idle engine wakes exactly
-    // there: a snapshot it takes then is stamped at its window's first instant. Start two
-    // hours later, which moves no level's window, and stay idle for less than that day, so no
-    // snapshot window opens before the files this is about are written.
-    let mut ops = vec![Op::ClockJump(7_200_000), commit()];
+/// Runs this file's script, started `lead` milliseconds into the run, and returns what it put
+/// at levels 1, 2 and 9, in order (level, first and last transaction), with what it reached. The
+/// times in the script's comments are seconds after the lead of the first scenario below.
+fn script(lead: i64) -> (Vec<(u8, u64, u64)>, Reach) {
+    let mut ops = vec![Op::ClockJump(lead), commit()];
     // The first sync, the first files of every level, and then an idle stretch (a tick goes to
     // the engine's next wake): the first window of level 2 opens and closes, so what follows is
     // the engine's steady state, whose maintenance passes list only what each one decides from
     // and plan from a listing carried over from the pass before.
     ops.extend(ticks(12));
-    // The next commit's ticks reach a boundary where the windows of levels 1 and 2 (30 seconds
-    // and five minutes) both open.
+    // The next commit's ticks land, at 150, in a new window of both level 1 (30 seconds) and
+    // level 2 (five minutes).
     ops.push(Op::ClockJump(30_000));
     ops.push(commit());
     ops.extend(ticks(3));
-    // Commits at the boundary: level 1 and level 2 take them, and the engine goes idle.
+    // More commits behind those: level 1 takes the first in its own window, and the engine goes
+    // idle.
     ops.push(commit());
     ops.extend(ticks(4));
     ops.push(commit());
     ops.extend(ticks(6));
-    // Second 375, 25 seconds before level 2's next window: level 1 is compacted in its own
-    // window, and then a writer that never lets the engine idle leaves 73 level-0 files
-    // behind it, which one compaction takes.
+    // At 465, in level 2's next window, levels 1 and 2 take what waits. Then a writer that never
+    // lets the engine idle leaves 73 level-0 files behind, which one compaction takes.
     ops.push(Op::ClockJump(255_000));
     ops.push(commit());
     ops.extend(ticks(4));
@@ -57,7 +55,7 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
         ops.push(commit());
         ops.push(Op::Tick);
     }
-    // The idle engine wakes at second 400, where the windows of levels 1 and 2 both open.
+    // The idle engine wakes at 700, where level 2's next window opens.
     ops.extend(ticks(14));
     let opts = Opts {
         record: true,
@@ -67,11 +65,11 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
         Ok(report) => report,
         Err(failure) => panic!("{}", failure.violation),
     };
-    let puts: Vec<(u8, u64, u64)> = report
+    let puts = report
         .remote_events
         .iter()
         .filter_map(|event| match event {
-            RecorderEvent::Put { key, .. } if matches!(key.level().get(), 1 | 2) => Some((
+            RecorderEvent::Put { key, .. } if matches!(key.level().get(), 1 | 2 | 9) => Some((
                 key.level().get(),
                 key.range().min().get(),
                 key.range().max().get(),
@@ -79,12 +77,23 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
             RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
         })
         .collect();
-    // Levels 1 and 2 start above the first snapshot, at transaction 2. Then come the files of
-    // the boundary after the idle stretch and of the commits that follow it; then, at second
-    // 400, one level-1 file of every file behind the last (73, fewer than one compaction takes,
+    (puts, report.reach)
+}
+
+#[test]
+fn level_one_files_that_share_a_window_all_reach_level_two() {
+    // The simulator's day ends 6400 seconds into a run, and an idle engine wakes exactly
+    // there: a snapshot it takes then is stamped at its window's first instant. Start two
+    // hours later, which moves no level's window, and stay idle for less than that day, so no
+    // snapshot window opens before the files this is about are written.
+    let (puts, reach) = script(7_200_000);
+    // One snapshot, the first (the end of the run takes the next day's, after these). Levels 1
+    // and 2 start above it, at transaction 2. Then come the files of the commits after the idle
+    // stretch; then one level-1 file of every file behind (73, fewer than one compaction takes,
     // `MAX_INPUTS`), one more written after that compaction, and one level-2 file over
     // everything level 1 holds above its own.
     let expected = [
+        (9, 1, 1),
         (1, 2, 2),
         (2, 2, 2),
         (1, 3, 5),
@@ -97,5 +106,28 @@ fn level_one_files_that_share_a_window_all_reach_level_two() {
         (2, 9, 82),
     ];
     assert!(puts.starts_with(&expected), "{puts:?}");
-    assert!(report.reach.get("levels.Joins") > 0, "{:?}", report.reach);
+    assert!(reach.get("levels.Joins") > 0, "{reach:?}");
+}
+
+#[test]
+fn a_days_snapshot_between_the_levels_leaves_no_level_one_file_behind() {
+    // The second day starts 92,800 seconds into the run, 165 after this lead. Its snapshot, the
+    // only one that day, is taken while the level-1 file of transactions 7 and 8 waits for
+    // level 2, and every level-1 file still reaches level 2.
+    let (puts, _) = script(92_635_000);
+    let expected = [
+        (9, 1, 1),
+        (1, 2, 2),
+        (2, 2, 2),
+        (1, 3, 5),
+        (1, 6, 6),
+        (2, 3, 6),
+        (1, 7, 8),
+        (9, 1, 9),
+        (1, 9, 81),
+        (2, 7, 81),
+        (1, 82, 82),
+        (2, 82, 82),
+    ];
+    assert!(puts.starts_with(&expected), "{puts:?}");
 }
