@@ -677,10 +677,13 @@ fn an_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests(
 /// still books the next one two minutes later (`docs/decisions/D614.md`), until a whole listing
 /// finds nothing to do; the next compaction window starts the checks again.
 ///
-/// The 83 is predicted by a script that replays the rules of `maintain/short.rs` over this hour
-/// (it gives the steady hour the 255 of [`CAUSES`]): 7 for the first minute's
-/// three level-1 compactions and its level-2 one, 2 more for the level-2 one of the last files,
-/// 2 for each of 23 level-0 checks, and 4 whole listings of 7 (level 1 takes three pages).
+/// The 84 is measured, and a replay of the rules of `maintain/short.rs` agrees: 8 for the
+/// minute's four level-1 compactions and its first level-2 one, 2 more for the level-2 one of
+/// the last files, 2 for each of 23 level-0 checks, and 4 whole listings of 7 (level 1 takes
+/// three pages). The fourth level-1 compaction holds one file. The last commit lands as the
+/// window at 60 s opens, and after [`state::FAIR_SHARE`] uploads with no listing between,
+/// maintenance goes ahead of the upload: it lists level 0 without that file, which then waits
+/// for the window at 90 s and costs one more listing of level 0.
 ///
 /// Go v0.5.21 makes about 24 in the same hour, read from its code and not measured: 2 for each
 /// of three level-1 compactions (the sources, then a forced level-0 sweep, `db.go:3682-3683`),
@@ -694,7 +697,7 @@ fn an_idle_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requ
         requests: 92,
         ..STEADY
     });
-    assert_lists(&seen, 83);
+    assert_lists(&seen, 84);
 }
 
 /// A database that stays idle costs no request: once every window its last write left open has
@@ -725,7 +728,7 @@ fn a_database_that_stays_idle_is_never_listed() {
 /// ends the level-0 checks, at most 15 minutes after the one before it, and the next commit
 /// starts them again, so they run for most of the hour.
 ///
-/// The 97 is predicted by the same replay as the 83 above: 26 for the level-1 and level-2
+/// The 97 is measured, and the same replay predicted it: 26 for the level-1 and level-2
 /// compactions of six commits, 3 for the level-3 one, 2 for each of 24 level-0 checks, and 4
 /// whole listings of 5.
 ///
