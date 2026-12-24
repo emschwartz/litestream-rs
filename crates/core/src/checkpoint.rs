@@ -662,7 +662,7 @@ impl<W: WalSource, P: PageSource, C: Checkpointer, L: Role> Protocol<'_, W, P, C
         let committed = self.wal.committed().map_err(Fault::from_source)?;
         // After the committed read, so the file's created-at time follows every
         // transaction it carries (see `Env::clock`).
-        let stamp = self.clock.now();
+        let stamp = self.clock.wall();
         wal_barrier(&mut *self.wal)?;
         // Uncapped: a seal that stopped at the cap would checkpoint frames it has not staged.
         let cfg = SyncConfig { cap: None };

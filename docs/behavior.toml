@@ -638,7 +638,7 @@ response = "continue. The seal is stamped after the barrier is held, so the comm
 signal = "None"
 at_risk = "None"
 recovery = "None needed"
-detected_by = "core::`a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed`, sim::`a_commit_before_the_barrier_is_not_stamped_before_it`; plant::`seal-stamped-at-checkpoint-start`"
+detected_by = "core::`a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed`, core::`a_seal_after_a_suspend_is_stamped_with_the_wall_clock`, sim::`a_commit_before_the_barrier_is_not_stamped_before_it`; plant::`seal-stamped-at-checkpoint-start`"
 notes = "As RUN-25, under the per-read clock law"
 
 [[row]]
