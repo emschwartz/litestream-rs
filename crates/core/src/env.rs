@@ -26,7 +26,8 @@ pub trait Clock: Send + Sync {
     }
 
     /// How far [`Self::wall`] reads ahead of [`Self::now`], in milliseconds (below zero: behind).
-    /// The wall clock is read first, so it is never taken as further ahead than it is.
+    /// The wall clock is read first, so it is never taken as further ahead than it is. An override
+    /// must answer `wall() - now()` as read in that order: never more, or a window opens early.
     fn wall_ahead(&self) -> i64 {
         let wall = self.wall().unix_millis();
         wall.saturating_sub(self.now().unix_millis())
