@@ -255,9 +255,9 @@ pub(super) struct BootStaged {
 /// otherwise it becomes the suspect and the boot fails with `StagedLost`, to read it again on
 /// the next try. A pass that finds nothing wrong leaves `suspect` as it was: the boot clears it
 /// once it is booted, so a boot that stops part-way (a takeover to record) keeps the doubt
-/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow the file before it is deleted,
-/// with all after it, once a second pass agrees, which reads the replica's newest file whole if the
-/// answer rests on it; two passes that disagree retry the boot.
+/// `Actor::doubt_newest_read` raised on an earlier try. The first pending file that does not follow
+/// the file before it is deleted, with all after it, once a second pass agrees, which reads the
+/// replica's newest file whole if the answer rests on it; two passes that disagree retry the boot.
 ///
 /// The listing leaves a torn newest key unconfirmed, for its staged copy to
 /// be uploaded over it. When that copy is the file refused and a read finds
@@ -746,6 +746,9 @@ impl Actor {
                 return self.or_local(env, tick, now).await;
             }
         };
+        if listed.inventory.newest() > listed.gate.local {
+            self.no_course_below();
+        }
         // A local course's attempts wait on the upload task, not the sync task.
         let task = self.boot_task();
         let empty = std::mem::take(&mut listed.empty);

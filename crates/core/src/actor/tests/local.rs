@@ -923,27 +923,30 @@ fn l0(n: u64) -> FileKey {
     FileKey::new(Level::ZERO, TxidRange::single(Txid::new(n).unwrap()))
 }
 
-/// The replica holds transactions 1 to 3 and staging only 2: its newest file was deleted
+/// The replica holds transactions 1 to `newest` and staging only 2: its newest files were deleted
 /// and an older one put back, as an operator restoring an old copy of the directory leaves
 /// it. The WAL still holds everything from the end of 2.
-fn staging_behind() -> Rig {
+fn staging_behind(newest: u8) -> Rig {
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
     let (mut rig, mut actor) = caught_up();
     commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
     let two = block_on(rig.staging.inner.read(&l0(2), 0, all)).unwrap();
-    commit_and_settle(&mut rig, &mut actor, 3, T0 + 1);
+    for n in 3..=newest {
+        commit_and_settle(&mut rig, &mut actor, n, T0 + 1);
+    }
     let held: Vec<FileKey> = staged(&rig).into_iter().map(l0).collect();
     block_on(rig.staging.inner.delete(&held)).unwrap();
     super::second_writer::put_whole(&rig.staging.inner, &l0(2), &two);
     assert_eq!(staged(&rig), vec![2]);
-    assert_eq!(ranges(&rig.remote), vec![(1, 1), (2, 2), (3, 3)]);
+    let all: Vec<_> = (1..=u64::from(newest)).map(|n| (n, n)).collect();
+    assert_eq!(ranges(&rig.remote), all);
     rig
 }
 
 /// [`staging_behind`], restarted with the store down and a commit made, on a local course
 /// that began at transaction 4 and staged its own transaction 4.
 fn course_begun_behind() -> (Rig, Actor, i64) {
-    let mut rig = staging_behind();
+    let mut rig = staging_behind(3);
     down(&rig);
     let mut actor = Actor::new(cfg());
     let at = (T0 + 1_000).saturating_add(bound());
@@ -974,6 +977,83 @@ fn a_course_begun_behind_the_replica_stops_for_another_writer() {
     assert_eq!(ranges(&rig.remote), before);
 }
 
+/// The replica's file `n` reads torn from here on; what it held, and what it reads as.
+fn read_torn(rig: &Rig, n: u64) -> (Vec<u8>, Vec<u8>) {
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let whole = block_on(rig.remote.inner.read(&l0(n), 0, all)).unwrap();
+    let mut torn = whole.clone();
+    torn[0] ^= 0xFF;
+    *torn.last_mut().unwrap() ^= 0xFF;
+    super::second_writer::put_whole(&rig.remote.inner, &l0(n), &torn);
+    (whole, torn)
+}
+
+/// The replica's file `n` still holds `torn`: nothing was put over it. It then reads whole
+/// again, and the boot continues from it and replicates every commit through `last`.
+fn heals_untouched(
+    rig: &mut Rig,
+    actor: &mut Actor,
+    (n, whole, torn): (u64, &[u8], &[u8]),
+    last: u8,
+    now: i64,
+) {
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    let held = block_on(rig.remote.inner.read(&l0(n), 0, all)).unwrap();
+    assert!(held == torn, "file {n} was put over");
+    super::second_writer::put_whole(&rig.remote.inner, &l0(n), whole);
+    no_stop(&run(rig, actor, now, now.saturating_add(600_000)));
+    assert_eq!(restored(rig), last);
+}
+
+/// Staging is behind the replica, whose listing answers and whose newest file reads torn. The
+/// listing says that a course would number transactions the replica holds, so none begins, and
+/// none does when the store goes down after it either. A boot that read the file torn once more
+/// would put the course's file over it, although only the reads were bad (docs/decisions/D766.md).
+#[test]
+fn no_course_begins_below_a_newest_file_that_does_not_read() {
+    for outage in [false, true] {
+        let mut rig = staging_behind(3);
+        rig.commit(4);
+        let (whole, torn) = read_torn(&rig, 3);
+        let mut actor = Actor::new(cfg());
+        run(&mut rig, &mut actor, T0 + 1_000, T0 + 5_000);
+        if outage {
+            down(&rig);
+        }
+        let at = (T0 + 5_000).saturating_add(bound());
+        run(&mut rig, &mut actor, T0 + 5_000, at);
+        let course = is_local(&actor);
+        up(&rig);
+        run(&mut rig, &mut actor, at, at + 60_000);
+        heals_untouched(&mut rig, &mut actor, (3, &whole, &torn), 4, at + 60_000);
+        assert!(!course, "outage: {outage}");
+    }
+}
+
+/// A course begun during an outage, with staging two transactions behind the replica, has
+/// staged one file when the store answers. The listing shows the replica above it, and the
+/// replica's newest file reads torn: the course ends, and its next file never takes the
+/// newest one's id.
+#[test]
+fn a_course_ends_when_a_listing_shows_the_replica_above_it() {
+    let mut rig = staging_behind(4);
+    let (_, torn) = read_torn(&rig, 4);
+    down(&rig);
+    let mut actor = Actor::new(cfg());
+    let at = (T0 + 1_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 1_000, at);
+    assert!(is_local(&actor));
+    assert_eq!(staged(&rig), vec![2, 3]);
+    up(&rig);
+    run(&mut rig, &mut actor, at, at + 60_000);
+    rig.commit(5);
+    run(&mut rig, &mut actor, at + 60_000, at + 120_000);
+    assert_eq!(staged(&rig), vec![2, 3]);
+    let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
+    assert!(block_on(rig.remote.inner.read(&l0(4), 0, all)).unwrap() == torn);
+    assert!(!is_local(&actor));
+}
+
 /// Every page the replica restores to at `target`, by its fill byte.
 fn restored_pages(rig: &Rig, target: RestoreTarget) -> Vec<u8> {
     let sink = MemSink::new();
@@ -984,10 +1064,11 @@ fn restored_pages(rig: &Rig, target: RestoreTarget) -> Vec<u8> {
 
 /// The staged 3 is torn, and every replica file reads back torn. The boot cannot upload the staged
 /// 3 or anything after it, records a takeover through 4, deletes both and then fails, so
-/// staging ends at 2. The store then goes down for as long as a course waits for. No course may begin there: its files would be a second 3 and 4, and a boot
-/// that read only the replica's 4 torn would put the second 4 over it, on top of the first 3.
-/// A restore to 4 would then exit 0 with a page 2 and a page 3 no commit left side by side. The
-/// boot that reads the replica snapshots above 4 instead (docs/decisions/D643.md).
+/// staging ends at 2. The store then goes down for as long as a course waits for. No course may
+/// begin there: its files would be a second 3 and 4, and a boot that read only the replica's 4 torn
+/// would put the second 4 over it, on top of the first 3. A restore to 4 would then exit 0 with a
+/// page 2 and a page 3 no commit left side by side. The boot that reads the replica snapshots above
+/// 4 instead (docs/decisions/D643.md).
 #[test]
 fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     let all = ReadLen::new(ReadLen::MAX_RAW).unwrap();
@@ -1012,8 +1093,8 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     let files: Vec<(FileKey, Vec<u8>, Vec<u8>)> = (listed.files().iter())
         .map(|info| {
             let whole = read(&rig, info.key);
-            // At both ends: the boot compares the newest file with its staged copy by its last bytes
-            // alone (docs/decisions/D766.md), and reads the others from their first.
+            // At both ends: the boot compares the newest file with its staged copy by its last
+            // bytes alone (docs/decisions/D766.md), and reads the others from their first.
             let mut torn = whole.clone();
             torn[0] ^= 0xFF;
             *torn.last_mut().unwrap() ^= 0xFF;
@@ -1025,15 +1106,17 @@ fn no_course_begins_below_the_files_a_failed_boot_dropped() {
     }
 
     let mut actor = Actor::new(cfg());
-    run(&mut rig, &mut actor, T0 + 1_000, T0 + 5_000);
+    run(&mut rig, &mut actor, T0 + 1_000, T0 + 3_000);
     assert_eq!(staged(&rig), vec![2]);
     assert_eq!(
         rig.takeover.map(|record| record.txid()),
         Some(Txid::new(4).unwrap())
     );
+    // Before the next boot lists the 4 over the staged 2, which would hold a course back without
+    // the record (docs/decisions/D766.md).
     down(&rig);
-    let at = (T0 + 5_000).saturating_add(bound());
-    run(&mut rig, &mut actor, T0 + 5_000, at);
+    let at = (T0 + 3_000).saturating_add(bound());
+    run(&mut rig, &mut actor, T0 + 3_000, at);
     up(&rig);
     let course = is_local(&actor);
     rig.wal.append_tx(&[(pg(3), fill(50))], nz(3));
