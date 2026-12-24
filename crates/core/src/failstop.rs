@@ -94,24 +94,7 @@ pub const fn trip(stopped: Option<StopCause>, refused_at_boot: bool) -> Option<T
     match (stopped, refused_at_boot) {
         (Some(StopCause::Shutdown) | None, false) => None,
         (Some(StopCause::Shutdown) | None, true) => Some(Trip::RefusedAtStart),
-        (
-            Some(
-                cause @ (StopCause::StoreDenied
-                | StopCause::StoreRefused
-                | StopCause::RemoteCorrupt
-                | StopCause::RootRefused(_)
-                | StopCause::OtherWriter
-                | StopCause::RemoteRegressed
-                | StopCause::WalCorrupt
-                | StopCause::WalTruncated
-                | StopCause::WalUnlinked
-                | StopCause::WalSyncFailed
-                | StopCause::PageSizeChanged { .. }
-                | StopCause::ConditionalWritesUnsupported
-                | StopCause::Bug),
-            ),
-            _,
-        ) => Some(Trip::Stopped(cause)),
+        (Some(cause @ StopCause::OtherWriter), _) => Some(Trip::Stopped(cause)),
     }
 }
 

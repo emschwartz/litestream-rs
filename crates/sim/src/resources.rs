@@ -59,7 +59,6 @@ pub fn list_calls(files_per_level: impl IntoIterator<Item = u64>) -> u64 {
 pub struct CheckpointTally {
     passive: Rc<Cell<u32>>,
     truncate: Rc<Cell<u32>>,
-    full: Rc<Cell<u32>>,
     backlog: Rc<Cell<u32>>,
 }
 
@@ -70,7 +69,6 @@ impl CheckpointTally {
         match mode {
             CheckpointMode::Passive | CheckpointMode::PassiveWaiting => self.passive.get(),
             CheckpointMode::Truncate => self.truncate.get(),
-            CheckpointMode::Full => self.full.get(),
             CheckpointMode::Backlog => self.backlog.get(),
         }
     }
@@ -81,7 +79,6 @@ impl CheckpointTally {
         self.passive
             .get()
             .saturating_add(self.truncate.get())
-            .saturating_add(self.full.get())
             .saturating_add(self.backlog.get())
     }
 }
@@ -115,7 +112,6 @@ impl<C: Checkpointer> Checkpointer for CountingCheckpointer<C> {
             // The PASSIVE ahead of a TRUNCATE, under the same barrier and per-tick bound.
             CheckpointMode::Passive | CheckpointMode::PassiveWaiting => &self.tally.passive,
             CheckpointMode::Truncate => &self.tally.truncate,
-            CheckpointMode::Full => &self.tally.full,
             // Not a PASSIVE under the barrier, which the per-tick bound counts: the copy before it.
             CheckpointMode::Backlog => &self.tally.backlog,
         };
