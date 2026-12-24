@@ -126,12 +126,12 @@ recovered_by = "sim::`wal_rewritten_same_length`, sim::`wal_regrown_same_salts_d
 [[row]]
 table = "Boot"
 id = "BOOT-11"
-circumstance = "A pending staged file does not start where the file before it ended in the WAL (or at a generation's first frame), names no WAL range or leaves a gap in the transactions. A second pass must agree before anything is deleted (`actor/boot.rs`). A file that does not read whole is BOOT-5's"
+circumstance = "A pending staged file does not start where the file before it ended in the WAL (or at a generation's first frame), names no WAL range or leaves a gap in the transactions. A second pass must agree before anything is deleted (`actor/boot.rs`), and when the answer rests on where the replica's newest file ended, that pass reads that file whole and verifies it. A file that does not read whole is BOOT-5's"
 response = "The file and all after it are deleted unpublished. If the position still continues, the WAL stages them again: continue. Otherwise snapshot, `StagedUnverified { from }` Before deleting, the engine has the driver keep a takeover record through what the deleted files vouched for (`Event::TakeoverWanted`, BOOT-30), so a crash before the snapshot does not make the next boot refuse them."
 signal = "none, or `staged_unverified`"
 at_risk = "When a snapshot follows: the restore points of the deleted files. No committed data"
 recovery = "Automatic"
-detected_by = "sim::`pending_file_that_does_not_chain`, core::`a_pending_file_that_skips_a_range_is_refused`, core::`a_full_file_that_neither_follows_nor_starts_the_generation_is_refused`; plant::`pending-chain-unchecked`"
+detected_by = "sim::`pending_file_that_does_not_chain`, core::`a_pending_file_that_skips_a_range_is_refused`, core::`a_full_file_that_neither_follows_nor_starts_the_generation_is_refused`, core::`a_replica_header_with_other_salts_refuses_no_pending_file`; plant::`pending-chain-unchecked`, plant::`pending-file-refused-on-a-bare-header`"
 recovered_by = "sim::`pending_file_that_does_not_chain`"
 notes = "Not a refusal: a pending file from a WAL generation that is gone, which is uploaded as staged and followed by the boot's snapshot (core `pending_files_from_a_gone_generation_are_uploaded_before_the_snapshot`), or one the WAL moved on from after a plain crash"
 
@@ -289,24 +289,24 @@ notes = "Under the block crash law the simulator undoes each unsynced unlink by 
 [[row]]
 table = "Boot"
 id = "BOOT-25"
-circumstance = "The store is unreachable from the start of the process: boot attempts have failed for 15 seconds with the replica's listing never answering, and every staged file reads whole, each continues the one before it, and the WAL continues the newest"
+circumstance = "The store is unreachable from the start of the process: boot attempts have failed for 15 seconds with the replica's listing never answering (or with its newest file not reading, BOOT-14, while staging reaches past it), and every staged file reads whole, each continues the one before it, and the WAL continues the newest"
 response = "The local course: sync steps stage files and checkpoints run on their proofs from local state, as Go's do through an outage. Nothing is uploaded, pruned or compacted. A course's own TRUNCATE checkpoint is followed into the new generation without a snapshot, as a booted engine's is (CKPT-4). A step that would need a snapshot ends the course (BOOT-29). Boot attempts go on by the fault's policy, paced by the upload task, and take their turn behind the course's steps."
 signal = "The boot failure's own: `Retrying`, then `Degraded` on the upload task with the store's cause. The engine reports neither booted nor listed. No event of its own"
 at_risk = "Lag grows until the boot succeeds; the WAL does not. Writes held at the start are released at the same 15 seconds (docs/decisions/D207.md)"
 recovery = "Automatic when the store answers (BOOT-28)"
-detected_by = "core::`a_restart_during_an_outage_stages_and_checkpoints_from_local_state`, core::`the_course_begins_at_the_bound_and_not_before`, core::`nothing_is_uploaded_before_a_boot_lists_the_replica`, core::`boot_attempts_wait_on_the_upload_task_while_the_course_runs`, core::`a_due_boot_attempt_waits_its_turn_behind_the_courses_steps`, core::`a_courses_truncate_takes_no_snapshot`, sim::`store_down_across_a_restart`, sim::`store_returns_refusing`, sim::`store_down_and_the_course_truncates`; plant::`no-local-course`, plant::`local-course-uploads`"
+detected_by = "core::`a_restart_during_an_outage_stages_and_checkpoints_from_local_state`, core::`the_course_begins_at_the_bound_and_not_before`, core::`nothing_is_uploaded_before_a_boot_lists_the_replica`, core::`boot_attempts_wait_on_the_upload_task_while_the_course_runs`, core::`a_due_boot_attempt_waits_its_turn_behind_the_courses_steps`, core::`a_courses_truncate_takes_no_snapshot`, core::`a_course_begins_when_the_replicas_newest_file_does_not_read`, sim::`store_down_across_a_restart`, sim::`store_returns_refusing`, sim::`store_down_and_the_course_truncates`; plant::`no-local-course`, plant::`local-course-uploads`, plant::`unread-newest-file-begins-no-course`"
 notes = "The scenario holds every call on the replica down across a restart and 40 commits after it, and asserts the WAL never holds more than 32 frames (the claim was written down before the run; with the course planted out it holds 77). docs/decisions/D220.md"
 
 [[row]]
 table = "Boot"
 id = "BOOT-26"
-circumstance = "The same outage, but staging is empty, a staged file does not read whole or does not continue the one before it, the WAL does not continue the newest staged file, the takeover record names a transaction past the newest staged file (a boot deleted staged files the replica holds and then failed, or `lsr trust-local` or a restore wrote it), or a drain is on"
-response = "No course: the engine stays unbooted, and stages and checkpoints nothing until the replica's listing answers. The judgment is made once per process (it reads every staged file); a read that failed judges nothing, and the next failed attempt asks again"
+circumstance = "The same outage, but staging is empty, a staged file does not read whole or does not continue the one before it, the WAL does not continue the newest staged file, the takeover record names a transaction past the newest staged file (a boot deleted staged files the replica holds and then failed, or `lsr trust-local` or a restore wrote it), a listing this process got showed a transaction past the newest staged file, or a drain is on"
+response = "No course: the engine stays unbooted, and stages and checkpoints nothing until a boot succeeds. The judgment is made once per process (it reads every staged file); a read that failed judges nothing, and the next failed attempt asks again"
 signal = "As BOOT-23"
-at_risk = "The WAL grows for as long as the outage lasts, as it did before. Go takes a local snapshot here and carries on"
-recovery = "Automatic when the store answers"
-detected_by = "core::`staging_that_does_not_read_whole_begins_no_course`, core::`staged_files_that_do_not_chain_begin_no_course`, core::`a_wal_that_does_not_continue_staging_begins_no_course`, core::`empty_staging_begins_no_course`, core::`a_failed_read_during_the_try_leaves_it_open`, core::`a_drain_begins_no_course`, core::`no_course_begins_below_the_files_a_failed_boot_dropped`; plant::`local-course-without-agreement`, plant::`local-course-below-the-takeover-record`"
-notes = "Only a boot numbers a snapshot (it must know the replica's newest transaction), so a course never takes one. Below a takeover record a course would give new content to ids the replica holds (docs/decisions/D643.md)"
+at_risk = "The WAL grows for as long as the outage lasts, as it did before, or, below what a listing showed, for as long as the replica's newest file does not read. Go takes a local snapshot here and carries on"
+recovery = "Automatic when the store answers and the replica's newest file reads; one damaged for good is BOOT-14's"
+detected_by = "core::`staging_that_does_not_read_whole_begins_no_course`, core::`staged_files_that_do_not_chain_begin_no_course`, core::`a_wal_that_does_not_continue_staging_begins_no_course`, core::`empty_staging_begins_no_course`, core::`a_failed_read_during_the_try_leaves_it_open`, core::`a_drain_begins_no_course`, core::`no_course_begins_below_the_files_a_failed_boot_dropped`, core::`no_course_begins_below_a_newest_file_that_does_not_read`; plant::`local-course-without-agreement`, plant::`local-course-below-the-takeover-record`, plant::`course-below-a-listed-transaction`"
+notes = "Only a boot numbers a snapshot (it must know the replica's newest transaction), so a course never takes one. Below a takeover record, or below what a listing showed, a course would give new content to ids the replica holds (docs/decisions/D643.md, docs/decisions/D766.md)"
 
 [[row]]
 table = "Boot"
@@ -322,12 +322,12 @@ notes = "Staging behind the replica is out of scope (docs/decisions/D435.md); th
 [[row]]
 table = "Boot"
 id = "BOOT-29"
-circumstance = "During a local course: a sync step finds the WAL no longer continues staging (the next file would be a snapshot), the engine is rebuilt after a reported bug, or a failed boot attempt left the course's newest file gone"
+circumstance = "During a local course: a sync step finds the WAL no longer continues staging (the next file would be a snapshot), the engine is rebuilt after a reported bug, a failed boot attempt left the course's newest file gone, or a boot attempt's listing shows the replica past the newest staged file"
 response = "The course ends and the engine is unbooted again. Its files stay at level 0, where the boot judges them as any staged files (BOOT-28), and this process does not try a course again. A step of the course that merely fails is the sync task's failure and no boot failure. A requested snapshot waits for the boot, and a draining course syncs without checkpointing"
 signal = "None of its own"
-at_risk = "The WAL grows until the store answers"
-recovery = "Automatic when the store answers"
-detected_by = "core::`a_step_that_needs_a_snapshot_ends_the_course`, core::`a_rebuild_ends_the_course`, core::`a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course`, core::`a_failed_local_step_is_no_boot_failure`, core::`a_requested_snapshot_waits_for_the_boot`, core::`a_draining_course_syncs_without_checkpointing`, core::`the_course_wakes_for_its_checkpoint_schedule`, core::`a_refusal_during_the_course_holds_the_start_and_keeps_the_course`"
+at_risk = "The WAL grows until the store answers and the replica's newest file reads"
+recovery = "Automatic then; a newest file damaged for good is BOOT-14's"
+detected_by = "core::`a_step_that_needs_a_snapshot_ends_the_course`, core::`a_rebuild_ends_the_course`, core::`a_failed_attempt_that_left_the_newest_staged_file_gone_ends_the_course`, core::`a_course_ends_when_a_listing_shows_the_replica_above_it`, core::`a_failed_local_step_is_no_boot_failure`, core::`a_requested_snapshot_waits_for_the_boot`, core::`a_draining_course_syncs_without_checkpointing`, core::`the_course_wakes_for_its_checkpoint_schedule`, core::`a_refusal_during_the_course_holds_the_start_and_keeps_the_course`"
 notes = "A store that refuses (credentials, permissions) during a course stops or degrades the engine by the configured response, and the course goes on underneath"
 
 [[row]]
