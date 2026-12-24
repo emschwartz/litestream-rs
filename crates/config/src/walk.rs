@@ -260,7 +260,12 @@ impl Walk {
             Read::Uint32 => value::read_u32(node, secret).map(|v| v.map(Value::Uint)),
             Read::Bytes => value::read_bytes(node, secret).map(|v| v.map(Value::Bytes)),
             Read::List => value::read_list(node, secret).map(|v| v.map(Value::List)),
-            Read::Any => Ok(Some(Value::Any)),
+            Read::Any => Ok(match &node.kind {
+                NodeKind::Scalar { text, .. } => {
+                    (!node.is_null()).then(|| Value::Str(text.clone()))
+                }
+                NodeKind::Map(_) | NodeKind::Seq(_) => Some(Value::Any),
+            }),
             Read::Duration => value::read_duration(node, secret).map(|v| {
                 v.map(|(d, bare)| {
                     if bare && d != GoDuration::ZERO {

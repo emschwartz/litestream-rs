@@ -25,7 +25,7 @@ lsr-store-fs.workspace = true
 percent-encoding.workspace = true
 rusqlite = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 lsr-replica = { workspace = true, features = ["rusqlite", "testing"] }

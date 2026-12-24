@@ -58,7 +58,7 @@ pub(crate) enum Read {
     Uint32,
     Bytes,
     List,
-    /// Go's `interface{}`: anything.
+    /// Go's `interface{}`: anything, a scalar's text kept for the build to type-check as Go does.
     Any,
     Map(Section),
     Maps(Section),
@@ -230,11 +230,7 @@ const TOP: &[Key] = &[
         Duration,
         NoEffect("litestream-rs's final sync retries on its own schedule"),
     ),
-    key(
-        "shutdown-timeout",
-        Any,
-        NoEffect("litestream-rs bounds shutdown by shutdown-sync-timeout alone"),
-    ),
+    key("shutdown-timeout", Any, Implemented),
     key(
         "part-size",
         Bytes,

@@ -1,8 +1,8 @@
 diff --git a/crates/replica/src/replicator.rs b/crates/replica/src/replicator.rs
-index db3948e40..cf4c9c365 100644
+index abd11d435..95e98eec7 100644
 --- a/crates/replica/src/replicator.rs
 +++ b/crates/replica/src/replicator.rs
-@@ -490,7 +490,11 @@ impl Replicator {
+@@ -533,7 +533,11 @@ impl Replicator {
              return None;
          }
          let deadline = later(self.shared.clock.now(), within);
@@ -14,4 +14,4 @@ index db3948e40..cf4c9c365 100644
 +        })
      }
  
-     /// Stops after syncing and uploading everything committed. The deadline is the earlier of
+     /// Stops after syncing and uploading everything committed when the drain begins; commits

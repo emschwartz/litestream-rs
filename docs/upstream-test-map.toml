@@ -228,7 +228,7 @@ ltx-gauges = "Go's litestream_ltx_files and litestream_ltx_bytes gauges (upstrea
 "TestReplicateCommandUsageMentionsControlSocketConfig" = { reason = "@control-socket-server" }
 "TestReplicateShutdown" = { counterpart = ["lsr-cli::cli::daemon::two_databases_from_one_config_drain_on_sigterm_and_restore", "lsr-cli::cli::daemon::a_second_signal_cuts_the_drain", "lsr-cli::cli::sidecar::a_signal_is_forwarded_and_the_drain_waits_for_the_child", "lsr-cli::cli::sidecar::a_child_that_ignores_the_signal_is_killed_at_the_deadline", "lsr-cli::cli::sidecar::a_child_dying_by_a_signal_is_clean_in_a_shutdown_and_exits_1_outside_one", "lsr-cli::cli::sidecar::a_child_failing_after_the_forwarded_signal_exits_1"] }
 "TestShutdownExecHelper" = { counterpart = ["lsr-cli::cli::sidecar::exec_child", "lsr-cli::cli::sidecar::the_child_runs_after_the_read_lock_and_its_exit_drains_then_exits_0_or_1_as_go"] }
-"TestShutdownTimeoutConfig" = { reason = "`shutdown-timeout` has no effect in v1, which bounds shutdown by `shutdown-sync-timeout` alone: any value is accepted with one warning (lsr-config::config::classes::no_effect_knobs_warn_once_each), and the deadline is lsr-config::config::map::shutdown_sync_timeout_is_the_drain_grace_and_the_shared_deadline." }
+"TestShutdownTimeoutConfig" = { counterpart = "lsr-config::config::map::shutdown_timeout_is_read_as_go_reads_it" }
 "TestReplicateCLI_StartupLogNoDuplicateLevelKey" = { counterpart = "lsr-sidecar::logging::tests::no_line_repeats_a_key" }
 
 ["litestream/cmd/litestream/main_test.go"]

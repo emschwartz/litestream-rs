@@ -27,7 +27,7 @@ Generated from `crates/config/src/keys.rs` by `crates/config/src/keys/table.rs`;
 | `mcp-addr` | Not supported: the MCP server. Accepted only when empty. |
 | `shutdown-sync-timeout` | `Config.shutdown_grace` of every database, and `Plan::shutdown_sync_timeout`. |
 | `shutdown-sync-interval` | No effect: litestream-rs's final sync retries on its own schedule. |
-| `shutdown-timeout` | No effect: litestream-rs bounds shutdown by shutdown-sync-timeout alone. |
+| `shutdown-timeout` | `Plan::shutdown_timeout`: the daemon's bound on its whole shutdown, the `-exec` child's stop included, where it is longer than `shutdown-sync-timeout`. |
 | `part-size` | No effect: Go does not copy a top-level part-size into replicas. |
 | `litestream-rs` | A section; its keys are below. A config shared with Go may carry it: Go reads the file leniently, warns once per start ("configuration contains unrecognized or duplicate key") and ignores the section, so the same file starts either program. |
 
