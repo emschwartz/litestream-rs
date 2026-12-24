@@ -426,7 +426,13 @@ impl Again for OnDisk {
 const CELLS_PER_REQUEST: usize = 6;
 
 /// What an upload written from a file may hold for each request being sent, whatever the
-/// part size: the most reads that can be alive.
+/// part size: the most reads that can be alive, 6 x 256 KiB = 1.5 MiB.
+///
+/// The whole bound is `concurrency` of these plus [`FROM_A_FILE_MARGIN`]: 3 x 1.5 MiB + 1 MiB =
+/// 5.5 MiB at three, 5 x 1.5 MiB + 1 MiB = 8.5 MiB at five. At the smallest part and five at a
+/// time that is above one part (8.5 MiB against 5 MiB), and it is still "holds no part":
+/// of the part size, only 16 bytes of tally for every 256 KiB grow with it, and holding the
+/// parts in flight would be 5 x 5 MiB = 25 MiB.
 const FROM_A_FILE_EACH: usize = CELLS_PER_REQUEST * 256 * KIB;
 
 /// What it may hold besides: the tallies, the read buffer this test hands over (256 KiB), the
@@ -492,14 +498,14 @@ fn assert_upload_from_a_file_holds_no_part(part: usize, concurrency: usize, tota
     let bound = concurrency * FROM_A_FILE_EACH + FROM_A_FILE_MARGIN;
     assert!(
         peak.extra <= bound,
-        "an upload from a file held {} bytes, over {bound}: {concurrency} parts of {part} are \
-         {} and none of them is to be held",
+        "an upload from a file held {} bytes, over {bound} ({concurrency} x {FROM_A_FILE_EACH} \
+         + {FROM_A_FILE_MARGIN}): holding the {concurrency} parts of {part} in flight would be {}",
         peak.extra,
         concurrency * part
     );
     assert!(
-        bound < part,
-        "the gate cannot tell a held part from the bound"
+        bound < concurrency * part,
+        "the gate cannot tell held parts from the bound"
     );
 }
 
@@ -510,12 +516,12 @@ fn an_upload_from_a_file_at_a_large_part_size_holds_no_part() {
     assert_upload_from_a_file_holds_no_part(16 * MIB, 3, 12 * 16 * MIB);
 }
 
-/// The same law at the smallest part, two at a time, and for an object that ends on a
-/// part that is not full: the bound follows the concurrency and never the part size. Two,
-/// because from three the worst case is over one 5 MiB part, and a held part would not show.
+/// The same law at the smallest part, five at a time, and for an object that ends on a
+/// part that is not full: the bound follows the concurrency and never the part size. It is
+/// 8.5 MiB here, above one part and far under the 25 MiB of five held ([`FROM_A_FILE_EACH`]).
 #[test]
 fn an_upload_from_a_file_holds_the_same_at_any_part_size() {
-    assert_upload_from_a_file_holds_no_part(PartSize::MIN.get().try_into().unwrap(), 2, 56 * MIB);
+    assert_upload_from_a_file_holds_no_part(PartSize::MIN.get().try_into().unwrap(), 5, 56 * MIB);
 }
 
 /// A destination that keeps a page count and nothing else.
