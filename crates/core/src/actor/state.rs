@@ -13,7 +13,9 @@ use lsr_ltx::{Timestamp, Txid};
 use super::Actor;
 use crate::fault::{DegradedCause, StopCause};
 use crate::inventory::EmptyLevels;
-use crate::maintain::{MaintainState, Remembered, RetentionMode};
+#[cfg(any(test, feature = "testing"))]
+use crate::maintain::RetentionMode;
+use crate::maintain::{MaintainState, Remembered};
 use crate::verify::LivePages;
 
 /// What the actor is doing.
@@ -441,6 +443,7 @@ impl Actor {
     /// unaffected. The next maintenance tick lists the replica again, so switching it on
     /// resumes deletes at once rather than at the last wait's end. A restart takes the setting
     /// from the [`super::ActorConfig`] it is given.
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_retention(&mut self, retention: RetentionMode) {
         let maintenance = self.kept.cfg.maintenance.clone();
         self.kept.cfg.maintenance = maintenance.with_retention(retention);
@@ -450,6 +453,7 @@ impl Actor {
 
     /// Whether retention deletes anything right now.
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub const fn retention(&self) -> RetentionMode {
         self.kept.cfg.maintenance.retention()
     }

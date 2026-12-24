@@ -669,6 +669,7 @@ impl DegradedCause {
     /// Whether this cause stops the engine: only another writer does. Every other cause keeps
     /// trying in a degraded state, as Go does (`docs/decisions/D610.md`).
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub const fn stops(self) -> bool {
         matches!(self.action(), Action::Stop)
     }
@@ -725,7 +726,7 @@ pub enum Backoff {
 pub enum Policy {
     /// Try again after a wait.
     Retry(Backoff),
-    /// Keep trying in a degraded state, or stop: [`DegradedCause::stops`]
+    /// Keep trying in a degraded state, or stop: `DegradedCause::stops`
     /// says which.
     Persistent(DegradedCause),
     /// Stop: a drain's deadline passed with work left. Not configurable.
