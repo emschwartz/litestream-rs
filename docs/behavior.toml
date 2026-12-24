@@ -2992,7 +2992,7 @@ detected_by = "cli::`stop_app_is_refused`, config::`if_replication_stops_default
 table = "Fail-stop"
 id = "FS-10"
 circumstance = "The boot has not been judged yet (gate `Pending`), under `hold-start`"
-response = "writes are held from the start: the replicator takes the write lock before its thread runs and lets go once the boot is judged, which is once it has listed the replica and decided how to start (continue, or snapshot for a named cause), or once a boot attempt failed for anything but a refusal. A snapshot the boot asked for is taken after the release, while the application writes (D201); `Replicator::ready` and `wait_booted` answer `Booted` at the release, and the first snapshot is on the replica once `Health::resnapshot` and `unreplicated_since` are both `None`. Stops found before the decision (another writer, a page size change seen in the WAL, a refusal) are judged before any release. Under `report` nothing is held (decision D192)"
+response = "writes are held from the start: the replicator takes the write lock before its thread runs and lets go once the boot is judged, which is once it has listed the replica and decided how to start (continue, or snapshot for a named cause), or once failed boot attempts, none a refusal, have lasted 15 s (FS-14). A snapshot the boot asked for is taken after the release, while the application writes (D201); `Replicator::ready` and `wait_booted` answer `Booted` at the release, and the first snapshot is on the replica once `Health::resnapshot` and `unreplicated_since` are both `None`. Stops found before the decision (another writer, a page size change seen in the WAL, a refusal) are judged before any release. Under `report` nothing is held (decision D192)"
 signal = "log `writes blocked` with `held_by=booting` (INFO), then `writes allowed`; `Health::writes`; events `WritesBlocked`, `WritesAllowed`"
 at_risk = "None: writes wait a boot's listing and decision, not its snapshot (a 294 MiB database on a file replica: held 0.9 to 2.1 s before D201, 1 to 5 ms after)"
 recovery = "Automatic once the boot is judged"
@@ -3001,13 +3001,13 @@ detected_by = "core::`writes_are_blocked_by_a_held_gate_and_by_a_pending_boot_ex
 [[row]]
 table = "Fail-stop"
 id = "FS-14"
-circumstance = "Before the replica was listed, boot attempts fail: a store that is down or slow, a DNS error, a local fault, or the boot's own deliberate retry (`StagedLost`, `WalMoved`)"
-response = "one failed attempt, of any kind, never judges the boot: the next attempt may list the replica and find another writer. A run of failed attempts, none by a refusal, that has lasted 15 s (`BOOT_UNDECIDED_BOUND`, counted from the run's first failure) judges it: writes are released and an `-exec` child starts, as Go would have started it. A refusal ends the run and holds until healed (FS-6); a hang holds for the request deadline plus the bound (decision D207)"
+circumstance = "Before the replica was listed, boot attempts fail: a store that is down or slow, a DNS error, a local fault, the boot's own deliberate retry (`StagedLost`, `WalMoved`), or a panic"
+response = "one failed attempt, of any kind, never judges the boot: the next attempt may list the replica and find another writer. A run of failed attempts, none by a refusal, that has lasted 15 s (`BOOT_UNDECIDED_BOUND`, counted from the run's first failure) judges it: writes are released and an `-exec` child starts, as Go would have started it. A refusal ends the run and holds until healed (FS-6); a hang holds for the request deadline plus the bound (decision D207). A panicked attempt counts the same, and the wait before the rebuild ends at the bound (D775)"
 signal = "`writes blocked` with `held_by=booting` until `writes allowed`; `Health::writes`"
 at_risk = "After a release without a decision, commits are unreplicated until the boot succeeds; if that boot then stops for another writer, the application has already started. Fail-stop's age bound does not run before the first boot (D80)"
 recovery = "Automatic once the store answers"
-detected_by = "core::`a_local_failure_before_the_listing_does_not_release_a_start_another_writer_stops`, core::`a_timeout_at_boot_is_no_refusal`, core::`a_store_down_for_the_bound_judges_the_boot`, core::`a_failing_boot_wakes_at_the_bound`, core::`a_refusal_restarts_the_bound`, sim::`a_store_down_at_boot_does_not_trip`, plant::`boot-judged-by-one-failed-attempt`"
-notes = "Found by a review of what a start does when one attempt fails before the listing. **untested** end to end: no replica or CLI test shows the child starting after the bound"
+detected_by = "core::`a_local_failure_before_the_listing_does_not_release_a_start_another_writer_stops`, core::`a_timeout_at_boot_is_no_refusal`, core::`a_store_down_for_the_bound_judges_the_boot`, core::`a_failing_boot_wakes_at_the_bound`, core::`a_refusal_restarts_the_bound`, sim::`a_store_down_at_boot_does_not_trip`, replica::`a_boot_that_keeps_panicking_releases_held_writes_at_the_bound`, plant::`boot-judged-by-one-failed-attempt`, plant::`panicked-boot-holds-writes`"
+notes = "Found by a review of what a start does when one attempt fails before the listing. **untested** end to end for a store that fails: no replica or CLI test shows the child starting after the bound"
 
 [[row]]
 table = "Fail-stop"
