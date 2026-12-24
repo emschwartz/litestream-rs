@@ -423,6 +423,11 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
 /// The staging directory goes with the local copy, so the next start has nothing but the short
 /// file to go on from. It reads that file whole and does not boot, now or later. The commit made
 /// since is in the WAL alone, and the drain gives up at its deadline and says so.
+///
+/// Each failed start doubles the wait before the next, and after six the next one is further off
+/// than the drain's 10 seconds: that drain sees no failure to end on, and is asked again. The new
+/// process fails to start too, and only the excuse of docs/decisions/D478.md, a damaged newest
+/// file with no whole copy staged, lets the simulator end the drain there.
 #[test]
 fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
     let ops = [
@@ -441,6 +446,7 @@ fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
             pages: 1,
             grow: false,
         },
+        // Six failed starts: the next is 32 seconds off.
         Op::Tick,
         Op::Tick,
         Op::Tick,
@@ -469,8 +475,21 @@ fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
         )),
         "no start reported the short file"
     );
-    let cut = report.cut_drains.last().expect("no drain was cut");
-    assert!(cut.unstaged && cut.staged == 0, "{cut:?}");
+    assert!(
+        report.cut_drains.len() >= 2,
+        "the drain was not asked again: {:?}",
+        report.cut_drains
+    );
+    for cut in &report.cut_drains {
+        // The commit is in the WAL and nowhere else.
+        assert!(cut.unstaged && cut.in_wal && cut.staged == 0, "{cut:?}");
+        // The engine says how much it leaves there. The simulator holds that report to account by
+        // itself only in a run whose staging was not changed from outside.
+        assert!(
+            cut.unstaged_bytes > 0 && cut.reported.unsynced_wal_bytes >= Some(cut.unstaged_bytes),
+            "{cut:?}"
+        );
+    }
     assert_eq!(puts(after_a_cut_drain(&report.seen)), 0);
 }
 
