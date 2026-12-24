@@ -104,3 +104,59 @@ fn the_final_snapshot_waits_for_the_level_zero_file_it_covers() {
         actor.final_snapshot()
     );
 }
+
+/// Ticks a drain that has begun, past any retry wait, to its end.
+fn drain_to_its_end(rig: &mut Rig, actor: &mut Actor) -> Option<Tick> {
+    (T0..)
+        .step_by(10_000)
+        .skip(1)
+        .take(39)
+        .map(|at| rig.tick(actor, at))
+        .find(|tick| {
+            matches!(
+                tick,
+                Tick::Drained { .. } | Tick::Stopped(_) | Tick::DeadlineReached(_)
+            )
+        })
+}
+
+/// A snapshot asked for after the drain staged everything is still owed: the drain steps for it
+/// and does not end without it.
+#[test]
+fn a_drain_writes_a_snapshot_asked_for_after_it_staged_everything() {
+    let (mut rig, mut actor) = caught_up();
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 600_000));
+    let first = rig.tick(&mut actor, T0 + 10);
+    assert!(actor.engine.stop_staged, "{first:?}");
+    let before = actor.staged();
+    actor.request_snapshot();
+    let ended = drain_to_its_end(&mut rig, &mut actor);
+    assert!(matches!(ended, Some(Tick::Drained { .. })), "{ended:?}");
+    assert!(actor.staged() > before, "no snapshot was staged");
+}
+
+/// The step a final snapshot takes for its proof fails after its file may have landed. The drain
+/// steps again, with no snapshot pending, so as not to run out its deadline on that write.
+#[test]
+fn a_drain_steps_again_after_a_failed_stage_that_may_have_landed() {
+    let (mut rig, mut actor) = caught_up();
+    actor.request_final_snapshot();
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 600_000));
+    // The commit is staged, then uploaded.
+    rig.tick(&mut actor, T0 + 10);
+    rig.tick(&mut actor, T0 + 10);
+    rig.commit(3);
+    rig.staging
+        .inner
+        .inject_failure_after_publish(transient(StoreOp::Upload));
+    let failed = rig.tick(&mut actor, T0 + 10);
+    assert!(
+        matches!(event(&failed), Some(Event::Retrying { .. })),
+        "{failed:?}"
+    );
+    assert!(actor.engine.stop_staged && actor.pending_snapshot().is_none());
+    let ended = drain_to_its_end(&mut rig, &mut actor);
+    assert!(matches!(ended, Some(Tick::Drained { .. })), "{ended:?}");
+}
