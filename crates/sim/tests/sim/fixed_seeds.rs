@@ -523,33 +523,38 @@ mod one_bad_read {
     use lsr_sim::run::run_ops;
     use lsr_sim::{FaultShape, Op, Opts, Seed};
 
-    /// One read of the boot's read-back of a sound level-9 snapshot returns
-    /// a flipped byte, and the engine deleted the snapshot as rotten (seed
-    /// 0x487's path, written out).
+    /// The first read a start makes of the replica returns a flipped byte. The object read is the
+    /// first snapshot, the replica's only file, and it is sound. A start once read the newest
+    /// file of each level back and deleted that snapshot as rotten (seed 0x487). It now reads the
+    /// newest file's last bytes, and whole when they differ from its own copy's
+    /// (docs/decisions/D766.md): the second read is honest, and the file stands.
     #[test]
     fn one_flipped_read_deletes_no_sound_snapshot() {
         let mut ops = vec![Op::Commit {
             pages: 3,
             grow: false,
         }];
-        ops.extend(std::iter::repeat_n(Op::Tick, 8));
-        ops.push(Op::Commit {
-            pages: 2,
-            grow: false,
-        });
-        ops.extend(std::iter::repeat_n(Op::Tick, 4));
+        // The boot, the sync and the upload of the first snapshot.
+        ops.extend(std::iter::repeat_n(Op::Tick, 3));
         ops.push(Op::Shutdown);
         ops.push(Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Read,
-            ahead: 4,
-            shape: FaultShape::FlipByteOnRead { at: 600 },
+            ahead: 0,
+            // A read that starts past this offset has its first byte flipped, so any read counts.
+            shape: FaultShape::FlipByteOnRead { at: 0 },
         });
         ops.extend(std::iter::repeat_n(Op::Tick, 10));
         ops.push(Op::Restore);
-        if let Err(failure) = run_ops(Seed::new(0x487), &ops, &Opts::default()) {
-            panic!("{}", failure.violation);
-        }
+        let report = match run_ops(Seed::new(0x487), &ops, &Opts::default()) {
+            Ok(report) => report,
+            Err(failure) => panic!("{}", failure.violation),
+        };
+        assert_eq!(
+            report.reach.get("fault.remote.Read.FlipByteOnRead"),
+            1,
+            "no read of the replica came back flipped"
+        );
     }
 }
 
