@@ -1063,10 +1063,10 @@ impl Next {
     }
 }
 
-/// The clock read earlier than its last reading. Engine time keeps its value
-/// and advances at half the wall clock's rate until the wall clock catches up,
-/// so no timer stops; each step back is reported once. An event, not a fault:
-/// nothing is retried.
+/// The clock read earlier than its last reading, which only a test or simulated clock
+/// does. Engine time keeps its value and runs on at the clock's full rate, so no timer
+/// stops (`docs/decisions/D617.md`); each step back is reported once. An event, not a
+/// fault: nothing is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clamped {
     /// Engine time at the step, which it keeps.

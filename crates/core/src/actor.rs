@@ -25,8 +25,8 @@
 //!    newest staged file.
 //! 4. Maintenance. Its first listing after a
 //!    boot is read back first: the newest file of each level must verify.
-//!    Every listing must also show what this process watched since the last
-//!    one (`crate::regression_watch`); a watched file a read finds gone is a regression.
+//!    A listing that ends below the transaction the engine confirmed is a regression:
+//!    the replica lost its newest files.
 //!    A snapshot read from the database begins from its own sync step's proof, whatever that
 //!    step staged, and is published only once the replica holds that transaction at level 0,
 //!    so its last transaction is at most what was published (`docs/decisions/D757.md`). It goes
