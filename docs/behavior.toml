@@ -634,11 +634,11 @@ notes = "The simulator reaches this only under its per-read clock law, where eac
 table = "Running"
 id = "RUN-26"
 circumstance = "The application commits inside a tick, right before a checkpoint's write barrier"
-response = "continue. The seal is stamped after the barrier is held, so the commit it carries is not dated before it landed"
+response = "continue. The seal is stamped after the barrier is held, so the commit it carries is not dated before it landed, and never below the last stamp the engine gave"
 signal = "None"
 at_risk = "None"
 recovery = "None needed"
-detected_by = "core::`a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed`, sim::`a_commit_before_the_barrier_is_not_stamped_before_it`; plant::`seal-stamped-at-checkpoint-start`"
+detected_by = "core::`a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed`, core::`a_seal_after_a_suspend_is_stamped_with_the_wall_clock`, core::`a_seal_after_the_wall_clock_steps_back_is_not_stamped_before_the_last_stamp`, sim::`a_commit_before_the_barrier_is_not_stamped_before_it`; plant::`seal-stamped-at-checkpoint-start`"
 notes = "As RUN-25, under the per-read clock law"
 
 [[row]]
