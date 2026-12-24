@@ -233,3 +233,54 @@ fn a_commit_before_the_checkpoint_barrier_is_not_stamped_before_it_landed() {
 fn a_seal_after_a_suspend_is_stamped_with_the_wall_clock() {
     seals_no_earlier_than_the_commit(Duration::from_secs(8 * 3600));
 }
+
+/// A snapshot is stamped while a busy write lock holds a checkpoint back, and then the wall clock
+/// steps back an hour. The file the checkpoint stages is stamped no earlier than the snapshot, as
+/// every other file is: the last stamp the engine gave is the floor, not only the stamp of the
+/// level-0 file before it (`docs/decisions/D617.md`).
+#[test]
+fn a_seal_after_the_wall_clock_steps_back_is_not_stamped_before_the_last_stamp() {
+    let mut rig = Rig::new();
+    let mut config = cfg();
+    config.checkpoint.min_pages = Some(nz(1));
+    let mut actor = Actor::new(config);
+    rig.settle(&mut actor, T0);
+    rig.commit(2);
+    rig.ck.inject(SourceOp::BeginBarrier, SourceError::Busy);
+    rig.settle(&mut actor, T0 + 1);
+    let before = staged(&rig);
+    // The stamp a snapshot takes for its own file, while the wall clock still reads an hour on.
+    let snapshot = actor.stamp(ts(T0 + 3_600_000));
+    let late = LateCommit::new(&rig, T0 + 1_000);
+    late.arm(3);
+    let mut sealed = false;
+    for _ in 0..8 {
+        let mut ck = BeforeBarrier {
+            inner: &mut rig.ck,
+            late: late.clone(),
+        };
+        let env = Env {
+            wal: &mut rig.wal,
+            db: &mut rig.db,
+            ck: &mut ck,
+            staging: &rig.staging,
+            remote: &rig.remote,
+            clock: late.clock.as_ref(),
+            notice: &mut |_| {},
+        };
+        let tick = block_on(actor.tick(env, ts(T0 + 1_000)));
+        if matches!(event(&tick), Some(Event::Checkpointed { .. })) {
+            sealed = true;
+            break;
+        }
+    }
+    assert!(sealed, "no checkpoint ran");
+    let stamps = stamps_past(&rig, before.last());
+    assert!(!stamps.is_empty(), "the seal staged the late commit");
+    for (txid, stamp) in stamps {
+        assert!(
+            stamp >= snapshot,
+            "transaction {txid} is stamped {stamp:?}, before the snapshot at {snapshot:?}"
+        );
+    }
+}

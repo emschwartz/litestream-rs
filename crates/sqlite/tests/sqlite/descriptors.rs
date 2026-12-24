@@ -191,7 +191,7 @@ impl Engine {
             &self.staging,
             &lsr_core::CheckpointConfig::default(),
             None,
-            &lsr_core::FakeClock::new(Timestamp::from_unix_millis(self.now)),
+            &mut || Timestamp::from_unix_millis(self.now),
         ))
         .unwrap();
         self.position = Some(done.staged.position());

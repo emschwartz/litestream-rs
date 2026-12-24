@@ -417,7 +417,7 @@ impl Rig {
             &self.store,
             &CheckpointConfig::default(),
             None,
-            &crate::env::FakeClock::new(ts(5000)),
+            &mut || ts(5000),
         ))
     }
 
@@ -1149,7 +1149,7 @@ fn run_on(
         &rig.store,
         policy,
         None,
-        &crate::env::FakeClock::new(ts(5000)),
+        &mut || ts(5000),
     ))
 }
 
