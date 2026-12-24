@@ -1064,7 +1064,6 @@ impl Runner {
         self.tick_flips = self.w.remote_faults.flipped().len();
         // The tick's own reading is the first of its clock reads.
         let now = clock.now();
-        self.w.high.note(now);
         self.marks.ticked();
         let actor = &mut self.actor;
         let corrupt = std::cell::Cell::new(None);

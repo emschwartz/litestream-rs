@@ -60,15 +60,15 @@ fn a_suspend_leaves_every_window_open_to_compaction() {
     assert!(compacted >= 8, "{compacted} level-1 files in ten windows");
 }
 
-/// The wall clock steps back two days, more than the closing checks take to run, so the clock is
-/// still behind at the last. Commits still go up, and until it passes the time it had read no level
+/// The wall clock steps back ten days, more than the run takes after it, so the clock is still
+/// behind at the last check. Commits still go up, and until it passes the time it had read no level
 /// is compacted again and no second snapshot is taken: the pause a running Go
 /// makes too. The run's judges see to it that nothing is deleted early and, once the engine has
 /// booted again, that the files left waiting are compacted when the clock has passed.
 #[test]
 fn a_wall_clock_set_back_pauses_compaction_and_snapshots() {
     let mut ops: Vec<Op> = windows(3).collect();
-    ops.push(Op::WallStep(-48 * HOUR));
+    ops.push(Op::WallStep(-240 * HOUR));
     ops.extend(windows(5));
     let report = run(&ops);
     let mut latest = i64::MIN;
