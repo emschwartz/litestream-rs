@@ -424,10 +424,13 @@ fn a_drain_ends_when_the_newest_file_is_short_and_its_local_copy_is_gone() {
 /// file to go on from. It reads that file whole and does not boot, now or later. The commit made
 /// since is in the WAL alone, and the drain gives up at its deadline and says so.
 ///
-/// Each failed start doubles the wait before the next, and after six the next one is further off
-/// than the drain's 10 seconds: that drain sees no failure to end on, and is asked again. The new
-/// process fails to start too, and only the excuse of docs/decisions/D478.md, a damaged newest
-/// file with no whole copy staged, lets the simulator end the drain there.
+/// The simulator does not ask a drain again that reported the damage before its deadline. The
+/// clock runs to the next try of a start, so every drain begins with one, and only a try that
+/// fails for another reason leaves the drain without that report: here the listing fails once as
+/// the stop begins, and by then the wait before the try after it is longer than the drain's 10
+/// seconds. So that drain is asked again. The new process reads the short file and does not boot
+/// either, and what ends the wait for it is the excuse of docs/decisions/D478.md: a damaged newest
+/// file with no whole copy staged.
 #[test]
 fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
     let ops = [
@@ -446,13 +449,23 @@ fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
             pages: 1,
             grow: false,
         },
-        // Six failed starts: the next is 32 seconds off.
+        // Starts that fail, each with twice the wait before the next.
         Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,
         Op::Tick,
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::List,
+            ahead: 0,
+            shape: FaultShape::Error(StoreError::Transient {
+                op: StoreOp::List,
+                kind: ErrorKind::ConnectionReset,
+            }),
+        },
+        Op::Shutdown,
     ];
     let opts = Opts {
         record: true,
@@ -475,11 +488,9 @@ fn a_drain_gives_up_when_a_start_has_only_the_short_newest_file() {
         )),
         "no start reported the short file"
     );
-    assert!(
-        report.cut_drains.len() >= 2,
-        "the drain was not asked again: {:?}",
-        report.cut_drains
-    );
+    // The stop's drain, the same drain asked again, and the one that ends every run, which meets
+    // the damage itself. Without the one asked again there are two.
+    assert_eq!(report.cut_drains.len(), 3, "{:?}", report.cut_drains);
     for cut in &report.cut_drains {
         // The commit is in the WAL and nowhere else.
         assert!(cut.unstaged && cut.in_wal && cut.staged == 0, "{cut:?}");
