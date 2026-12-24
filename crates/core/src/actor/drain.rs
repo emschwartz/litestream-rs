@@ -103,7 +103,8 @@ pub(super) struct Facts {
 pub(super) struct Progress {
     /// The WAL's committed end is the synced position.
     pub wal_synced: bool,
-    /// Everything committed when the drain began is staged.
+    /// A step of the drain reached the committed end it read: everything committed when the
+    /// drain began is staged, whatever has been committed since.
     pub stop_staged: bool,
     /// A snapshot is owed.
     pub snapshot_pending: bool,
@@ -115,13 +116,14 @@ pub(super) struct Progress {
     pub stage: Stage,
 }
 
-/// Whether a drain has finished: everything committed is staged and everything staged is on
-/// the replica. A failed staging write that may have left a file is unfinished work too: the
-/// report counts it (`report`).
+/// Whether a drain has finished: everything committed when it began is staged, or the WAL has
+/// nothing past the synced position; no snapshot is owed; and everything staged is on the
+/// replica. A failed staging write that may have left a file is unfinished work too: the report
+/// counts it (`report`).
 pub(super) const fn finished(progress: Progress) -> bool {
     let Progress {
         wal_synced,
-        stop_staged: _,
+        stop_staged,
         snapshot_pending,
         more_wal,
         uploads_idle,
@@ -131,7 +133,7 @@ pub(super) const fn finished(progress: Progress) -> bool {
         Stage::Settled => true,
         Stage::MayHaveLanded => false,
     };
-    wal_synced && !snapshot_pending && !more_wal && uploads_idle && staged
+    (stop_staged || (wal_synced && !more_wal)) && !snapshot_pending && uploads_idle && staged
 }
 
 /// What is not on the replica.

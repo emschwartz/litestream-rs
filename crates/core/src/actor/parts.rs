@@ -527,6 +527,9 @@ pub(super) struct Engine {
     /// WAL until it is whole, and one counted apart from the other would take the turn the
     /// other left.
     pub(super) slices_ahead: u32,
+    /// A step of the drain reached the committed end it read, so everything committed when the
+    /// drain began is staged (`super::drain::finished`).
+    pub(super) stop_staged: bool,
     /// The maintenance job part-way to the replica, if any. In memory only, as a send is.
     pub(super) sliced: Option<SlicedJob>,
 }
@@ -634,6 +637,7 @@ impl Engine {
             sync_due: None,
             syncs_ahead: 0,
             slices_ahead: 0,
+            stop_staged: false,
             sliced: None,
         }
     }

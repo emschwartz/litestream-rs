@@ -3,7 +3,7 @@
 //!
 //! Go syncs, uploads, then writes the whole database as one level-9 file `1..position`, outside
 //! the snapshot interval and whatever the newest snapshot holds. Here a drain asked for it
-//! ([`Actor::request_final_snapshot`]) runs it once everything committed is on the replica: one
+//! ([`Actor::request_final_snapshot`]) runs it once everything it owes is on the replica: one
 //! sync step for the proof, then the same whole-database write the snapshot job makes, which
 //! replaces a file already at that position as Go's write does. The planner is not asked: it
 //! would call the snapshot idle at a position the newest snapshot already holds, where Go writes.
@@ -12,8 +12,9 @@
 //! cannot prove the position (a reset wal-index proves nothing until the next commit, which an
 //! idle database never makes), ends it as [`FinalSnapshot::Failed`] and the drain finishes
 //! without it, so the caller can say by name that the snapshot was not written. A step that
-//! staged new commits goes back to the drain, which uploads them and comes back. It is not cut
-//! by the drain's deadline once everything is uploaded: Go's `runOnce` has none.
+//! staged new commits proves its position too: the snapshot is written there, and the drain then
+//! uploads the step's file. It is not cut by the drain's deadline once everything is uploaded:
+//! Go's `runOnce` has none.
 
 use lsr_ltx::Txid;
 
@@ -95,9 +96,11 @@ impl Actor {
         };
         let stepped = self.step(env).await;
         let proof = match stepped {
+            // The proof stands whether or not this step staged a file, and the drain uploads
+            // what it staged before it ends. Waiting for a step with nothing new would never
+            // end while the application commits.
             Ok(Stepped::Synced {
-                files: 0,
-                proof: Some(proof),
+                proof: Some(proof), ..
             }) => proof,
             Ok(Stepped::Synced {
                 files: 0,

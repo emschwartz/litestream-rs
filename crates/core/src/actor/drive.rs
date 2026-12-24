@@ -71,7 +71,13 @@ impl Actor {
             return tick;
         }
         self.engine.slices_ahead = 0;
-        if let Some(tick) = self.wal_unit(env, now, false).await {
+        // Everything committed when the drain began is staged: the WAL is read again only for a
+        // snapshot or a failed stage still owed, so an application that keeps committing cannot
+        // hold the drain.
+        let owes_step = !self.engine.stop_staged
+            || self.pending().is_some()
+            || self.stage() == drain::Stage::MayHaveLanded;
+        if owes_step && let Some(tick) = self.wal_unit(env, now, false).await {
             return self.passed_over_uploads(tick);
         }
         if !owed && let Some(tick) = self.upload_unit(env, now).await {
@@ -168,13 +174,13 @@ impl Actor {
         })
     }
 
-    /// Everything committed is staged and everything staged is on the replica ([`drain::finished`]).
+    /// Everything the drain owes is staged and on the replica ([`drain::finished`]).
     pub(super) fn settled<W: WalSource>(&self, wal: &mut W) -> bool {
         drain::finished(drain::Progress {
             wal_synced: wal
                 .committed()
                 .is_ok_and(|committed| !self.wal_moved(committed)),
-            stop_staged: false,
+            stop_staged: self.engine.stop_staged,
             snapshot_pending: self.pending().is_some(),
             more_wal: self.more_wal(),
             uploads_idle: self.uploads_idle(),
