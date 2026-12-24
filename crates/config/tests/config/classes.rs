@@ -221,11 +221,10 @@ fn every_other_replica_type_is_refused_by_type_and_by_url() {
 
 #[test]
 fn no_effect_knobs_warn_once_each() {
-    let text = "shutdown-sync-interval: 1s\nshutdown-timeout: 10s\npart-size: 5MB\nvalidation-interval: 1h\nlogging:\n  source: true\ndbs:\n  - path: /db\n    busy-timeout: 5s\n    replica:\n      url: s3://bucket/db\n      name: primary\n      validation-interval: 10m\n      sign-payload: true\n      sign-accept-encoding: false\n      require-content-md5: false\n      put-object-content-md5: true\n      skip-verify: true\n";
+    let text = "shutdown-sync-interval: 1s\npart-size: 5MB\nvalidation-interval: 1h\nlogging:\n  source: true\ndbs:\n  - path: /db\n    busy-timeout: 5s\n    replica:\n      url: s3://bucket/db\n      name: primary\n      validation-interval: 10m\n      sign-payload: true\n      sign-accept-encoding: false\n      require-content-md5: false\n      put-object-content-md5: true\n      skip-verify: true\n";
     let loaded = parse(text);
     let paths = [
         "shutdown-sync-interval",
-        "shutdown-timeout",
         "part-size",
         "validation-interval",
         "logging.source",

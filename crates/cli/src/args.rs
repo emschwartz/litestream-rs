@@ -423,6 +423,9 @@ pub enum UsageError {
     /// More than one positional argument.
     #[error("too many arguments")]
     GoTooManyArguments,
+    /// `restore` with a `-follow-lock-timeout` of zero or less.
+    #[error("-follow-lock-timeout must be positive")]
+    GoFollowLockTimeout,
     /// A positional argument and `--replica`.
     #[error("give a DB_PATH or REPLICA_URL, or --replica, not both")]
     ReplicaAndPositional,

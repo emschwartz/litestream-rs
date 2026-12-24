@@ -2,8 +2,8 @@
 
 The plan's first phase ends only when the decoders survive a 24-hour fuzz run ([PLAN.md](PLAN.md), section 5).
 This page says how to run it and what counts as passing. The first run (2026-11-23 to 2026-11-24,
-[#321](https://github.com/emschwartz/litestream-rs/pull/321)) covered `decode`, `index`, `key` and `wal` with no
-finding; `plan` still owes its 24 hours ([#322](https://github.com/emschwartz/litestream-rs/issues/322)).
+[#321](https://github.com/emschwartz/litestream-rs/pull/321)) covered `decode`, `key`, `wal` and an
+`index` target since removed with the code it fuzzed, with no finding; `plan` still owes its 24 hours ([#322](https://github.com/emschwartz/litestream-rs/issues/322)).
 
 ## Targets
 
@@ -16,7 +16,6 @@ with `lsr_wal::testing::WalBuilder` and a few written by SQLite.
 | --- | --- |
 | `decode` | LTX bytes split at fuzz-chosen points into `Decoder::feed`: no panic, the same events for any split, and a `Verified` file re-encodes and decodes to the same pages |
 | `flip` | one byte of a file that verifies is changed: the changed file fails to verify, or the byte lies inside a compressed LZ4 block (not its last token) and the file decodes to the same header and pages, which no check over decompressed pages can see |
-| `index` | `PageIndex::decode` and `decode_frame` on fuzz bytes: no panic, no allocation beyond one page and one frame (both exist only with `lsr-ltx`'s `testing` feature: no checksum covers a page read out of order) |
 | `plan` | an inventory and a target from fuzz bytes: a plan starts at TXID 1, is contiguous and ends exactly at the target; the lazy planner agrees |
 | `plan_contract` | a listing and a `Latest` or `Txid` target built with `arbitrary` (ids near 1 and near `u64::MAX`, refused level-9 files, ties): the planner's whole outcome, chain and payloads included, is one the restore-plan spec (`crates/spec`) allows |
 | `plan_lazy` | the same listings in a store that lists last-modified times, some files exact and some with their created-at time lost, and an instant that ties with the times: the lazy `AsOf` planner resolves times on demand, asks only for files listed without one, each once, and its outcome equals the exact planner's and is one the spec allows over the true times |
@@ -39,7 +38,7 @@ lockfile should be committed.
 
 ## The nightly run
 
-`.github/workflows/nightly.yml` runs `just fuzz <target> 600` for `decode`, `index` and `wal` (the
+`.github/workflows/nightly.yml` runs `just fuzz <target> 600` for `decode` and `wal` (the
 LTX and WAL decoders) and `just fuzz <target> 300` for `plan_contract` and `plan_lazy` (the restore
 planner against its contract) every night and on demand, one job per target, from the committed
 corpus, on nightly Rust. A target that finds a crash, leak, timeout or out-of-memory input fails its job
@@ -48,11 +47,11 @@ writes stay on the runner; the corpus only grows by the minimised commits below.
 
 ## The 24-hour run
 
-Five processes, one per target, each on its own core (`just fuzz` caps each at 2 GiB RSS, so five need
-about 10 GiB free). Run it from the main checkout on a machine that stays up:
+Four processes, one per target, each on its own core (`just fuzz` caps each at 2 GiB RSS, so four need
+about 8 GiB free). Run it from the main checkout on a machine that stays up:
 
 ```bash
-mkdir -p target/fuzz-logs && for t in decode index plan key wal; do nohup just fuzz "$t" 86400 > "target/fuzz-logs/$t.log" 2>&1 & done
+mkdir -p target/fuzz-logs && for t in decode plan key wal; do nohup just fuzz "$t" 86400 > "target/fuzz-logs/$t.log" 2>&1 & done
 ```
 
 A target passes when its log ends with `Done <n> runs in 86400 second(s)` and the `stat::` lines,

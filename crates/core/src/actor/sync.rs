@@ -354,6 +354,8 @@ impl Actor {
             StepEnd::Unproven(position) => (position, None, Tail::Reset(committed)),
         };
         self.engine.course.moved(position, tail, files == 1);
+        let draining = matches!(self.kept.stop, Stop::Draining { .. });
+        self.engine.stop_staged |= draining && tail == Tail::Synced;
         self.engine.checkpoint = after_sync(
             self.engine.checkpoint,
             txs,
