@@ -51,11 +51,14 @@ impl Actor {
             Ok(synced) => synced,
             Err(tick) => return Some(tick),
         };
-        if wants_live
-            && let Some(proof) = &proof
-            && let Err(fault) = self.live_read(env, proof)
-        {
-            return Some(self.fault(Task::Sync, fault, now));
+        // Whatever this step staged: the pages are of the proof's transaction, and are handed
+        // over once the replica holds it (`Live::take`). Waiting for a step that stages nothing
+        // would never read them under a writer that commits during every upload.
+        if wants_live && let Some(proof) = &proof {
+            match read_live(proof, env.wal, env.db) {
+                Ok(live) => self.kept.live = Live::Read(live),
+                Err(fault) => return Some(self.fault(Task::Sync, fault, now)),
+            }
         }
         let decision = self.checkpoint_decision(now).filter(|_| may_checkpoint);
         if let (Some(proof), Some((decision, mode))) = (proof, decision) {
@@ -76,21 +79,6 @@ impl Actor {
 
     pub(super) fn caught_up(&self) -> bool {
         self.staged().is_some() && self.staged() == self.engine.reach.confirmed()
-    }
-
-    /// Reads the live pages when `proof` is at the transaction the replica
-    /// holds; a proof past it (this tick staged more) waits for its upload.
-    pub(super) fn live_read<W: WalSource, P: PageSource, C, L, R>(
-        &mut self,
-        env: &mut Env<'_, W, P, C, L, R>,
-        proof: &SyncedThrough,
-    ) -> Result<(), Fault> {
-        if Some(proof.position().txid()) != self.engine.reach.confirmed() {
-            return Ok(());
-        }
-        let live = read_live(proof, env.wal, env.db)?;
-        self.kept.live = Live::Read(live);
-        Ok(())
     }
 
     /// A step's result as what was staged, or as the tick a fault or a
@@ -366,6 +354,8 @@ impl Actor {
             StepEnd::Unproven(position) => (position, None, Tail::Reset(committed)),
         };
         self.engine.course.moved(position, tail, files == 1);
+        let draining = matches!(self.kept.stop, Stop::Draining { .. });
+        self.engine.stop_staged |= draining && tail == Tail::Synced;
         self.engine.checkpoint = after_sync(
             self.engine.checkpoint,
             txs,

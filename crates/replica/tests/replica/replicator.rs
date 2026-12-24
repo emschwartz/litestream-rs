@@ -11,8 +11,8 @@ use crate::common;
 
 use std::cell::RefCell;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::{
@@ -23,9 +23,9 @@ use lsr_core::{CheckpointMode, Event as EngineEvent, Fault};
 use lsr_replica::StartOptions;
 use lsr_replica::{
     AppCheckpoint, AppCheckpoints, AppNotice, ChannelSink, CheckpointConfig, Config, DegradedCause,
-    Depth, DynStore, Event, EventReceiver, EventSink, Gone, IfMissing, Phase, Readiness,
-    Replicator, SetupError, StartError, StopCause, StopOutcome, Task, Unfinished,
-    restore_if_missing, verify,
+    Depth, DynStore, Event, EventReceiver, EventSink, FakeClockHandle, Gone, IfMissing, Phase,
+    Readiness, Replicator, SetupError, StartError, StopCause, StopFuture, StopOutcome, Task,
+    Unfinished, restore_if_missing, verify,
 };
 use rusqlite::Connection;
 
@@ -642,6 +642,171 @@ fn a_second_stop_keeps_the_earlier_deadline() {
         "{second:?}"
     );
     assert_eq!(first.wait().outcome, second);
+}
+
+/// A stop's wait, or `None` when it does not end in real time: on the fake clock a stop that
+/// never ends would hang the test.
+fn ended(stop: StopFuture) -> Option<StopOutcome> {
+    let (send, outcome) = mpsc::channel();
+    std::thread::spawn(move || send.send(stop.wait().outcome));
+    outcome.recv_timeout(Duration::from_secs(20)).ok()
+}
+
+/// A later, shorter stop ends the wait of an earlier one too, with the thread inside a request:
+/// a second signal cuts a drain the daemon already waits on.
+#[test]
+fn a_later_shorter_stop_ends_an_earlier_wait() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let stall = faulty.stall_lists.lock().unwrap();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: config(),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |_| faulty.listing.load(Ordering::SeqCst));
+    let first = replicator.stop(PATIENCE);
+    clock.advance(Duration::from_secs(1));
+    let second = replicator.stop(Duration::ZERO).wait().outcome;
+    assert!(
+        matches!(second, StopOutcome::DeadlineReached(_)),
+        "{second:?}"
+    );
+    assert_eq!(ended(first), Some(second));
+    drop(stall);
+}
+
+/// A replicator with a shutdown grace of zero, on a fake clock and caught up with `site`: a
+/// stop of it is one try.
+fn one_try(site: &Site, faulty: &Arc<common::Faulty>) -> (Replicator, FakeClockHandle) {
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: Config {
+                shutdown_grace: Duration::ZERO,
+                ..config()
+            },
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| {
+        h.replicated.is_some() && h.unreplicated_since.is_none()
+    });
+    (replicator, clock)
+}
+
+fn has_ended(health: &lsr_replica::Health) -> bool {
+    matches!(health.phase, Phase::Stopped(_) | Phase::Gone(_))
+}
+
+/// Stops `replicator`, moves its clock until it has ended, and says how.
+fn stopped_as_time_passes(replicator: &Replicator, clock: &FakeClockHandle) -> Option<StopOutcome> {
+    let stop = replicator.stop(PATIENCE);
+    moved_until(replicator, clock, (POLL, 240), has_ended);
+    ended(stop)
+}
+
+/// A store without create-only writes degrades the upload task on its first refusal, before the
+/// replacing write that follows at once: nothing has persisted, and the one try goes on.
+#[test]
+fn one_try_uploads_to_a_store_without_create_only_writes() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.no_create_only.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::Drained { .. })),
+        "{outcome:?}"
+    );
+    site.assert_restores(&*site.store());
+}
+
+/// One dropped connection is not a failure that persisted: the one try waits and sends again, as
+/// Go's eight attempts at one request do (`s3/replica_client.go:635`).
+#[test]
+fn one_try_outlasts_one_dropped_upload() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let stop = replicator.stop(PATIENCE);
+    wait(&replicator, |h| h.counters.retries == 1);
+    faulty.fail_uploads.store(false, Ordering::SeqCst);
+    moved_until(&replicator, &clock, (POLL, 240), has_ended);
+    let outcome = ended(stop);
+    assert!(
+        matches!(outcome, Some(StopOutcome::Drained { .. })),
+        "{outcome:?}"
+    );
+    site.assert_restores(&*site.store());
+}
+
+/// A shutdown grace of zero is Go's shutdown sync timeout of zero: one try, with no retries of
+/// the shutdown's own (`db.go:1438`). It is over when a task is degraded, after eight failures in
+/// a row, instead of at the stop's deadline.
+#[test]
+fn one_try_ends_once_a_task_is_degraded() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.health().counters.retries, 8);
+}
+
+/// A panic degrades the replicator at once, so it ends the one try: a store that panics every
+/// time would otherwise be rebuilt for and tried again without end.
+#[test]
+fn a_panic_ends_the_one_try() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    site.commit(1);
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(replicator.health().counters.panics, 1);
+}
+
+/// So does a database that cannot be reopened after a panic.
+#[test]
+fn a_failed_reopen_ends_the_one_try() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let (replicator, clock) = one_try(&site, &faulty);
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    site.commit(1);
+    moved_until(&replicator, &clock, (POLL, 240), |h| h.counters.panics == 1);
+    faulty.panic_always.store(false, Ordering::SeqCst);
+    std::fs::rename(&site.db, site.db.with_extension("moved")).unwrap();
+    let outcome = stopped_as_time_passes(&replicator, &clock);
+    assert!(
+        matches!(outcome, Some(StopOutcome::DeadlineReached(_))),
+        "{outcome:?}"
+    );
 }
 
 /// Dropping one clone does nothing; dropping the last drains in the background with no wait

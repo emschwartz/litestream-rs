@@ -92,6 +92,7 @@ An entry file's name is its `name` with `.toml` appended; the runner refuses one
 
 Entries that are not in the ledger, each with its reason. A retirement adds a bullet here.
 
+- snapshot-retry-lists-again (retired: a snapshot begins from its own step and keeps no retry to lose, `docs/decisions/D757.md`; snapshot-waits-for-an-empty-step plants the wait that needed one, unproven-snapshot-planned-at-once the listings it saved).
 - short-commit-object-kept, short-commit-object-kept-sim and replace-short-deleted (retired: no commit deletes a short object now, `docs/decisions/D377.md`; short-upload-deleted plants the delete).
 - held-budget-ignored (retired with the 256 MiB cap on the parts a buffered upload holds, `docs/decisions/D309.md`: the parts in flight are the `concurrency` setting whatever the part size; buffered-width-pinned-to-one plants a cut back to one part).
 - databases-scans-dir-entries (retired: `databases` now scans a `dir` entry, D274, so its bug is the behaviour; databases-prints-dir-entries-unscanned plants the opposite).

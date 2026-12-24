@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index af5170dc9..dc26759c0 100644
+index 68bf01b8c..7b0ee8b94 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1728,7 +1728,6 @@ impl Actor {
-         // transaction the snapshot reads under (`crate::snapshot::Snapshotting`).
-         let snapshot = self.engine.slicing().is_some_and(Sliced::is_snapshot);
+@@ -1390,7 +1390,6 @@ impl Actor {
+         // upload, and holds no checkpoint back meanwhile.
+         let snapshot = self.engine.slicing().is_some_and(Sliced::reads_database);
          let free = self.engine.gate.open(now)
 -            && !snapshot
              && self.kept.tasks.ready(Task::Checkpoint, now)

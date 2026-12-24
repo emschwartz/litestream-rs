@@ -41,6 +41,7 @@ use lsr_replica::local::{
     ClearError, CreateError, Existing, FileSink, IntegrityCheck, IntegrityFailure, PublishError,
     clear_journal_files, create_parents, preflight, remove_created,
 };
+use lsr_replica::{RESTORE_LISTING_BUDGET, retried_for_restore};
 use lsr_store_fs::FsStore;
 use lsr_store_s3::{ConfigError, CredentialError, S3Credentials};
 use thiserror::Error;
@@ -910,8 +911,14 @@ async fn restore_or_plan(
         ),
     };
     let finished = match (opened, dry_run) {
-        (Opened::Dir(store), false) => restore_on(&store, output, how).await,
-        (Opened::Dir(store), true) => plan_on(&store, output, how).await,
+        (Opened::Dir(store), false) => {
+            let store = retried_for_restore(store, RESTORE_LISTING_BUDGET);
+            restore_on(&store, output, how).await
+        }
+        (Opened::Dir(store), true) => {
+            let store = retried_for_restore(store, RESTORE_LISTING_BUDGET);
+            plan_on(&store, output, how).await
+        }
         (Opened::S3(store), false) => {
             let done = restore_on(&store, output, how).await;
             name_listing_timeout(done, &store, &opening.replica)

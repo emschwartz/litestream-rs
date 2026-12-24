@@ -77,6 +77,10 @@ const SETS: &[(&str, &str)] = &[
         "`Config.shutdown_grace` of every database, and `Plan::shutdown_sync_timeout`.",
     ),
     (
+        "top.shutdown-timeout",
+        "`Plan::shutdown_timeout`: the daemon's bound on its whole shutdown, the `-exec` child's stop included, where it is longer than `shutdown-sync-timeout`.",
+    ),
+    (
         "top.litestream-rs",
         "A section; its keys are below. A config shared with Go may carry it: Go reads the file leniently, warns once per start (\"configuration contains unrecognized or duplicate key\") and ignores the section, so the same file starts either program.",
     ),

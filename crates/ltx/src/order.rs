@@ -1,5 +1,4 @@
-//! Which page numbers may follow which, shared by the decoder, the page index
-//! and the encoder.
+//! Which page numbers may follow which, shared by the decoder and the encoder.
 //!
 //! These are the Go encoder's rules at ltx v0.5.1 and v0.5.3, so every file Go
 //! wrote follows them: no page above the commit size, never the lock page, a

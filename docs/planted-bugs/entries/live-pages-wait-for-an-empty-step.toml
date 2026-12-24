@@ -1,0 +1,9 @@
+# The live pages a scheduled verify asked for are read only in a sync step that staged nothing, so
+# under a writer that commits during every upload the verify never runs (docs/decisions/D757.md).
+name = "live-pages-wait-for-an-empty-step"
+fix = "claude/snapshot-under-writes"
+package = "lsr-core"
+tests = [
+    "actor::tests::steady::a_writer_that_commits_during_every_upload_gets_its_live_pages",
+]
+unaided_miss = "Not measured. It delays a scheduled verify and changes no restored page; only the paced scenario asserts that the pages come."

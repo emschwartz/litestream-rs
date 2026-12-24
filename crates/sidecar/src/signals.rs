@@ -1,6 +1,7 @@
-//! SIGINT, SIGTERM and SIGHUP, as the CLI's `replicate` already takes them:
-//! through `signal-hook`, because installing a handler needs `unsafe` and this
-//! workspace keeps that in `lsr-sqlite`.
+//! SIGINT and SIGTERM, as Go's daemon takes them (`main_notwindows.go:24`; SIGHUP keeps what
+//! the process inherited, so one that `nohup` ignores stays ignored): through
+//! `signal-hook`, because installing a handler needs `unsafe` and this workspace keeps that
+//! in `lsr-sqlite`.
 //!
 //! The handlers are installed before any replicator starts, so a signal never
 //! meets the default action (which ends the process with nothing synced). One
@@ -39,7 +40,7 @@ impl Watch {
     /// # Errors
     /// The OS refused a handler or the thread.
     pub(crate) fn install(on_signal: impl Fn(i32) + Send + 'static) -> io::Result<Self> {
-        let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+        let mut signals = Signals::new([SIGINT, SIGTERM])?;
         let handle = signals.handle();
         let thread = stack::spawn("lsr-signals", move || {
             for signal in signals.forever() {

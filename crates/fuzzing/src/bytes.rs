@@ -28,10 +28,6 @@ impl<'a> Reader<'a> {
         self.array::<2>().map(u16::from_be_bytes)
     }
 
-    pub(crate) fn u32(&mut self) -> Option<u32> {
-        self.array::<4>().map(u32::from_be_bytes)
-    }
-
     /// Everything not yet read.
     pub(crate) fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.data)

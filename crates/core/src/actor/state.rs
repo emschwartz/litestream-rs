@@ -13,7 +13,7 @@ use lsr_ltx::{Timestamp, Txid};
 use super::Actor;
 use crate::fault::{DegradedCause, StopCause};
 use crate::inventory::EmptyLevels;
-use crate::maintain::{Job, MaintainState, Remembered, RetentionMode};
+use crate::maintain::{MaintainState, Remembered, RetentionMode};
 use crate::verify::LivePages;
 
 /// What the actor is doing.
@@ -314,9 +314,9 @@ impl Tasks {
 pub(super) enum Live {
     /// Nobody asked.
     Idle,
-    /// Asked for; the next sync tick with the uploads caught up reads them.
+    /// Asked for; the next sync tick that begins with the uploads caught up reads them.
     Wanted,
-    /// Read, and not yet taken.
+    /// Read, and not yet taken: there to take once the replica holds their transaction.
     Read(LivePages),
 }
 
@@ -333,20 +333,21 @@ impl Live {
         }
     }
 
-    /// The pages, once: taken, nobody is asking any more.
-    pub(super) fn take(&mut self) -> Option<LivePages> {
+    /// The pages, once, when the replica is `confirmed` to hold their transaction: taken,
+    /// nobody is asking any more.
+    pub(super) fn take(&mut self, confirmed: Option<Txid>) -> Option<LivePages> {
         match std::mem::replace(self, Self::Idle) {
-            Self::Read(live) => Some(live),
-            asked @ (Self::Idle | Self::Wanted) => {
-                *self = asked;
+            Self::Read(live) if Some(live.txid()) <= confirmed => Some(live),
+            kept @ (Self::Idle | Self::Wanted | Self::Read(_)) => {
+                *self = kept;
                 None
             }
         }
     }
 
-    /// What a rebuilt engine starts with: pages read and not yet taken were
-    /// read by the engine being replaced, so they are asked for again.
-    pub(super) const fn rebuilt(&self) -> Self {
+    /// What stands of the request when the engine is rebuilt, or drops staged files whose ids
+    /// go to other transactions: pages read and not yet taken are asked for again.
+    pub(super) const fn read_again(&self) -> Self {
         match self {
             Self::Idle => Self::Idle,
             Self::Wanted | Self::Read(_) => Self::Wanted,
@@ -373,14 +374,6 @@ pub(super) struct Maintain {
     /// they take the next unit ahead of uploads. Counted per process, so a boot with a
     /// backlog gets its first turn after that many uploads.
     pub(super) passed_over: u32,
-    /// The last listing planned a snapshot while uploads were busy: the next listing waits
-    /// for them to go idle, so the snapshot's last transaction is at most what was published.
-    pub(super) snapshot_waits: bool,
-    /// A snapshot job whose step staged commits before it could take its proof: the files
-    /// upload, and the next maintenance tick takes the snapshot again from the same decision
-    /// instead of listing the whole replica to plan it again (a writer that commits every
-    /// tick would otherwise cost one whole listing per attempt).
-    pub(super) snapshot_retry: Option<Job>,
     /// The newest file known at each level, so a pass can list the tail of a level instead
     /// of all of it. In memory only; every fault drops it.
     pub(super) remembered: Remembered,
@@ -407,8 +400,6 @@ impl Default for Maintain {
             until: None,
             level_one: None,
             passed_over: 0,
-            snapshot_waits: false,
-            snapshot_retry: None,
             remembered: Remembered::default(),
             empty: EmptyLevels::default(),
             hole_since: None,

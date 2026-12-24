@@ -688,6 +688,20 @@ fn follow_mode_is_refused_as_not_built() {
     assert!(UsageError::FollowNotBuilt.to_string().contains("#435"));
 }
 
+/// Go accepts `-follow-lock-timeout` without `-f`, and refuses a value that is not positive as
+/// soon as it has its argument (`restore.go:48,60`).
+#[test]
+fn restore_takes_follow_lock_timeout_as_go_does() {
+    let line = |value: &str| format!("restore --replica r --output o -follow-lock-timeout {value}");
+    assert!(matches!(parsed(&line("10s")), Ok(Command::Restore(_))));
+    for value in ["0", "-1s"] {
+        assert_eq!(
+            usage(&line(value)).to_string(),
+            "-follow-lock-timeout must be positive"
+        );
+    }
+}
+
 #[test]
 fn trust_local_takes_the_database_first_then_its_flags() {
     assert_eq!(
@@ -780,6 +794,7 @@ fn sample(flag: &str) -> &'static [&'static str] {
         "-config" => &["c.yml"],
         "-parallelism" => &["4"],
         "-follow-interval" => &["2s"],
+        "-follow-lock-timeout" => &["2s"],
         "-level" => &["all"],
         "--depth" => &["names"],
         "--meta-dir" => &["m"],
@@ -821,14 +836,20 @@ const FORMS: &[Form] = &[
         command: CommandName::Restore,
         base: "restore --replica r --output o",
         in_base: &["--replica", "--output"],
-        inert: &[("-follow-interval", FOLLOW_ONLY)],
+        inert: &[
+            ("-follow-interval", FOLLOW_ONLY),
+            ("-follow-lock-timeout", FOLLOW_ONLY),
+        ],
     },
     Form {
         label: "restore --replica s3",
         command: CommandName::Restore,
         base: "restore --replica s3://b/p --output o",
         in_base: &["--replica", "--output"],
-        inert: &[("-follow-interval", FOLLOW_ONLY)],
+        inert: &[
+            ("-follow-interval", FOLLOW_ONLY),
+            ("-follow-lock-timeout", FOLLOW_ONLY),
+        ],
     },
     Form {
         label: "restore REPLICA_URL",
@@ -838,6 +859,7 @@ const FORMS: &[Form] = &[
         inert: &[
             ("-no-expand-env", GO_IGNORES_IT_BESIDE_A_URL),
             ("-follow-interval", FOLLOW_ONLY),
+            ("-follow-lock-timeout", FOLLOW_ONLY),
         ],
     },
     Form {
@@ -845,7 +867,10 @@ const FORMS: &[Form] = &[
         command: CommandName::Restore,
         base: "restore /data/db",
         in_base: &[],
-        inert: &[("-follow-interval", FOLLOW_ONLY)],
+        inert: &[
+            ("-follow-interval", FOLLOW_ONLY),
+            ("-follow-lock-timeout", FOLLOW_ONLY),
+        ],
     },
     Form {
         label: "databases",
