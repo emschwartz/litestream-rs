@@ -385,18 +385,6 @@ pub enum RetentionHold {
         /// The file.
         key: FileKey,
     },
-    /// Snapshots whose created-at times run backwards, so age means nothing. A copied
-    /// replica whose stored times were reset lands here: the stored times no
-    /// longer follow the headers.
-    #[error(
-        "{later} is recorded as created before {earlier}: the stored times no longer follow the headers"
-    )]
-    SnapshotCreatedAtBackwards {
-        /// The snapshot with the lower transactions.
-        earlier: FileKey,
-        /// The snapshot with the higher transactions and the older created-at time.
-        later: FileKey,
-    },
     /// The restore point pinned while a task is degraded does not plan, on
     /// the listing or without the planned delete.
     #[error("the pinned restore point {restore_point} does not plan: {outcome:?}")]

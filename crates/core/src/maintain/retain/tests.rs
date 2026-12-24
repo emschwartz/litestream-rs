@@ -734,31 +734,33 @@ fn a_file_with_a_zero_created_at_is_never_aged_as_from_1970() {
     assert!(deleted.contains(&key(0, 25, 25)), "{deleted:?}");
 }
 
-#[test]
-fn snapshots_whose_created_at_run_backwards_hold_with_a_text_about_stored_times() {
+/// The ladder with the snapshots at 10 and 20 listed at the given times, as a copy that did
+/// not keep the order leaves them.
+fn ladder_with_snapshots_listed_at(ten: i64, twenty: i64) -> Vec<FileInfo> {
     let mut files = ladder();
-    files.retain(|f| f.key != key(9, 1, 20));
-    files.push(file(9, 1, 20, created_at_of(5)));
-    let hold = held(files);
-    assert_eq!(
-        hold,
-        RetentionHold::SnapshotCreatedAtBackwards {
-            earlier: key(9, 1, 10),
-            later: key(9, 1, 20)
-        }
-    );
-    assert!(
-        hold.to_string()
-            .contains("stored times no longer follow the headers")
-    );
+    files.retain(|f| f.key != key(9, 1, 10) && f.key != key(9, 1, 20));
+    files.extend([file(9, 1, 10, ten), file(9, 1, 20, twenty)]);
+    files
 }
 
+/// Two old snapshots listed in the wrong order go as they do in the right one, and the newest
+/// state still restores: the order of the times holds nothing.
 #[test]
-fn equal_snapshot_created_at_are_not_backwards() {
-    let mut files = ladder();
-    files.retain(|f| f.key != key(9, 1, 20));
-    files.push(file(9, 1, 20, created_at_of(10)));
-    assert!(matches!(run(files), Retention::Delete(_)));
+fn old_snapshots_listed_out_of_order_are_deleted_as_usual() {
+    let files = ladder_with_snapshots_listed_at(created_at_of(20), created_at_of(10));
+    let gone = keys(&run(files.clone()));
+    assert_eq!(gone, expected_ladder_deletes());
+    let rest = plan(&without(&inv(files), &gone), KeyTarget::Latest);
+    assert!(restores(&rest, txid(30)), "{rest:?}");
+}
+
+/// An old snapshot after one listed inside the retention period stays with it: only the
+/// snapshots before the first one inside the period go.
+#[test]
+fn an_old_snapshot_after_a_young_one_stays_until_the_young_one_ages_out() {
+    let files = ladder_with_snapshots_listed_at(created_at_of(30), created_at_of(20));
+    let covered: Vec<FileKey> = (25..=29).map(|n| key(0, n, n)).collect();
+    assert_eq!(keys(&run(files)), covered);
 }
 
 /// Resets the test hook when dropped, so a failing assertion cannot leak it.
@@ -1915,7 +1917,8 @@ fn check_kept_in_any_order(files: Vec<FileInfo>, now: i64, cfg: &Maintenance) {
     let before = inv(files);
     let gone = match retention(&before, at(now), cfg, None) {
         Retention::Delete(job) => job.keys().to_vec(),
-        Retention::Wait { .. } | Retention::Held(_) => Vec::new(),
+        Retention::Wait { .. } => Vec::new(),
+        Retention::Held(hold) => panic!("the order of the times held every delete: {hold}"),
     };
     let after = without(&before, &gone);
     let snaps = before.level(Level::SNAPSHOT);
