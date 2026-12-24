@@ -1,6 +1,7 @@
 use super::*;
 
 mod corrupt_report;
+mod denied_job_part;
 mod go_owed;
 mod held_back;
 mod in_flight;
