@@ -27,9 +27,9 @@ struct Overwritten {
 }
 
 /// `commits` commits are replicated, an outside hand deletes the newest `deleted` staged files,
-/// the next start finds the store down, and then its reads lie. Every file holds both pages of a two-page database, so
-/// the course's file is as long as the replica's, which then reads torn on the short read of its
-/// last bytes too (docs/decisions/D766.md).
+/// the next start finds the store down, and then its reads lie. Every file holds both pages of a
+/// two-page database, so the course's file is as long as the replica's, which then reads torn on
+/// the short read of its last bytes too (docs/decisions/D766.md).
 fn overwritten(seed: u64, commits: usize, deleted: usize) -> Overwritten {
     let mut ops = vec![Op::Shrink { pages: 6 }, Op::UntilPublished];
     for _ in 0..commits {
