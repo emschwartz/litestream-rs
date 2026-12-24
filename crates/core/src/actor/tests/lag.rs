@@ -249,6 +249,33 @@ fn a_refusal_restarts_the_bound() {
     assert!(actor.boot_judged());
 }
 
+/// A panicked attempt after a refusal is one more attempt that is no refusal: the refusal's
+/// hold ends, and the bound is counted from the panic.
+#[test]
+fn a_panic_after_a_refusal_ends_its_hold_and_starts_the_bound() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    let bound = i64::try_from(BOOT_UNDECIDED_BOUND.as_millis()).unwrap();
+    rig.remote.inner.inject_failure(
+        StoreOp::List,
+        StoreError::Denied {
+            op: StoreOp::List,
+            denial: crate::store::Denial::said("denied"),
+        },
+    );
+    rig.tick(&mut actor, T0);
+    assert_eq!(actor.trip(), Some(Trip::RefusedAtStart));
+    let panicked_at = T0 + bound;
+    let mut actor = actor.rebuilt();
+    actor.note_boot_panicked(ts(panicked_at));
+    assert_eq!(actor.trip(), None);
+    let left = actor.judge_waiting_boot(ts(panicked_at + bound - 1));
+    assert_eq!(left, Some(Duration::from_millis(1)));
+    assert!(!actor.boot_judged(), "short of the bound");
+    assert_eq!(actor.judge_waiting_boot(ts(panicked_at + bound)), None);
+    assert!(actor.boot_judged());
+}
+
 /// The bound runs only while the replica is unlisted and no refusal is on: each of the two
 /// conditions alone ends it.
 #[test]
