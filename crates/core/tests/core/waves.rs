@@ -2,14 +2,15 @@
 //! `crates/replica/tests/replica/gates.rs` includes this file to run it through the public
 //! restore entry.
 
-use std::sync::Arc;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lsr_core::WriteMode;
 use lsr_core::conformance::block_on;
 use lsr_core::{
     BoxFuture, CreatedAt, FileInfo, FileKey, Level, Listing, MemStore, ObjectStore, PageLimit,
-    ReadLen, ReadStream, StoreError, Upload,
+    ReadLen, ReadStream, StoreError, StoreOp, Upload,
 };
 use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, Txid, TxidRange};
 
@@ -21,6 +22,12 @@ pub struct Waves {
     pub requests: Arc<AtomicUsize>,
     /// Pieces taken from streams.
     pub pieces: Arc<AtomicUsize>,
+    /// Every request, in the order it was sent.
+    pub sent: Arc<Mutex<Vec<String>>>,
+    /// How many of the next listings are answered with a 503.
+    pub throttles: Arc<AtomicUsize>,
+    /// How many of the next pieces of a stream lose their connection.
+    pub resets: Arc<AtomicUsize>,
 }
 
 /// Bytes of one restore read: core's `restore::CHUNK_BYTES`.
@@ -32,8 +39,21 @@ impl Waves {
             inner,
             requests: Arc::default(),
             pieces: Arc::default(),
+            sent: Arc::default(),
+            throttles: Arc::default(),
+            resets: Arc::default(),
         }
     }
+
+    fn note(&self, request: String) {
+        self.sent.lock().unwrap().push(request);
+    }
+}
+
+/// Takes one of the faults left in `left`.
+fn due(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 struct Stream<'a> {
@@ -46,6 +66,12 @@ impl ReadStream for Stream<'_> {
     fn next(&mut self, len: ReadLen) -> BoxFuture<'_, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             self.store.pieces.fetch_add(1, Ordering::SeqCst);
+            if due(&self.store.resets) {
+                return Err(StoreError::Transient {
+                    op: StoreOp::Read,
+                    kind: io::ErrorKind::ConnectionReset,
+                });
+            }
             let bytes = self.store.inner.read(&self.key, self.offset, len).await?;
             self.offset = self
                 .offset
@@ -69,16 +95,25 @@ impl ObjectStore for Waves {
         after: Option<TxidRange>,
         limit: PageLimit,
     ) -> Result<Listing, StoreError> {
+        self.note(format!("list {level:?} after {after:?}"));
+        if due(&self.throttles) {
+            return Err(StoreError::Throttled {
+                op: StoreOp::List,
+                retry_after: None,
+            });
+        }
         self.inner.list(level, after, limit).await
     }
 
     async fn read(&self, key: &FileKey, offset: u64, len: ReadLen) -> Result<Vec<u8>, StoreError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.note(format!("read {key:?} from {offset}"));
         self.inner.read(key, offset, len).await
     }
 
     fn read_stream(&self, key: FileKey, offset: u64) -> Box<dyn ReadStream + '_> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.note(format!("get {key:?} from {offset}"));
         Box::new(Stream {
             store: self,
             key,
@@ -87,6 +122,7 @@ impl ObjectStore for Waves {
     }
 
     async fn created_at(&self, file: &FileInfo) -> Result<CreatedAt, StoreError> {
+        self.note(format!("created_at {:?}", file.key));
         self.inner.created_at(file).await
     }
 
@@ -95,6 +131,7 @@ impl ObjectStore for Waves {
         file: &FileInfo,
         len: ReadLen,
     ) -> Result<(Vec<u8>, CreatedAt), StoreError> {
+        self.note(format!("read_with_created_at {:?}", file.key));
         self.inner.read_with_created_at(file, len).await
     }
 
