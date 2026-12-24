@@ -1796,17 +1796,17 @@ fn an_app_checkpoint_is_counted_and_its_own_is_not() {
     let (mut rig, mut actor) = caught_up();
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    assert_eq!(actor.app_checkpoints_ran(), 0);
+    assert_eq!(actor.app_checkpoints().ran(), 0);
     let frames = rig.wal.committed_end().frame_count();
     assert!(rig.wal.backfill(frames) > 0);
     rig.commit(3);
     rig.settle(&mut actor, T0 + 20);
-    assert_eq!(actor.app_checkpoints_ran(), 1);
+    assert_eq!(actor.app_checkpoints().ran(), 1);
     // A restart nobody here asked for is a second one.
     rig.wal.force_restart();
     rig.commit(4);
     rig.settle(&mut actor, T0 + 30);
-    assert_eq!(actor.app_checkpoints_ran(), 2);
+    assert_eq!(actor.app_checkpoints().ran(), 2);
 }
 
 #[test]
@@ -1831,7 +1831,7 @@ fn the_actor_s_own_checkpoint_is_not_an_app_checkpoint() {
             .any(|t| matches!(event(t), Some(Event::Checkpointed { .. }))),
         "{seen:?}"
     );
-    assert_eq!(actor.app_checkpoints_ran(), 0, "{seen:?}");
+    assert_eq!(actor.app_checkpoints().ran(), 0, "{seen:?}");
 }
 
 /// A drain whose upload fails a few times retries inside the deadline and

@@ -1245,9 +1245,9 @@ fn an_app_checkpoint_is_counted_and_reported() {
     site.commit(1);
     clock.advance(POLL);
     let health = moved_until(&replicator, &clock, (POLL, 240), |h| {
-        h.app_checkpoints_ran == 1 && caught_up(h)
+        h.app_checkpoints.ran() == 1 && caught_up(h)
     });
-    assert_eq!(health.app_checkpoints_ran, 1);
+    assert_eq!(health.app_checkpoints.ran(), 1);
     assert_eq!(health.app_checkpoints.backfilled, 1);
     assert_eq!(
         health.app_notice(),

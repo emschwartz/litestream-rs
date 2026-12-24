@@ -782,12 +782,6 @@ impl Actor {
         }
     }
 
-    /// Checkpoints someone else ran on the database since this actor began.
-    #[must_use]
-    pub const fn app_checkpoints_ran(&self) -> u64 {
-        self.kept.app.counts().ran()
-    }
-
     /// What the application's checkpoints did since this actor began.
     #[must_use]
     pub const fn app_checkpoints(&self) -> AppCheckpoints {
