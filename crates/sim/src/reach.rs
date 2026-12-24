@@ -236,7 +236,11 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "liveness.clean_attempt_create_only_refused",
-        "an attempt with every request answered met its process's first create-only refusal, or that of an upload begun before it was answered (docs/decisions/D769.md), which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+        "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+    ),
+    (
+        "liveness.clean_attempt_create_only_refused_in_flight",
+        "an attempt with every request answered met the refusal of a level-0 file begun before the store answered its process's first, a merge output's (docs/decisions/D769.md): needs what `liveness.clean_attempt_create_only_refused` needs and a merge in flight beside the file; the unit test `run::tail::tests::a_clean_attempt_may_end_on_a_refusal_in_flight_at_the_first` holds the judge",
     ),
     (
         "second_writer.remote_corrupt_excused",

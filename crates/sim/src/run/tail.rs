@@ -768,8 +768,9 @@ impl Runner {
                         } else {
                             sending
                         };
-                        let unforeseen = stats.remote.create_only_refused == 1
-                            && self.newest_refusal_unforeseen();
+                        let unforeseen = (stats.remote.create_only_refused == 1)
+                            .then(|| self.newest_refusal_unforeseen())
+                            .flatten();
                         sending =
                             self.judge_clean_attempt(stats.event.as_ref(), own, unforeseen)?;
                     }
@@ -900,15 +901,15 @@ impl Runner {
     /// conditional writes refuses each process's first create-only put, which the engine reports
     /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`), and a put
     /// begun before that answer all the same (`docs/decisions/D769.md`): an attempt that met such
-    /// a refusal (`unforeseen`, from the recorder: the tick's one refusal, and one of
-    /// [`unforeseen`]) and ended on the cause it raises leaves the publish to the next attempt,
-    /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
-    /// open.
+    /// a refusal (`unforeseen`, from the recorder: the tick's one refusal is one of
+    /// [`unforeseen`]'s, and whether it is the process's first) and ended on the cause it raises
+    /// leaves the publish to the next attempt, which is judged as any
+    /// (`docs/decisions/D450.md`). Returns the upload when it is still open.
     fn judge_clean_attempt(
         &mut self,
         event: Option<&Event>,
         own: Option<u64>,
-        unforeseen: bool,
+        unforeseen: Option<bool>,
     ) -> Result<Option<u64>, Violation> {
         let published = matches!(
             event,
@@ -928,10 +929,12 @@ impl Runner {
                 ..
             })
         );
-        if unforeseen && refused {
-            self.report
-                .reach
-                .bump("liveness.clean_attempt_create_only_refused");
+        if let Some(first) = unforeseen.filter(|_| refused) {
+            self.report.reach.bump(if first {
+                "liveness.clean_attempt_create_only_refused"
+            } else {
+                "liveness.clean_attempt_create_only_refused_in_flight"
+            });
             return Ok(None);
         }
         let open = own.filter(|id| self.w.remote_recorder.is_open(*id));
@@ -971,8 +974,9 @@ impl Runner {
         excused
     }
 
-    /// Whether the newest create-only put the store refused is one of [`unforeseen`]'s.
-    fn newest_refusal_unforeseen(&self) -> bool {
+    /// When the newest create-only put the store refused is one of [`unforeseen`]'s, whether it is
+    /// the process's first.
+    fn newest_refusal_unforeseen(&self) -> Option<bool> {
         let refusals = self.w.remote_recorder.create_only_refusals();
         let before = self
             .w
@@ -982,7 +986,7 @@ impl Runner {
             .saturating_sub(1);
         unforeseen(&refusals, self.create_only_refused_at_boot, before)
             .next()
-            .is_some()
+            .map(|(first, _)| first)
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
@@ -1084,6 +1088,9 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use lsr_core::conformance::block_on;
+    use lsr_core::{ObjectStore, Upload, WriteMode};
+
     use super::*;
     use crate::testkit::fkey;
 
@@ -1165,6 +1172,53 @@ mod tests {
             refusal(merged, 2, 11, 13),
         ];
         assert_eq!(excused(&base, 0, 0), [(true, 1), (false, 2)]);
+    }
+
+    /// On a store without conditional writes a level-0 file begun before a merge's output was
+    /// refused is refused too, and the answered attempt that ends on it is excused, counted apart
+    /// from the process's first. An upload begun after the first answer is not
+    /// (docs/decisions/D769.md), nor is an attempt that ends on anything but the cause.
+    #[test]
+    fn a_clean_attempt_may_end_on_a_refusal_in_flight_at_the_first() {
+        let opts = crate::Opts {
+            no_create_only: true,
+            ..crate::Opts::default()
+        };
+        let mut runner = Runner::configured(crate::Seed::new(1), &opts);
+        let begin = |runner: &Runner, key: FileKey| {
+            let at = Timestamp::from_unix_millis(5);
+            block_on(runner.w.remote.begin_upload(&key, at, WriteMode::New)).unwrap()
+        };
+        let merged = begin(&runner, fkey(1, 1, 2));
+        let sent = begin(&runner, staged(3));
+        assert!(block_on(merged.commit()).is_err());
+        assert_eq!(runner.newest_refusal_unforeseen(), Some(true));
+        let after = begin(&runner, staged(4));
+        assert!(block_on(sent.commit()).is_err());
+        let in_flight = runner.newest_refusal_unforeseen();
+        assert_eq!(in_flight, Some(false));
+        assert!(block_on(after.commit()).is_err());
+        let foreseen = runner.newest_refusal_unforeseen();
+        assert_eq!(foreseen, None, "begun after the first answer");
+
+        let at = runner.now();
+        let ended = Event::Degraded {
+            task: Task::Upload,
+            cause: DegradedCause::ConditionalWritesUnsupported,
+            since: at,
+            until: at,
+        };
+        let counted = "liveness.clean_attempt_create_only_refused_in_flight";
+        let judged = runner.judge_clean_attempt(Some(&ended), None, in_flight);
+        assert!(matches!(judged, Ok(None)));
+        assert_eq!(runner.report.reach.get(counted), 1);
+        let first = "liveness.clean_attempt_create_only_refused";
+        assert_eq!(runner.report.reach.get(first), 0);
+        for (event, unforeseen) in [(&ended, foreseen), (&Event::Idle, in_flight)] {
+            let judged = runner.judge_clean_attempt(Some(event), None, unforeseen);
+            assert!(judged.is_err(), "{event:?}, {unforeseen:?}");
+        }
+        assert_eq!(runner.report.reach.get(counted), 1);
     }
 
     /// Six commits of two frames under one snapshot may add twelve frames to the WAL and no more.
