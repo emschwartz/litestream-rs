@@ -19,6 +19,7 @@ table for a CI job summary.
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -26,6 +27,8 @@ import tempfile
 from pathlib import Path
 
 CRATES = ["core", "ltx", "wal", "store-s3", "store-fs", "config", "replica", "sqlite", "sidecar", "cli"]
+
+PATH_ATTR = re.compile(r'\s*#\[path\s*=\s*"([^"]+)"\]')
 
 # cfg predicates are judged three-valued: False when definitely off with test and "testing" off,
 # None when another predicate decides (a target, another feature), never True for test code.
@@ -181,12 +184,17 @@ def count_file(path, excluded_dirs):
     else:
         child_dir = path.with_suffix("")
     while j < len(lines):
-        if test_only_attr(raw[j]):
-            k = j + 1
-            while k < len(raw) and re.match(r"\s*#\[", raw[k]):
-                k = attr_end(lines, k) + 1
+        # One item's attributes, in any order: a `#[path]` above the cfg is as much test code.
+        k, attrs = j, []
+        while k < len(raw) and re.match(r"\s*#\[", raw[k]):
+            attrs.append(raw[k])
+            k = attr_end(lines, k) + 1
+        if any(map(test_only_attr, attrs)):
             if k < len(raw) and (m := re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*;", raw[k])):
-                excluded_dirs.add(child_dir / m.group(3))
+                by_path = next((p.group(1) for a in attrs if (p := PATH_ATTR.match(a))), None)
+                # A `#[path]` is read from the directory of the file that declares the module.
+                named = path.parent / by_path if by_path else child_dir / m.group(3)
+                excluded_dirs.add(Path(os.path.normpath(named)).with_suffix(""))
             j = item_end(lines, k) + 1
             continue
         _, has_code, has_comment = lines[j]

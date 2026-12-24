@@ -12,10 +12,12 @@ import argparse
 import re
 import subprocess
 
-# Files under crates/sim/src that decide whether a run passed or may be excused.
+# Files under crates/sim/src that decide whether a run passed or may be excused. The run loop
+# and every file under run/ give the verdict (the refusal judge in run/remote_s3.rs, the WAL
+# bound in run/tail.rs), so all of it counts; run/tests are scenarios.
 JUDGE = re.compile(
     r"^crates/sim/src/(oracle|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
-    r"needless_snapshot|store|run/unfinished|run/marks)\b"
+    r"needless_snapshot|store|run(?!/tests))\b"
 )
 PLANT = re.compile(r"^docs/planted-bugs(/|\.md$)")
 SCENARIO = re.compile(r"^crates/sim/(src/(scenario|run/tests)|tests/sim)\b")

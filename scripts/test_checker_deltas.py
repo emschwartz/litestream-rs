@@ -14,6 +14,11 @@ class Kinds(unittest.TestCase):
         for path, want in (
             ("crates/sim/src/oracle/levels.rs", "judge"),
             ("crates/sim/src/store.rs", "judge"),
+            ("crates/sim/src/run.rs", "judge"),
+            ("crates/sim/src/run/remote_s3.rs", "judge"),
+            ("crates/sim/src/run/tail.rs", "judge"),
+            ("crates/sim/src/run/tests.rs", "scenario"),
+            ("crates/sim/src/run/tests/torn_replace.rs", "scenario"),
             ("docs/planted-bugs/entries/x.md", "plant"),
             ("docs/planted-bugs/x.patch", "plant"),
             ("crates/sim/src/scenario/outage.rs", "scenario"),
