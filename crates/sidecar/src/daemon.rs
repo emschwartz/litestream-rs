@@ -198,15 +198,14 @@ pub(crate) struct Restores<'a> {
     pub(crate) wake: &'a Receiver<Wake>,
 }
 
-/// Runs every restore in `jobs` until `cancel`; the ones that failed, by their database's place
-/// in the plan.
+/// Runs every restore in `jobs`, one cancelled by `cancel` returning at once; the ones that
+/// failed, by their database's place in the plan.
 fn run_restores(
     log: &Logger,
     jobs: Vec<(usize, DbPlan, Arc<dyn DynStore>)>,
     cancel: &Cancel,
 ) -> Vec<(usize, Failure)> {
     jobs.into_iter()
-        .take_while(|_| !cancel.is_cancelled())
         .filter_map(|(index, db, store)| {
             let how = Restore {
                 config: db.config().clone(),
@@ -404,7 +403,8 @@ impl Daemon {
     /// Restores every missing database that asks for it, before any replicates, as Go's `Run`
     /// does (`replicate.go:305-310`). The restores run on a thread of their own, so that a
     /// signal on `wake` cancels them, as Go cancels its (`replicate.go:106-110`): each removes
-    /// what it made, within the shutdown's time. Returns whether a signal came.
+    /// what it made, within the shutdown's time. Returns whether the start ends here: a signal
+    /// came, or there is no thread to restore on.
     fn restore_missing(&self, slots: &mut [Slot], wake: &Receiver<Wake>) -> bool {
         let jobs: Vec<_> = slots
             .iter()
@@ -418,50 +418,44 @@ impl Daemon {
         if jobs.is_empty() {
             return false;
         }
-        let places: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
         let cancel = Cancel::default();
         let (log, theirs) = (Arc::clone(&self.log), cancel.clone());
         let spawned =
             lsr_replica::stack::spawn("lsr-restore", move || run_restores(&log, jobs, &theirs));
-        let failures = match spawned {
-            Ok(thread) => {
-                let mut cut_at = None;
-                while !thread.is_finished() {
-                    match wake.recv_timeout(RESTORE_POLL) {
-                        Ok(Wake::Signal(signal)) => {
-                            signalled(&self.log, signal);
-                            cancel.cancel();
-                            cut_at = Some(self.now());
-                        }
-                        Ok(Wake::ChildExited) | Err(RecvTimeoutError::Timeout) => {}
-                        // No sender left, so no signal can come.
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                    // A restore that outlasts the shutdown's time, or a second signal, is left
-                    // to end with the process.
-                    if cut_at.is_some_and(|begun| self.left(begun).is_zero()) {
-                        return true;
-                    }
-                }
-                if cut_at.is_some() {
-                    return true;
-                }
-                thread
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let thread = match spawned {
+            Ok(thread) => thread,
+            // A process with no thread to give has none for a replicator either.
+            Err(error) => {
+                let fields = [("error", error.to_string().into())];
+                self.log
+                    .error("cannot start a thread to restore on", &fields);
+                return true;
             }
-            Err(error) => places
-                .into_iter()
-                .map(|index| {
-                    let failure = Failure {
-                        msg: "cannot start a thread to restore on",
-                        error: error.to_string(),
-                        transient: false,
-                    };
-                    (index, failure)
-                })
-                .collect(),
         };
+        let mut cut_at = None;
+        while !thread.is_finished() {
+            match wake.recv_timeout(RESTORE_POLL) {
+                Ok(Wake::Signal(signal)) => {
+                    signalled(&self.log, signal);
+                    cancel.cancel();
+                    cut_at = Some(self.now());
+                }
+                Ok(Wake::ChildExited) | Err(RecvTimeoutError::Timeout) => {}
+                // No sender left, so no signal can come.
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // A restore that outlasts the shutdown's time, or a second signal, is left to end
+            // with the process.
+            if cut_at.is_some_and(|begun| self.left(begun).is_zero()) {
+                return true;
+            }
+        }
+        if cut_at.is_some() {
+            return true;
+        }
+        let failures = thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         for (index, failure) in failures {
             if let Some(slot) = slots.get_mut(index) {
                 self.failed(slot, failure, false);

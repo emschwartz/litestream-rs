@@ -49,12 +49,6 @@ impl Cancel {
         self.0.send_replace(true);
     }
 
-    /// Whether [`Self::cancel`] was called.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
-    }
-
     /// The output of `work`, or `None` once cancelled, with `work` dropped.
     async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         let mut seen = self.0.subscribe();
