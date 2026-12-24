@@ -215,7 +215,8 @@ impl MaintainState {
         self.seed_refused = true;
     }
 
-    /// Notes that `job` begins at `now`: a snapshot closes the window of that time.
+    /// Notes that `job` begins at `now`: a snapshot closes the window of that time, however long
+    /// it then waits for its last transaction's level-0 file (`docs/decisions/D757.md`).
     pub(crate) const fn begins(&mut self, job: &Job, now: Timestamp) {
         if let Job::Snapshot(_) = job {
             self.snapshot_began = Some(now);
@@ -250,6 +251,13 @@ impl MaintainState {
                 self.fail(Level::SNAPSHOT, now, hint);
             }
         }
+    }
+
+    /// Notes a snapshot whose own sync step gave no proof to begin from. It waits as after a
+    /// failure: planned again at once, a writer that outruns every such step would cost a whole
+    /// listing for each.
+    pub(crate) fn snapshot_unproven(&mut self, now: Timestamp) {
+        self.fail(Level::SNAPSHOT, now, None);
     }
 
     fn record_compact(&mut self, now: Timestamp, job: &CompactJob, outcome: &Outcome) {
