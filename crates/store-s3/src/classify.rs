@@ -23,7 +23,7 @@
 //! | 404 on a keyed request with `NoSuchKey` or no code | `NotFound` |
 //! | other 404, 501, other 3xx, other 4xx, `InvalidDigest`, `InvalidRange`, `NoSuchUpload` | `Refused` |
 //! | 400 `BadDigest` or `XAmzContentSHA256Mismatch`; 400 `InvalidPart` (a part's ETag is not the one the store holds) | `Corrupt` |
-//! | 408, 5xx, a body cut short (any status), a timeout, reset, refused connection or other I/O | `Transient` |
+//! | 408, `RequestTimeout` (S3's 400 for a body that stopped arriving), 5xx, a body cut short (any status), a timeout, reset, refused connection or other I/O | `Transient` |
 //!
 //! A DeleteObjects result lists a code per key it could not delete; those
 //! follow the same rule ([`classify_delete_failures`]), so object lock
@@ -47,6 +47,8 @@ pub enum S3Code {
     NoSuchBucket,
     /// `SlowDown`.
     SlowDown,
+    /// `RequestTimeout` or `RequestTimeoutException`: the request's body stopped arriving.
+    RequestTimeout,
     /// `AccessDenied`.
     AccessDenied,
     /// `InvalidAccessKeyId`.
@@ -113,6 +115,7 @@ impl S3Code {
             "NoSuchUpload" => Self::NoSuchUpload,
             "NoSuchBucket" => Self::NoSuchBucket,
             "SlowDown" => Self::SlowDown,
+            "RequestTimeout" | "RequestTimeoutException" => Self::RequestTimeout,
             "AccessDenied" => Self::AccessDenied,
             "InvalidAccessKeyId" => Self::InvalidAccessKeyId,
             "SignatureDoesNotMatch" => Self::SignatureDoesNotMatch,
@@ -168,6 +171,7 @@ impl S3Code {
             Self::NoSuchKey
             | Self::NoSuchUpload
             | Self::SlowDown
+            | Self::RequestTimeout
             | Self::InvalidObjectState
             | Self::BadDigest
             | Self::InvalidDigest
@@ -317,7 +321,9 @@ pub fn classify(
                 cause: CorruptCause::ChecksumMismatch { part },
             })
         }
-        408 => Err(StoreError::Transient {
+        // S3 answers a body that stopped arriving with 400 `RequestTimeout`, which Go's SDK
+        // retries by its code.
+        _ if status == 408 || code == Some(S3Code::RequestTimeout) => Err(StoreError::Transient {
             op,
             kind: io::ErrorKind::TimedOut,
         }),
@@ -399,6 +405,7 @@ pub fn error_in_ok_body(op: StoreOp, key: &FileKey, r: &HttpResponse) -> Option<
         | S3Code::InvalidDigest
         | S3Code::InvalidPart
         | S3Code::InvalidRange
+        | S3Code::RequestTimeout
         | S3Code::ConditionalRequestConflict
         | S3Code::NotImplemented
         | S3Code::InvalidResourceName
@@ -529,6 +536,21 @@ mod tests {
             ),
             (
                 resp(408, None, None),
+                Err(StoreError::Transient {
+                    op: OP,
+                    kind: io::ErrorKind::TimedOut,
+                }),
+            ),
+            // S3's answer to a request body that stopped arriving.
+            (
+                resp(400, Some("RequestTimeout"), None),
+                Err(StoreError::Transient {
+                    op: OP,
+                    kind: io::ErrorKind::TimedOut,
+                }),
+            ),
+            (
+                resp(400, Some("RequestTimeoutException"), None),
                 Err(StoreError::Transient {
                     op: OP,
                     kind: io::ErrorKind::TimedOut,

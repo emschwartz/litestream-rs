@@ -283,8 +283,8 @@ impl<T: Transport> S3Store<T> {
     }
 
     /// Aborts the multipart uploads that were dropped or failed, oldest first, and
-    /// returns how many are settled. The first failure stops
-    /// the pass and keeps that upload and the rest listed.
+    /// returns how many are settled. The first failure stops the pass and keeps the rest
+    /// listed, and that upload with them when a later try may succeed.
     ///
     /// # Errors
     /// The error of the first abort that failed.
@@ -395,7 +395,7 @@ impl<T: Transport> ObjectStore for S3Store<T> {
     ) -> Result<S3Upload<T>, StoreError> {
         // Planned first: an object no part size carries is refused with nothing sent.
         let upload = S3Upload::new(Arc::clone(&self.inner), *key, created_at, mode, len)?;
-        // Best effort: a failed abort keeps its id listed for the next try.
+        // Best effort: which failed aborts are tried again is `orphans.rs`'s rule.
         match self.inner.abort_orphans().await {
             Ok(_) | Err(_) => {}
         }
@@ -560,7 +560,7 @@ impl<T: Transport> Inner<T> {
         object_key(&self.prefix(), key)
     }
 
-    /// Waits `wait` before a part is sent again (`Transport::pause`).
+    /// Waits `wait` before a request of an upload is sent again (`Transport::pause`).
     pub(crate) async fn pause(&self, wait: Duration) {
         self.transport.pause(wait).await;
     }

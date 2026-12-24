@@ -868,12 +868,12 @@ detected_by = "core::`every_single_byte_flip_of_a_staged_file_is_refused_and_lea
 [[row]]
 table = "Upload"
 id = "UP-2"
-circumstance = "Network error, timeout, 5xx, 408, a body cut short"
+circumstance = "Network error, timeout, 5xx, 408, S3's 400 `RequestTimeout` (a request body that stopped arriving), a body cut short"
 response = "retry"
 signal = "\"retrying\"; `lsr_replica_operation_errors_total`"
 at_risk = "Lag"
 recovery = "Automatic"
-detected_by = "sim::`store_flaky_5pct`, core::`a_drain_retries_a_transient_upload_and_drains`"
+detected_by = "sim::`store_flaky_5pct`, core::`a_drain_retries_a_transient_upload_and_drains`, store-s3::`classify_success_retry_and_throttle`, store-s3::`a_part_that_fails_once_is_sent_again_and_the_upload_completes`"
 survived_by = "sim::`store_flaky_5pct`, sim::`a_store_down_for_each_operation_leaves_restorable_files_and_restores_fail_cleanly`, sim::`a_store_down_for_every_operation_at_once_leaves_restorable_files`, sim::`a_store_that_hangs_every_upload_is_reported_degraded`, history::`network::resets_mid_body_leave_only_committed_states`, history::`network::a_timeout_after_the_request_was_sent_leaves_only_committed_states`, history::`network::sliced_bodies_leave_only_committed_states`, history::`network::a_slow_link_leaves_only_committed_states`"
 recovered_by = "history::`network::resets_mid_body_leave_only_committed_states`, history::`network::a_timeout_after_the_request_was_sent_leaves_only_committed_states`"
 notes = "S: the 5% rate fault on uploads and listings is still active at the judged restore. A store fully down for one operation (list, read, upload or delete) for 2 to 11 ticks while the app commits: both judges restore the raw replica in the middle of the outage and at its end, and restores made through the down store fail with a store or listing error, never with another database (oracle `HeldRestore`). Campaign in `sim/tests/sim/survival.rs`: 2000 seeds of the default mix with holds, 0 failures. Network: the `network::` tests run the real replicator through Toxiproxy to MinIO (`just test-s3`) with a reset part way through a request or response body, a response that never arrives after the store acted, bodies sliced into small writes, and a slow link with latency; the history judge judges restores read straight from MinIO while the fault holds and after it clears. No planted bug is killed by them yet: the nightly ledger run starts no services"
@@ -1012,11 +1012,11 @@ notes = "The scenario injects one `NotFound` on a read, then recovers. No object
 table = "Upload"
 id = "UP-13"
 circumstance = "A retried multipart Complete is answered `NoSuchUpload` because the first Complete succeeded"
-response = "continue. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
+response = "continue. The store sends a Complete again when its answer is one a part would be sent again for, as Go's SDK does, and so may a proxy. A `NoSuchUpload` on a retried Complete is settled by a HEAD of the key: when the object there is this upload's, the write succeeded; when it is another object, the caller lists and reads back (`multipart.rs`)"
 signal = "none"
 at_risk = "None"
 recovery = "Automatic"
-detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`"
+detected_by = "store-s3::`a_retried_complete_finding_its_upload_spent_is_settled_by_a_head`, store-s3::`a_spent_upload_with_another_object_under_the_key_is_ambiguous`, store-s3::`five_hundred_after_complete_is_sent_again_and_settled_by_a_head`, store-s3::`a_create_or_a_complete_that_fails_once_is_sent_again`, store-s3::`a_complete_that_keeps_failing_is_given_up_after_eight_tries`"
 notes = "Fixed by #96 (squash f846c3512)"
 
 [[row]]
