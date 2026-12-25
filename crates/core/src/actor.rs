@@ -72,9 +72,10 @@
 //! clears it. A failed retention delete degrades maintenance; sync and upload
 //! go on. While any task is degraded, retention pins the newest transaction
 //! the replica held when the first one began (`maintain::retain`), and the
-//! kept restore point goes once every task has recovered. A bug rebuilds the actor and boots
-//! again after the wait; a replica that went backwards is listed again. Another writer stops
-//! the actor.
+//! kept restore point goes once every task has recovered. A store without create-only writes
+//! pins none: that cause stands until the restart (`docs/decisions/D779.md`). A bug rebuilds
+//! the actor and boots again after the wait; a replica that went backwards is listed again.
+//! Another writer stops the actor.
 //!
 //! The actor is two halves (`parts`): what a rebuild keeps (the
 //! configuration, what was asked of it, what it reports) and the engine a
@@ -1152,7 +1153,9 @@ impl Actor {
             // Only another writer stops ([`DegradedCause::action`]).
             return self.stop(StopCause::OtherWriter);
         }
-        self.keep_restore_point();
+        if !state::outlasts_success(cause) {
+            self.keep_restore_point();
+        }
         let waiter = match action {
             Action::Stop | Action::Retry => waiter,
             Action::Relist => {
@@ -1214,10 +1217,11 @@ impl Actor {
         }
     }
 
-    /// Lets the kept restore point go once no task is degraded; the next listing may then
+    /// Lets the kept restore point go once no task holds it; the next listing may then
     /// delete what it kept.
     fn release_restore_point(&mut self) {
-        if self.kept.task_restore_point != TaskRestorePoint::Free && !self.kept.tasks.any_degraded()
+        if self.kept.task_restore_point != TaskRestorePoint::Free
+            && !self.kept.tasks.hold_restore_point()
         {
             self.kept.task_restore_point = TaskRestorePoint::Free;
             self.engine.maintain.relist();
