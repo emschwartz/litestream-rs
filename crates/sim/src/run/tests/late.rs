@@ -552,6 +552,144 @@ fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
     }
 }
 
+/// Two snapshots on the replica, the first and the one that a drain ends with after a second
+/// commit of `pages` pages: the older and the newer, with the newer's bytes.
+fn two_snapshots(pages: u32) -> (Runner, [lsr_core::FileKey; 2], Vec<u8>) {
+    let mut runner = s3_runner(Opts::default());
+    let second = Op::Commit { pages, grow: true };
+    apply_all(&mut runner, &[second, Op::Settle, Op::ShutdownWithSnapshot]);
+    let held: Vec<_> = (runner.w.remote_raw.stored().iter())
+        .map(|file| file.key)
+        .filter(|key| key.level().is_snapshot())
+        .collect();
+    let [older, newer] = held[..] else {
+        panic!("not two snapshots: {held:?}");
+    };
+    assert!(older.range().max() < newer.range().max(), "{held:?}");
+    let bytes = crate::world::read_all(&runner.w.remote, &newer).unwrap();
+    (runner, [older, newer], bytes)
+}
+
+fn put_bytes(store: &impl ObjectStore, key: lsr_core::FileKey, bytes: &[u8]) {
+    lsr_core::conformance::block_on(async {
+        let at = Timestamp::from_unix_millis(1_700_000_000_000);
+        let mode = lsr_core::WriteMode::New;
+        let mut up = store.begin_upload(&key, at, mode).await.unwrap();
+        up.write(bytes).await.unwrap();
+        up.commit().await.unwrap();
+    });
+}
+
+/// The running engine's delete of `key`, whose answer is lost: it is held to land late.
+fn delete_held(runner: &mut Runner, key: lsr_core::FileKey) {
+    wire(runner).push(lsr_store_s3::Fault::LandsLate {
+        on: lsr_store_s3::Shape::DeleteObjects,
+    });
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
+    runner.note_late_sent();
+}
+
+/// The newer snapshot is deleted, with the answer lost, and written again; `distrusted`: the
+/// store had reported it wrong before.
+fn write_newer_again(
+    runner: &mut Runner,
+    newer: lsr_core::FileKey,
+    bytes: &[u8],
+    distrusted: bool,
+) {
+    if distrusted {
+        runner.w.remote_recorder.note_rejected(newer);
+    }
+    delete_held(runner, newer);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[newer])).unwrap();
+    put_bytes(&runner.w.remote, newer, bytes);
+}
+
+fn refused_with_no_snapshot(runner: &mut Runner) {
+    let violation = runner.apply(&Op::Restore).unwrap_err().to_string();
+    assert!(
+        violation.contains("restoring Latest was refused: NoSnapshot"),
+        "{violation}"
+    );
+}
+
+/// The loss `docs/decisions/D388.md` accepts, with the two late deletes landing the other way
+/// round. A rejected snapshot is written again, and retention then deletes the older one; both
+/// deletes are held. The old delete of the rewritten snapshot lands first, while the older one
+/// still covers its transactions; the older one's lands next, and no snapshot is left.
+#[test]
+fn a_late_retention_delete_after_a_rewritten_snapshot_was_lost_is_judged_by_the_same_loss() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    delete_held(&mut runner, older);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    runner
+        .apply(&Op::Restore)
+        .unwrap_or_else(|violation| panic!("{violation}"));
+}
+
+/// An engine that deletes its last snapshot after the rewritten one was gone chose to: the
+/// accepted loss does not excuse it, even when that delete lands late too.
+#[test]
+fn a_delete_of_the_last_snapshot_sent_after_the_loss_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    assert!(runner.land_late(0).unwrap());
+    delete_held(&mut runner, older);
+    assert!(runner.land_late(0).unwrap());
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// The same two late deletes, but the store never reported the rewritten snapshot wrong: the
+/// engine had no reason to delete it, so nothing excuses the loss.
+#[test]
+fn two_late_deletes_of_snapshots_never_distrusted_are_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    write_newer_again(&mut runner, newer, &bytes, false);
+    delete_held(&mut runner, older);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// A late delete of the only snapshot, never distrusted and never put again, with nothing lost
+/// before it: not excused.
+#[test]
+fn a_late_delete_of_the_only_snapshot_is_not_excused() {
+    let mut runner = s3_runner(Opts::default());
+    apply_all(&mut runner, &[commit_op(), Op::Settle]);
+    let held = runner.w.remote_raw.stored();
+    let only = held
+        .iter()
+        .find(|file| file.key.level().is_snapshot())
+        .expect("the replica holds a snapshot")
+        .key;
+    delete_held(&mut runner, only);
+    assert!(runner.land_late(0).unwrap());
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// The accepted loss excuses a refusal, never a wrong database: after both late deletes, the
+/// newer snapshot's key holds another database's snapshot of the same transactions.
+#[test]
+fn a_wrong_database_after_two_late_deletes_is_not_excused() {
+    let (_, [_, other], wrong) = two_snapshots(3);
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    assert_eq!(other, newer);
+    assert_ne!(wrong, bytes);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    delete_held(&mut runner, older);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    put_bytes(&runner.w.remote_raw, newer, &wrong);
+    let violation = runner.apply(&Op::Restore).unwrap_err().to_string();
+    assert!(violation.contains("differs from"), "{violation}");
+}
+
 /// The meta directory is deleted under a running engine whose put of 2 is still open; its answer
 /// is then lost and the request may land late. Nothing left on disk or on the replica says 2 was
 /// sent, so the next file is another 2: the limit docs/decisions/D600.md accepts. The staging was lost between the two sends, though the first was answered after it.
