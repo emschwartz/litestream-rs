@@ -4576,6 +4576,9 @@ impl Runner {
             self.report
                 .reach
                 .add("check.deletes.at_end", u64::from(judged.compacted));
+            self.report
+                .reach
+                .add("check.deletes.at_send", u64::from(judged.at_send));
         }
         self.judge_page_sizes()
     }

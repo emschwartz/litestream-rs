@@ -161,7 +161,7 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
         judged(boundary + 900),
         Ok(DeletesJudged {
             aged: 1,
-            compacted: 0
+            ..DeletesJudged::default()
         })
     );
     assert!(matches!(

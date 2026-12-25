@@ -434,7 +434,8 @@ pub enum Violation {
         /// The latest time the engine had been told when it deleted it.
         latest: Timestamp,
     },
-    /// A file at a level 1 to 8 was deleted that restores still promised may read.
+    /// A file at a level 1 to 8 was deleted that restores still promised may read, or an unmerged
+    /// level-0 file whose gap the restore judge excuses (`docs/decisions/D784.md`).
     #[error(
         "{key:?} was deleted, but only transactions up to {unpromised:?} are past every promised restore"
     )]
@@ -1158,7 +1159,7 @@ pub struct Ground<'a> {
     /// The puts another hand made at the replica's keys, in order, which date an engine file
     /// put over again.
     pub over: &'a [PutOver],
-    /// The keys late requests took that are judged with the snapshot that stood when each was sent.
+    /// The keys late requests took that are judged as of the send.
     pub under: &'a [SentUnder],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): an id the engine may give new content.

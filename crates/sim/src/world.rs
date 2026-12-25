@@ -1455,16 +1455,18 @@ impl World {
     /// The same loss can come in two landings: the good copy goes first, while an older file still
     /// covers its transactions, and then a request sent while that copy was held takes the older
     /// file (`docs/decisions/D784.md`). A file such a request takes from under the lost copy is
-    /// lost with it, unless something put since covers the copy's transactions. One sent before the
+    /// lost with it, unless something put since, sound or not, covers the copy's transactions. One sent before the
     /// copy was written, in the tick that wrote it, or after it was gone excuses nothing: the engine
     /// may have deleted the file with no good one above it. Nor does a copy the store reported failed
     /// or wrong, or a file put again after its own delete was sent.
     ///
     /// The retention judge reads the same answer ([`crate::oracle::SentUnder`]): it judges each such
-    /// file with the copy still held, as it was when the request was sent.
+    /// file by the snapshots held before that tick and by `told`, the latest time the engine had
+    /// been told by its end.
     pub fn late_delete_took(
         &mut self,
         sent: std::ops::Range<usize>,
+        told: Timestamp,
         distrusted: &[FileKey],
         landed: std::ops::Range<usize>,
     ) -> LateTook {
@@ -1506,18 +1508,19 @@ impl World {
             .iter()
             .filter(|(_, key)| rewritten.iter().all(|one| one.key != *key))
             .filter(|(_, key)| !puts(sent.start).any(|(_, put)| put == *key))
-            .filter_map(|(place, key)| {
-                let stood = self.rewritten_gone.iter().rfind(|one| {
+            .filter(|(_, key)| {
+                self.rewritten_gone.iter().any(|one| {
                     one.put < sent.start
                         && sent.end <= one.gone
                         && covers(&one.key, key)
                         && !puts(one.gone).any(|(_, put)| covers(&put, &one.key))
-                })?;
-                Some(crate::oracle::SentUnder {
-                    place: *place,
-                    key: *key,
-                    copy: stood.key,
                 })
+            })
+            .map(|(place, key)| crate::oracle::SentUnder {
+                place: *place,
+                key: *key,
+                sent: sent.start,
+                told,
             })
             .collect();
         let took = LateTook {

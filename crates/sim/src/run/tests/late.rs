@@ -896,8 +896,9 @@ fn a_late_retention_delete_is_judged_by_the_snapshot_that_stood_when_it_was_sent
     }
     // Refused and excused, so this judges no delete: the end of a run does.
     apply_all(&mut runner, &[Op::Restore]);
-    (runner.w.check_deletes(windows(&runner.maintenance)))
+    let judged = (runner.w.check_deletes(windows(&runner.maintenance)))
         .unwrap_or_else(|violation| panic!("{violation}"));
+    assert_eq!(judged.at_send, 1);
 }
 
 /// The copy that stood frees only what lies at or below the end of the snapshot before it: a file

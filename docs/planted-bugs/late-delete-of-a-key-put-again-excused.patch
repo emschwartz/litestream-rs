@@ -1,11 +1,11 @@
 diff --git a/crates/sim/src/world.rs b/crates/sim/src/world.rs
 --- a/crates/sim/src/world.rs
 +++ b/crates/sim/src/world.rs
-@@ -1505,7 +1505,6 @@ impl World {
+@@ -1507,7 +1507,6 @@ impl World {
          let under: Vec<crate::oracle::SentUnder> = removed
              .iter()
              .filter(|(_, key)| rewritten.iter().all(|one| one.key != *key))
 -            .filter(|(_, key)| !puts(sent.start).any(|(_, put)| put == *key))
-             .filter_map(|(place, key)| {
-                 let stood = self.rewritten_gone.iter().rfind(|one| {
+             .filter(|(_, key)| {
+                 self.rewritten_gone.iter().any(|one| {
                      one.put < sent.start

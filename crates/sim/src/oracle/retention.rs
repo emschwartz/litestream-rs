@@ -32,14 +32,16 @@
 //! engine's own, earlier anchor would. A snapshot that left some other way only raises what
 //! this allows.
 //!
-//! One snapshot counts though it is gone: when a late delete took a sound copy, a request sent
-//! while the copy stood is judged with it ([`SentUnder`], `docs/decisions/D784.md`). The files the
-//! copy did not free then are refused as ever.
+//! A delete is judged by what the replica held when the store carried it out, except one case: when
+//! a late delete took a sound copy, a request sent while the copy stood is judged by the snapshots
+//! held and the time the engine had been told when it was sent ([`SentUnder`],
+//! `docs/decisions/D784.md`). The restore judge excuses the gap such a request leaves, so a level-0
+//! file in it must also have been merged then, or lie past every promised restore.
 //!
 //! The engine also deletes a file it put and could not trust (the store
 //! reported the commit failed or the bytes wrong); such keys are passed in and exempt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lsr_core::FileKey;
@@ -95,8 +97,20 @@ pub struct SentUnder {
     pub place: usize,
     /// The key.
     pub key: FileKey,
-    /// The copy that stood when the request was sent.
-    pub copy: FileKey,
+    /// How many events the recorder held before the tick that sent the request.
+    pub sent: usize,
+    /// The latest time the engine had been told by the end of that tick: no earlier than the time
+    /// it planned the request at, so the judge is never stricter than the engine's own rule.
+    pub told: Timestamp,
+}
+
+/// What a [`SentUnder`] key is judged by.
+struct AtSend {
+    told: Timestamp,
+    /// [`Snapshots::unpromised_upto`] then.
+    unpromised: Option<Txid>,
+    /// Whether files at levels 1 to 8 covered the key then.
+    merged: bool,
 }
 
 /// How many deleted keys were judged.
@@ -106,13 +120,15 @@ pub struct DeletesJudged {
     pub aged: u32,
     /// At levels 1 to 8, by the snapshots whose restores read them.
     pub compacted: u32,
+    /// Those of them that pass only because they are judged as of their send ([`SentUnder`]).
+    pub at_send: u32,
 }
 
 /// The snapshots the replica took.
 #[derive(Default)]
 struct Snapshots {
-    /// Where each ever taken ends, with the earliest listed time of its last put.
-    taken: BTreeMap<Txid, Timestamp>,
+    /// Where each ever taken ends.
+    ends: BTreeSet<Txid>,
     /// The earliest listed time of each not deleted since: the engine ages a snapshot by its
     /// listed time.
     held: BTreeMap<Txid, Timestamp>,
@@ -122,44 +138,36 @@ impl Snapshots {
     /// The last transaction that only restores no longer promised read, if any: the end of
     /// the last snapshot before the oldest kept one.
     fn unpromised_upto(&self, kept_after: Timestamp) -> Option<Txid> {
-        self.unpromised_with(&self.held, kept_after)
-    }
-
-    /// [`Self::unpromised_upto`] as if `copy` were still held.
-    fn unpromised_under(&self, copy: &FileKey, kept_after: Timestamp) -> Option<Txid> {
-        let mut held = self.held.clone();
-        let end = copy.range().max();
-        if copy.level().is_snapshot()
-            && let Some(listed) = self.taken.get(&end)
-        {
-            held.insert(end, *listed);
-        }
-        self.unpromised_with(&held, kept_after)
-    }
-
-    fn unpromised_with(
-        &self,
-        held: &BTreeMap<Txid, Timestamp>,
-        kept_after: Timestamp,
-    ) -> Option<Txid> {
         // `held` is each snapshot's listed whole second, as the delete judge ages it.
-        let in_window = held.iter().find(|(_, listed)| **listed > kept_after);
-        let (kept, _) = in_window.or_else(|| held.last_key_value())?;
-        let (end, _) = self.taken.range(..*kept).next_back()?;
-        Some(*end)
+        let in_window = self.held.iter().find(|(_, listed)| **listed > kept_after);
+        let (kept, _) = in_window.or_else(|| self.held.last_key_value())?;
+        self.ends.range(..*kept).next_back().copied()
     }
+}
+
+/// Whether `held` files at levels 1 to 8 cover every transaction of `key`.
+fn merged<'a>(held: impl Iterator<Item = &'a FileKey> + Clone, key: &FileKey) -> bool {
+    let range = key.range();
+    (range.min().get()..=range.max().get()).all(|id| {
+        held.clone().any(|file| {
+            let over = file.range();
+            (1..=8).contains(&file.level().get())
+                && (over.min().get()..=over.max().get()).contains(&id)
+        })
+    })
 }
 
 /// Judges every delete the replica took. `over` is each put another hand made, in order: an
 /// engine file put over is aged by the earlier of the two puts, since the delete may have been
 /// planned from a listing on either side of the second. `under` is each key a late request took that
-/// is judged with the snapshot that stood when it was sent.
+/// is judged as of its send.
 ///
 /// # Errors
 /// [`Violation::RetentionTooEager`] for the first key deleted inside its
 /// window, and [`Violation::RetentionCutsRestores`] for the first file at a
 /// level 1 to 8 that a kept snapshot's restores, or those of the snapshot
-/// before it, may read.
+/// before it, may read, or the first level-0 file of `under` that they may
+/// read and that was not merged.
 pub fn deletes(
     remote: impl IntoIterator<Item = RecorderEvent>,
     windows: Windows,
@@ -172,11 +180,20 @@ pub fn deletes(
     let mut snapshots = Snapshots::default();
     let mut judged = DeletesJudged::default();
     let mut over = over.iter().peekable();
+    let mut at_send: BTreeMap<(usize, FileKey), AtSend> = BTreeMap::new();
     for (place, event) in remote.into_iter().enumerate() {
         while let Some(put) = over.next_if(|put| put.place <= place) {
             if let Some((_, listed)) = created.get_mut(&put.key) {
                 *listed = (*listed).min(listed_floor(put.at, put.at, put.at));
             }
+        }
+        for one in under.iter().filter(|one| one.sent == place) {
+            let then = AtSend {
+                told: one.told,
+                unpromised: snapshots.unpromised_upto(before(one.told, windows.snapshots)),
+                merged: merged(created.keys(), &one.key),
+            };
+            at_send.insert((one.place, one.key), then);
         }
         match event {
             RecorderEvent::Put {
@@ -189,21 +206,13 @@ pub fn deletes(
                 let listed = listed_floor(created_at, begun, at);
                 created.insert(key, (created_at, listed));
                 if key.level().is_snapshot() {
-                    snapshots.taken.insert(key.range().max(), listed);
+                    snapshots.ends.insert(key.range().max());
                     snapshots.held.insert(key.range().max(), listed);
                 }
             }
             RecorderEvent::Delete { keys, high, .. } => {
                 // One request deletes its keys in any order: judged by the snapshots before it.
-                let snapshots_after = before(high, windows.snapshots);
-                let unpromised = snapshots.unpromised_upto(snapshots_after);
-                let under: BTreeMap<FileKey, Option<Txid>> = (under.iter())
-                    .filter(|one| one.place == place)
-                    .map(|one| {
-                        let upto = snapshots.unpromised_under(&one.copy, snapshots_after);
-                        (one.key, upto)
-                    })
-                    .collect();
+                let unpromised = snapshots.unpromised_upto(before(high, windows.snapshots));
                 for key in keys {
                     if key.level().is_snapshot() {
                         snapshots.held.remove(&key.range().max());
@@ -214,18 +223,32 @@ pub fn deletes(
                     if exempt.contains(&key) {
                         continue;
                     }
+                    let sent = at_send.get(&(place, key));
+                    let told = sent.map_or(high, |sent| sent.told);
+                    let allowed = sent.map_or(unpromised, |sent| sent.unpromised);
+                    let past =
+                        |upto: Option<Txid>| upto.is_none_or(|upto| key.range().max() > upto);
+                    let level_zero = key.level().get() == 0;
+                    // Any other level-0 file is judged by age here, and by the restores that need it.
+                    let by_restores = if level_zero {
+                        sent.is_some_and(|sent| !sent.merged)
+                    } else {
+                        !key.level().is_snapshot()
+                    };
+                    if by_restores && past(allowed) {
+                        return Err(Violation::RetentionCutsRestores {
+                            key,
+                            unpromised: allowed.map(Txid::get),
+                        });
+                    }
                     let kept_after = if key.level().is_snapshot() {
-                        Some(snapshots_after)
-                    } else if key.level().get() == 0 {
-                        windows.level_zero.map(|window| before(high, window))
+                        Some(before(told, windows.snapshots))
+                    } else if level_zero {
+                        windows.level_zero.map(|window| before(told, window))
                     } else {
                         judged.compacted = judged.compacted.saturating_add(1);
-                        let unpromised = under.get(&key).copied().unwrap_or(unpromised);
-                        if unpromised.is_none_or(|upto| key.range().max() > upto) {
-                            return Err(Violation::RetentionCutsRestores {
-                                key,
-                                unpromised: unpromised.map(Txid::get),
-                            });
+                        if past(unpromised) {
+                            judged.at_send = judged.at_send.saturating_add(1);
                         }
                         None
                     };
@@ -235,7 +258,7 @@ pub fn deletes(
                             return Err(Violation::RetentionTooEager {
                                 key,
                                 created_at,
-                                latest: high,
+                                latest: told,
                             });
                         }
                     }

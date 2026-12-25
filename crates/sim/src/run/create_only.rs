@@ -39,6 +39,8 @@ pub(super) struct LateSent {
     before: usize,
     /// The replica recorder's length after that tick.
     events: usize,
+    /// The latest time the engine had been told by then.
+    told: lsr_ltx::Timestamp,
     /// The files the replica held then: what the process planned from.
     files: Vec<FileInfo>,
     /// The keys the engine distrusted then: only those can a late delete take as the loss
@@ -444,6 +446,7 @@ impl Runner {
             reported: self.actor.degraded(Task::Upload).is_some(),
             before: self.unguarded_seen,
             events: self.w.remote_recorder.events().len(),
+            told: self.w.high.at_least(self.now()),
             files: self.w.remote_raw.stored(),
             distrusted: self.w.distrusted(),
             process: self.processes,
@@ -706,6 +709,7 @@ impl Runner {
         if let Some(sent) = &sent {
             let took = self.w.late_delete_took(
                 sent.before..sent.events,
+                sent.told,
                 &sent.distrusted,
                 from..events.len(),
             );
