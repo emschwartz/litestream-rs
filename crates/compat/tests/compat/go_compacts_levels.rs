@@ -397,8 +397,8 @@ fn level_zero_inside(replica: &Path, hole: (u64, u64)) -> Vec<(u64, u64)> {
 }
 
 /// Go deletes the level-0 files inside level 1's hole, the only ones that hold those
-/// transactions. A restore of the newest state, or of one inside the hole, worked before Go ran
-/// and is refused after, by both implementations; a state before the hole still restores.
+/// transactions. A restore of the newest state, of one inside the hole, or of one after it
+/// worked before Go ran and is refused after; a state before the hole still restores.
 fn go_deletes_what_only_level_zero_holds(build: &GoBuild) {
     let name = build.name();
     let bin = build.binary().expect("the build under test is present");
@@ -411,12 +411,20 @@ fn go_deletes_what_only_level_zero_holds(build: &GoBuild) {
     let inside = points.iter().rfind(within).expect("a point in the hole");
     let below = |point: &&Point| point.txid.get().checked_add(1) == Some(hole.0);
     let before = points.iter().find(below).expect("a point before the hole");
+    // The end of the level-1 file right after the hole: only the hole keeps it from restoring.
+    let after = ranges(replica, 1).into_iter().find(|r| r.0 > hole.1);
+    let after = after.expect("a level-1 file after the hole").1;
+    let later = points.iter().find(|point| point.txid.get() == after);
+    let later = later.expect("a point where that file ends");
+    assert!(later.txid < newest.txid, "{name}: {after} is the newest");
     let at = RestoreTarget::Txid;
 
     let whole = rust_restore(fixture, RestoreTarget::Latest, "rs-whole.db");
     assert_eq!(whole, newest.page_hashes, "{name}");
     let whole = rust_restore(fixture, at(inside.txid), "rs-whole-inside.db");
     assert_eq!(whole, inside.page_hashes, "{name}");
+    let whole = rust_restore(fixture, at(later.txid), "rs-whole-later.db");
+    assert_eq!(whole, later.page_hashes, "{name}");
 
     // Both keys are Go's own, five minutes and fifteen seconds by default.
     let config = fixture.dir().join("go-level-one.yml");
@@ -450,7 +458,7 @@ fn go_deletes_what_only_level_zero_holds(build: &GoBuild) {
     let txid = |point: &Point| Target::Txid {
         txid: point.txid.get(),
     };
-    for target in [Target::Latest, txid(inside)] {
+    for target in [Target::Latest, txid(inside), txid(later)] {
         let out = fresh(fixture, "go-lost.db");
         let refused = restore_with_go(&bin, &config, &fixture.db, &out, target).expect("Go runs");
         assert!(
@@ -458,13 +466,15 @@ fn go_deletes_what_only_level_zero_holds(build: &GoBuild) {
             "{name} {target:?}: {refused:?}"
         );
     }
-    let out = fresh(fixture, "rs-lost.db");
-    let refused = restore_replica(replica, RestoreTarget::Latest, &out).expect("sink");
-    assert!(
-        matches!(&refused, Err(RestoreError::NoPlan(no))
-            if matches!(no.outcome(), PlanOutcome::Gap { .. })),
-        "{name}: {refused:?}"
-    );
+    for target in [RestoreTarget::Latest, at(later.txid)] {
+        let out = fresh(fixture, "rs-lost.db");
+        let refused = restore_replica(replica, target, &out).expect("sink");
+        assert!(
+            matches!(&refused, Err(RestoreError::NoPlan(no))
+                if matches!(no.outcome(), PlanOutcome::Gap { .. })),
+            "{name} {target:?}: {refused:?}"
+        );
+    }
     let kept = go_restore(&bin, &config, fixture, txid(before), "go-before.db");
     assert_eq!(kept, before.page_hashes, "{name}");
     let kept = rust_restore(fixture, at(before.txid), "rs-before.db");
