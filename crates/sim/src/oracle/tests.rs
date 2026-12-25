@@ -8,7 +8,9 @@ use super::*;
 use crate::model::{Model, PageImage};
 use crate::sqlite::AppCommit;
 use crate::store::Recorder;
-use crate::testkit::{PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, txid, wal_end};
+use crate::testkit::{
+    PAGE, SALTS, fkey, ltx, ltx_pages, origin, pgno, ps, put, put_at, txid, wal_end,
+};
 
 /// Three one-frame commits of page 1 filled 10, 11, 12, and a replica that
 /// holds them faithfully as three level-0 files.
@@ -595,7 +597,7 @@ fn chains_with_contents(
         key: fkey(0, 3, 3),
         contents: contents(&f, crate::store::content_digest(bytes)),
         newer: None,
-        snapshot: None,
+        snapshots: Vec::new(),
     }];
     let judge = as_of::Judge {
         remote: &remote,
@@ -770,6 +772,126 @@ fn a_restore_past_a_replaced_key_is_counted_where_the_next_file_starts_a_wal() {
     assert_eq!(done.restores_refused_older, 0, "{done:?}");
 }
 
+/// The same with a snapshot of 1 to 3 on the replica, written after file 3. A restore to transaction
+/// 3 starts from the snapshot and is right. A restore to an instant no later than the snapshot's
+/// created-at time cannot use it: it reaches 3 through the older content of key 2, the same limit.
+#[test]
+fn a_restore_to_an_instant_before_the_snapshot_still_passes_the_replaced_key() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    let three = ltx_pages(3, 3, TWO_PAGES[2], Some(restarted()));
+    put(&f.raw, 0, 3, 3, &three);
+    block_on(f.raw.delete(&[fkey(0, 4, 4)])).unwrap();
+    let snapshot = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(&f.store, fkey(9, 1, 3), 1_010, &snapshot);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let ground = Ground {
+        sent_twice: &sent,
+        ..Ground::default()
+    };
+    let remote = crate::remote::Bucket::Mem(f.raw.clone());
+    let done = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap();
+    assert!(done.restores_through_older > 0, "{done:?}");
+    assert_eq!(done.restores_refused_older, 0, "{done:?}");
+}
+
+/// The replica of `f` with `three` under key 3, nothing after it, and a sound snapshot of 1 to 3
+/// created at 1010, after every other file.
+fn under_a_snapshot(f: &Fixture, three: &[u8]) -> crate::remote::Bucket {
+    put(&f.raw, 0, 3, 3, three);
+    block_on(f.raw.delete(&[fkey(0, 4, 4)])).unwrap();
+    let snapshot = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(&f.store, fkey(9, 1, 3), 1_010, &snapshot);
+    crate::remote::Bucket::Mem(f.raw.clone())
+}
+
+fn as_of(millis: i64) -> RestoreTarget {
+    RestoreTarget::AsOf(Timestamp::from_unix_millis(millis))
+}
+
+/// The limit ends where a restore can use the snapshot: one to any instant after its created-at
+/// time, to a transaction or to the latest state that still reads the replaced key is the engine's
+/// error (docs/decisions/D782.md).
+#[test]
+fn a_restore_that_could_use_the_snapshot_is_never_excused() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    let remote = under_a_snapshot(&f, &ltx_pages(3, 3, TWO_PAGES[2], Some(restarted())));
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let older = paths::older_held(&remote, &replica_files(&remote), &sent).unwrap();
+    let [held] = older.as_slice() else {
+        panic!("{older:?}");
+    };
+    assert!(held.passes(as_of(1_004), txid(3)));
+    assert!(held.passes(as_of(1_010), txid(3)));
+    assert!(!held.passes(as_of(1_011), txid(3)));
+    assert!(!held.passes(RestoreTarget::Txid(txid(3)), txid(3)));
+    assert!(!held.passes(RestoreTarget::Latest, txid(3)));
+}
+
+/// A snapshot still listed counts by its listed time, which the engine goes by, where that differs
+/// from the one it was put with.
+#[test]
+fn a_listed_snapshot_ends_the_limit_at_its_listed_time() {
+    let f = two_page_fixture();
+    put(&f.store, 0, 2, 2, &older_two());
+    let remote = under_a_snapshot(&f, &ltx_pages(3, 3, TWO_PAGES[2], Some(restarted())));
+    let snapshot = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(&f.raw, fkey(9, 1, 3), 1_020, &snapshot);
+    let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+    let older = paths::older_held(&remote, &replica_files(&remote), &sent).unwrap();
+    let [held] = older.as_slice() else {
+        panic!("{older:?}");
+    };
+    assert!(held.passes(as_of(1_015), txid(3)));
+    assert!(!held.passes(as_of(1_021), txid(3)));
+}
+
+/// Whether anything shows the replacement is read on the path of the restore itself. The restore to
+/// transaction 3 starts from the snapshot and meets neither file; the one to an instant before it
+/// meets both, and must refuse them where file 3 does not continue the older content.
+#[test]
+fn a_restore_to_an_instant_is_excused_only_where_its_own_path_hides_the_replacement() {
+    for (three, hidden) in [(restarted(), true), (origin(3, 3), false)] {
+        let f = two_page_fixture();
+        put(&f.store, 0, 2, 2, &older_two());
+        let remote = under_a_snapshot(&f, &ltx_pages(3, 3, TWO_PAGES[2], Some(three)));
+        let files = replica_files(&remote);
+        let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+        let older = paths::older_held(&remote, &files, &sent).unwrap();
+        let [held] = older.as_slice() else {
+            panic!("{older:?}");
+        };
+        let built = held.repaired(&remote, &files, as_of(1_004)).unwrap();
+        assert_eq!(built.map(|b| b.reached), hidden.then_some(txid(3)));
+    }
+}
+
+/// A wrong page that only a restore to an instant before the snapshot reads fails the check, both
+/// with no late put in the history and with one that does not explain it.
+#[test]
+fn a_wrong_file_under_a_snapshot_fails_the_restore_to_an_instant() {
+    for late in [false, true] {
+        let f = two_page_fixture();
+        if late {
+            put(&f.store, 0, 2, 2, &older_two());
+        }
+        let remote = under_a_snapshot(&f, &ltx_pages(3, 3, &[(1, 99)], Some(restarted())));
+        let sent = sent_twice_of(&f.model, &f.recorder, &[fkey(0, 2, 2)]);
+        assert_eq!(sent.len(), usize::from(late));
+        let ground = Ground {
+            sent_twice: &sent,
+            ..Ground::default()
+        };
+        let got = check_with(&f.model, &f.recorder, &remote, &Acked::new(), ground).unwrap_err();
+        assert!(
+            matches!(got, Violation::RestoreMismatch { target, first_diff: 1, .. }
+                if target == as_of(1_004)),
+            "{got:?}"
+        );
+    }
+}
+
 /// File 3 continues the WAL past the older content's end, so the restore is refused, which is
 /// right only if the newer content makes the refused files a state a commit made.
 #[test]
@@ -811,7 +933,7 @@ fn a_refusal_of_files_that_line_up_is_not_explained() {
         key: fkey(0, 2, 2),
         held: 0,
         newer: Some(std::sync::Arc::new(ltx(2, 2, 1, 11, Some(origin(2, 2))))),
-        until: None,
+        snapshots: Vec::new(),
     }];
     let seam = [fkey(0, 2, 2), fkey(0, 3, 3)];
     let built = with_newer(&remote, &files, &older, seam, RestoreTarget::Latest, &[]).unwrap();
@@ -861,7 +983,7 @@ fn with_three_and_four(
             (crate::store::content_digest(&older), commit(1)),
         ],
         newer: Some(std::sync::Arc::new(newer)),
-        snapshot: None,
+        snapshots: Vec::new(),
     }];
     let ground = Ground {
         sent_twice: &sent_twice,
@@ -915,7 +1037,11 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     let [one] = sent.as_slice() else {
         panic!("{sent:?}");
     };
-    assert_eq!(one.snapshot, Some(txid(2)));
+    let taken = [Snapshot {
+        end: txid(2),
+        created: Timestamp::from_unix_millis(1_002),
+    }];
+    assert_eq!(one.snapshots, taken);
     let remote = crate::remote::Bucket::Mem(f.raw.clone());
     let files = replica_files(&remote);
     assert!(files.iter().all(|f| !f.key.level().is_snapshot()));
@@ -923,8 +1049,8 @@ fn a_deleted_snapshot_keeps_the_older_content_window_shut() {
     let [held] = older.as_slice() else {
         panic!("{older:?}");
     };
-    assert_eq!(held.until, Some(txid(2)));
-    assert!(!held.passes(txid(3)));
+    assert_eq!(held.snapshots, taken);
+    assert!(!held.passes(RestoreTarget::Latest, txid(3)));
 }
 
 /// The recorder keeps a level-0 object's bytes, under each content the key took, until a delete
@@ -1078,7 +1204,7 @@ fn an_older_content_landing_after_a_rollback_took_the_newer_is_one_of_two() {
     let [one] = late.as_slice() else {
         panic!("{late:?}");
     };
-    assert_eq!((one.contents.len(), one.snapshot), (2, None));
+    assert_eq!((one.contents.len(), one.snapshots.len()), (2, 0));
     assert!(sent(&|f| put(&f.store, 0, 2, 2, &older_two())).is_empty());
     assert!(sent(&|f| put(&f.store, 0, 2, 2, &newer)).is_empty());
     let both = sent(&|f| {

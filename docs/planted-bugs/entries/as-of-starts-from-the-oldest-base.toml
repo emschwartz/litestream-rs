@@ -1,0 +1,11 @@
+# A restore to an instant starts from the file from transaction 1 that reaches least, not furthest,
+# so with a snapshot it could use it still reads the level-0 files under it. Where a late put
+# replaced one of those, it builds a database no commit made, and the judges must not take that for
+# the accepted limit (docs/decisions/D782.md). The `unaided` budget is a guess, not yet measured.
+name = "as-of-starts-from-the-oldest-base"
+fix = "plant"
+package = "lsr-sim"
+tests = [
+    "oracle::tests::a_restore_to_an_instant_before_the_snapshot_still_passes_the_replaced_key",
+]
+unaided = 300
