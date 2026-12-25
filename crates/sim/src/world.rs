@@ -683,6 +683,12 @@ impl World {
             .arm_commit_in_tick(pages, db_size, site, created_at);
     }
 
+    /// Whether the app committed inside the last tick, until [`World::take_commit_in_tick`].
+    #[must_use]
+    pub const fn committed_in_tick(&self) -> bool {
+        self.in_tick.is_some()
+    }
+
     /// The app's commit inside the last tick, once: see [`World::arm_commit_in_tick`].
     pub fn take_commit_in_tick(&mut self) -> Option<CommittedInTick> {
         self.in_tick.take()

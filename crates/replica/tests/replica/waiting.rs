@@ -69,14 +69,18 @@ pub fn seen_or(
 ) -> Result<Option<Health>, NeverGotThere> {
     let now = clock.now();
     let (looks, met) = (Cell::new(0_u32), Cell::new(false));
+    // Kept from the look that ended the wait: a released clock's park moves on, so a second
+    // reading of it can differ from the one that ended the wait.
+    let parked = Cell::new(false);
     let seen = replicator.wait_until(PATIENCE, |health| {
         looks.set(looks.get().saturating_add(1));
         met.set(done(health));
-        met.get() || clock.seen_by_park() == Some(now) || looks.get() >= LOOKS
+        parked.set(clock.seen_by_park() == Some(now));
+        met.get() || parked.get() || looks.get() >= LOOKS
     });
     match seen {
         Some(health) if met.get() => Ok(Some(health)),
-        Some(_) if clock.seen_by_park() == Some(now) => Ok(None),
+        Some(_) if parked.get() => Ok(None),
         Some(health) => Err(NeverGotThere(Box::new(health))),
         None => Err(NeverGotThere(Box::new(replicator.health()))),
     }

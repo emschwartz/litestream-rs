@@ -75,12 +75,13 @@ pub enum Forcing {
     WalDamaged,
     /// The WAL's header names a new generation.
     WalRestarted,
-    /// The WAL's header changed twice with no tick beginning between the two changes. A
+    /// The WAL's header changed twice since the engine last read the committed end. A
     /// pinned position follows one change (a restart, `salt1 + 1`, or a new header over a
     /// generation with no frame), never two: a restart, a write that spilled into the new
     /// generation and rolled back, and a commit from a connection that never restarted, which
     /// writes a fresh header with random salts, lose nothing, but look to the position the same
     /// as a WAL replaced outside SQLite with its unbackfilled commits gone (docs/decisions/D578.md).
+    /// A tick that only uploads reads no WAL and follows nothing (docs/decisions/D777.md).
     WalChangedTwice,
     /// The WAL file is gone or holds no whole header.
     WalEmptied,
@@ -297,9 +298,9 @@ pub struct Forcings {
     wal: Option<(u32, u32)>,
     /// Whether our read transaction pinned the WAL when last looked at.
     pinned: bool,
-    /// Changes of the WAL's header since the last tick began. A tick follows what changed
-    /// before it began; a second change before the next tick is one the engine never saw on its
-    /// own ([`Forcing::WalChangedTwice`]).
+    /// Changes of the WAL's header the engine did not make since the last tick in which it read
+    /// the committed end. Such a tick follows what changed before it began; a second change
+    /// before the next is one the engine never saw on its own ([`Forcing::WalChangedTwice`]).
     changes: u8,
     /// The application's operation inside the tick under way restarted the WAL, and no look at
     /// the header has counted that change yet.
@@ -369,8 +370,12 @@ impl Forcings {
     }
 
     /// As [`Self::see_wal`], after a tick: its order against what the tick
-    /// staged is not known, so the change outlives that staging.
-    pub fn see_wal_after_tick(&mut self, now: Option<(u32, u32)>, pinned: bool) {
+    /// staged is not known, so the change outlives that staging. `met` says that the engine's
+    /// last read of the committed end in the tick found this header and that the application
+    /// committed nothing in it: a change is then the engine's own checkpoint's, not one it could
+    /// have missed, unless an operation inside the tick restarted the WAL.
+    pub fn see_wal_after_tick(&mut self, now: Option<(u32, u32)>, pinned: bool, met: bool) {
+        let own = met && !self.restarted_in_tick;
         // Every forcing this look notes outlives the staging, also one already in the window
         // from before the tick: the same damage twice (a WAL emptied again) is a second change
         // the staging in this tick may predate.
@@ -378,6 +383,9 @@ impl Forcings {
         self.see_wal(now, pinned);
         self.in_tick.extend(self.window.iter().copied());
         self.window.extend(before);
+        if own {
+            self.changes = 0;
+        }
     }
 
     /// Notes a change of the WAL's header across a step.
@@ -402,8 +410,8 @@ impl Forcings {
         self.note_in_tick(Forcing::WalRestarted);
     }
 
-    /// Counts a change of the WAL's header, noting the second since the last tick began through
-    /// `note`.
+    /// Counts a change of the WAL's header, noting the second since the engine last read the
+    /// committed end through `note`.
     fn count_change(&mut self, note: fn(&mut Self, Forcing)) {
         self.changes = self.changes.saturating_add(1);
         if self.changes > 1 {
@@ -411,10 +419,17 @@ impl Forcings {
         }
     }
 
-    /// A tick begins, after the look at the WAL before it: it follows every change so far.
+    /// A tick begins, after the look at the WAL before it.
     pub fn tick_begins(&mut self) {
-        self.changes = 0;
         self.restarted_in_tick = false;
+    }
+
+    /// The engine read the committed end in the tick that just ran, so it could follow every
+    /// change made before the tick: none of them counts any more, though the engine may not have
+    /// acted on what it read (docs/decisions/D777.md). Told before anything is noted of the tick
+    /// itself.
+    pub fn committed_read(&mut self) {
+        self.changes = 0;
     }
 
     /// A new engine: its counter starts again from zero.
@@ -734,7 +749,7 @@ mod tests {
         let mut forcings = Forcings::default();
         forcings.see_wal(Some((1, 2)), true);
         forcings.note(Forcing::WalEmptied);
-        forcings.see_wal_after_tick(None, true);
+        forcings.see_wal_after_tick(None, true, false);
         assert!(forcings.in_tick.contains(&Forcing::WalEmptied));
         assert!(forcings.window.contains(&Forcing::WalEmptied));
     }
@@ -1112,25 +1127,85 @@ mod tests {
         );
     }
 
+    /// What the check says of a running engine's `GenerationChanged` after the changes of the
+    /// WAL's header `history` makes.
+    fn generation_changed_after(history: fn(&mut Forcings)) -> Result<(), Violation> {
+        let mut forcings = Forcings::new();
+        forcings.see_wal(Some((1, 2)), true);
+        forcings.window.clear();
+        forcings.tick_begins();
+        forcings.committed_read();
+        history(&mut forcings);
+        forcings.judge(
+            SnapshotCauseKind::GenerationChanged,
+            false,
+            &mut Reach::default(),
+        )
+    }
+
     #[test]
-    fn a_second_wal_header_change_before_a_tick_is_noted() {
+    fn one_wal_header_change_forces_no_snapshot() {
+        generation_changed_after(|forcings| forcings.see_wal(Some((2, 7)), true)).unwrap_err();
+    }
+
+    #[test]
+    fn two_wal_header_changes_around_a_tick_that_read_the_wal_force_no_snapshot() {
+        generation_changed_after(|forcings| {
+            forcings.see_wal(Some((2, 7)), true);
+            forcings.tick_begins();
+            forcings.committed_read();
+            forcings.see_wal_after_tick(Some((2, 7)), true, true);
+            forcings.see_wal(Some((9, 3)), true);
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn two_wal_header_changes_around_a_tick_that_read_nothing_force_a_snapshot() {
+        generation_changed_after(|forcings| {
+            forcings.see_wal(Some((2, 7)), true);
+            forcings.tick_begins();
+            forcings.see_wal_after_tick(Some((2, 7)), true, false);
+            forcings.see_wal(Some((9, 3)), true);
+        })
+        .unwrap();
+    }
+
+    /// The engine's own checkpoint restarts the WAL, a tick only uploads, and the application
+    /// restarts it once: one change the engine did not make, which it must follow.
+    #[test]
+    fn a_wal_header_change_the_engine_made_is_not_counted() {
+        generation_changed_after(|forcings| {
+            forcings.see_wal_after_tick(Some((2, 7)), true, true);
+            forcings.tick_begins();
+            forcings.see_wal_after_tick(Some((2, 7)), true, false);
+            forcings.see_wal(Some((3, 5)), true);
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn a_second_wal_header_change_before_the_wal_is_read_is_noted() {
         let twice = |forcings: &Forcings| forcings.window.contains(&Forcing::WalChangedTwice);
         let mut forcings = Forcings::new();
         forcings.window.clear();
         forcings.note_wal(Some((1, 2)), Some((2, 7)));
         assert!(!twice(&forcings));
-        // A tick between the two changes followed the first.
+        // A tick that read the WAL between the two changes followed the first.
         forcings.tick_begins();
+        forcings.committed_read();
         forcings.note_wal(Some((2, 7)), Some((9, 3)));
         assert!(!twice(&forcings));
         forcings.note_wal(Some((9, 3)), Some((4, 4)));
         assert!(twice(&forcings));
         // A restart inside a tick, then seen by the look after it, is one change; a second
-        // before the next tick is the second.
+        // before the next read is the second. The application made it, so it counts though the
+        // engine's last read met it: a checkpoint can read past a restart it does not follow.
         forcings.window.clear();
         forcings.tick_begins();
+        forcings.committed_read();
         forcings.note_restart_in_tick();
-        forcings.see_wal_after_tick(Some((5, 1)), true);
+        forcings.see_wal_after_tick(Some((5, 1)), true, true);
         assert!(!twice(&forcings));
         forcings.see_wal(Some((8, 8)), true);
         assert!(twice(&forcings));

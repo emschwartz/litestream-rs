@@ -111,7 +111,7 @@ use crate::fault::{BugSite, Fault};
 use crate::inventory::{EmptyLevels, Inventory, InventoryError};
 use crate::layout::{FileInfo, FileKey, Level, ListedTime};
 use crate::ltx_read::{LtxRead, Next as ReadNext, ReadFault, verified};
-use crate::publish::{self, Open, Parts, Unpublished, Writer};
+use crate::publish::{self, Open, Unpublished, Writer};
 use crate::reach::{Remember, ReplicaReach};
 use crate::store::{
     Again, BoxFuture, Flight, ListAt, ObjectStore, Opened, PageLimit, ReadLen, Reread, Rest, Seen,
@@ -348,12 +348,7 @@ pub(crate) async fn upload_step<L: Role, S: Role>(
             reach.listed(listed.state, inventory.newest());
             Ok(Some(listed))
         }
-        (UploadPlan::Upload(key), Some(sending)) => {
-            let sending = match in_flight.under::<L, S>(sending, mode).await {
-                Ok(Some(sending)) => sending,
-                Ok(None) => return Ok(None),
-                Err(err) => return settle_put(state, key, Err(err)).map(Some),
-            };
+        (UploadPlan::Upload(_), Some(sending)) => {
             let stores = (staging, remote);
             let flight = (in_flight, budget);
             put_step(reach, stores, sending, newest_staged, flight, mode).await
@@ -984,8 +979,8 @@ enum Stopped {
 enum Phase {
     /// The header is not whole: what was read waits for it, since the upload is begun from it.
     Header { held: Vec<u8>, begin: Begin },
-    /// The upload is begun, in the mode its writer holds ([`Open::mode`]), and the file is
-    /// read on.
+    /// The upload is begun, in the mode its writer holds and keeps to its commit
+    /// (`docs/decisions/D769.md`), and the file is read on.
     Body { open: Open, stopped: Stopped },
     /// The file's last byte was read and the whole verified: only the upload's parts and its
     /// commit are left, so a send left in this phase waits for its parts.
@@ -1121,54 +1116,6 @@ impl InFlight {
     /// Notes that nothing staged is left to send.
     pub(crate) const fn drained(&mut self) {
         self.oldest = None;
-    }
-
-    /// `sending` as the guard `guard` allows: `None` when it waits, kept in flight. A send
-    /// begun create-only while `guard` now replaces is one the store said, meanwhile, it
-    /// cannot make (a merge's output refused): it would refuse this one too once whole. Once
-    /// its parts are answered it starts again from its first byte as a replace
-    /// (`docs/decisions/D479.md`); until then it reads nothing more and waits for them (asking
-    /// may start the one part already waiting, on S3). The restart costs one abort and the
-    /// staged bytes read again, local reads; it saves the rest of the file, its parts, and the
-    /// commit the store would refuse. A send not begun yet has no mode to turn: it begins under
-    /// the guard of the step that finds its header whole.
-    ///
-    /// # Errors
-    /// A part that failed, as the send's own poll reports it; its upload is aborted.
-    async fn under<L: Role, S: Role>(
-        &mut self,
-        mut sending: Box<Sending>,
-        guard: WriteMode,
-    ) -> Result<Option<Box<Sending>>, PutError> {
-        let parts = match &mut sending.phase {
-            Phase::Body { open, .. } | Phase::Whole { open }
-                if open.mode() == WriteMode::New && guard == WriteMode::Replace =>
-            {
-                open.parts().await
-            }
-            Phase::Header { .. } | Phase::Body { .. } | Phase::Whole { .. } => {
-                return Ok(Some(sending));
-            }
-        };
-        match parts {
-            Ok(Parts::Settled) => {
-                let file = sending.file;
-                sending.abort().await;
-                Ok(Some(Sending::start(file, Begin::Guarded)))
-            }
-            Ok(Parts::Busy) => {
-                if let Phase::Body { stopped, .. } = &mut sending.phase {
-                    *stopped = Stopped::Parts;
-                }
-                self.sending = Some(sending);
-                Ok(None)
-            }
-            Err(err) => {
-                let fault = sending.notes.fault::<L, S>(&err);
-                sending.abort().await;
-                Err(PutError::Before(fault))
-            }
-        }
     }
 }
 
