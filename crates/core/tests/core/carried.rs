@@ -281,6 +281,7 @@ impl Rig {
     }
 
     fn tick(&mut self, now: i64) -> Tick {
+        self.clock.set(at(now));
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,

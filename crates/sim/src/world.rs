@@ -675,7 +675,7 @@ impl World {
         let (remote, staging) = (self.remote_recorder.clone(), self.staging_recorder.clone());
         let (clock, time) = (Arc::clone(&self.sim_clock), Arc::clone(&self.in_tick_time));
         let created_at = Box::new(move || {
-            let now = lsr_core::Clock::now(clock.as_ref());
+            let now = lsr_core::Clock::wall(clock.as_ref());
             *time.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
             (remote.len(), staging.len())
         });

@@ -50,6 +50,7 @@ fn quiet_of(pages: u32, fill: impl Fn(u32, u8) -> Vec<u8>) -> Rig {
         replaced: Vec::new(),
         uncompared: Vec::new(),
         reached: i64::MIN,
+        wall_ahead: 0,
     };
     rig.wal.append_tx(&[(pg(1), fill(1, 1))], nz(pages));
     rig

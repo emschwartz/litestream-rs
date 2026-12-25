@@ -1024,6 +1024,16 @@ impl Actor {
             .map_or(wall, |clock| clock.engine_when(wall))
     }
 
+    /// Notes for maintenance what the wall clock read at engine time `now`, the tick's own. The
+    /// clock is asked for the distance and not for the time: a reading taken now would be later
+    /// than `now` by whatever the tick has done since.
+    fn see_wall(&mut self, clock: &dyn Clock, now: Timestamp) {
+        let host = self.kept.clock.map_or(now, |engine| engine.wall_at(now));
+        let wall = host.unix_millis().saturating_add(clock.wall_ahead());
+        let wall = Timestamp::from_unix_millis(wall);
+        self.engine.maintain.state.see_wall(now, wall);
+    }
+
     /// The stamp for a file made when the wall clock reads `wall`: the wall clock, never
     /// earlier than the last stamp (`clock`).
     fn stamp(&mut self, wall: Timestamp) -> Timestamp {
@@ -1299,7 +1309,11 @@ impl Actor {
                 let at = if self.engine.maintain.remembered.first_snapshot_owed() {
                     now
                 } else {
-                    listing_after_upload(now, &self.kept.cfg.maintenance)
+                    listing_after_upload(
+                        now,
+                        &self.kept.cfg.maintenance,
+                        &self.engine.maintain.state,
+                    )
                 };
                 self.engine.maintain.list_by(at);
                 self.kept.takeovers.spend(key.range().max());

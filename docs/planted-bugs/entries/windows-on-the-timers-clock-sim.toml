@@ -1,0 +1,13 @@
+# The same plant as windows-on-the-timers-clock, against the simulator: the wall clock steps two
+# days ahead of the engine's timers, and level 1 must still be compacted in window after window of
+# the same process; it steps ten days back, and no level may be compacted until it has caught up.
+name = "windows-on-the-timers-clock-sim"
+patch = "windows-on-the-timers-clock"
+fix = "claude/timers-monotonic"
+package = "lsr-sim"
+test_bin = "sim"
+tests = [
+    "wall_steps::a_suspend_leaves_every_window_open_to_compaction",
+    "wall_steps::a_wall_clock_set_back_pauses_compaction_and_snapshots",
+]
+unaided_miss = "The histories never draw a suspend: the step that moves the wall clock alone (Op::WallStep) is for scenarios only (docs/decisions/D778.md), so the timers' clock is never behind the files' times. When a drawn jump sets both back, engine time runs ahead of them, and the plant then compacts sooner, not later."

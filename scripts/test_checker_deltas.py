@@ -16,6 +16,7 @@ class Kinds(unittest.TestCase):
             ("crates/sim/src/oracle/levels.rs", "judge"),
             ("crates/sim/src/reach.rs", "judge"),
             ("crates/sim/src/store.rs", "judge"),
+            ("crates/sim/src/clock.rs", "judge"),
             ("crates/sim/src/run.rs", "judge"),
             ("crates/sim/src/run/remote_s3.rs", "judge"),
             ("crates/sim/src/run/tail.rs", "judge"),

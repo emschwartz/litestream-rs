@@ -422,6 +422,12 @@ The move made every line of the boot's code a changed line. Of the three mutants
 | `actor/boot.rs` `boot_recover` | `behind`'s `<` becomes `<=` | The staged file is the newest one left in staging after the boot's drops, so its id is at most `gate.local`, the newest id staging held when the boot began. Where it equals the tip, `gate.above(tip)` (`local < tip`) is false and `wanted` is `None` as before. |
 | `actor/boot.rs` `boot_recover` | the guard `matches!(verdict, Some(Recovered::Continue(_)))` becomes `true` | `vouched` holds for `Continue` and `WalRestarted`; `WalRestarted` comes only from a running position (`recover.rs` `restarted`), and the boot judges a `PositionSource::Boot`, so the verdict is always `Continue` here. |
 
+`MaintainState::see_wall` (how far the wall clock reads ahead of the timers' clock) has one equivalent mutant:
+
+| Where | Mutation | Why |
+| --- | --- | --- |
+| `maintain/state.rs` `MaintainState::see_wall` | the loss test's `<` becomes `<=` | Where the distance is unchanged, the branch assigns `wall_ahead` the value it already holds. The one-second gain is the other comparison, tested at 999 and 1,000 ms by `a_window_is_the_wall_clocks_and_its_wake_is_engine_time`. |
+
 ## wal
 
 `cargo mutants -p lsr-wal --test-package lsr-wal --test-tool nextest --jobs 4 --timeout 240` at commit

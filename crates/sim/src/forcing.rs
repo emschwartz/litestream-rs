@@ -185,6 +185,7 @@ pub const fn noted_by_op(op: &Op) -> &'static [Forcing] {
         | Op::Crash(_)
         | Op::StoreFault { .. }
         | Op::ClockJump(_)
+        | Op::WallStep(_)
         | Op::Pause { .. }
         // When a part lands is the store's own traffic: it forces nothing.
         | Op::Parts(_)
