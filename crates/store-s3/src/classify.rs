@@ -65,8 +65,8 @@ pub enum S3Code {
     AllAccessDisabled,
     /// `RequestTimeTooSkewed`.
     RequestTimeTooSkewed,
-    /// `ExpiredRequest`: R2's answer to a signed URL past its expiry, which for this
-    /// store's five-minute signatures means the host clock is behind.
+    /// `ExpiredRequest`: R2's answer to a signature past its expiry, which for a request
+    /// signed as it is sent means the host clock is behind.
     ExpiredRequest,
     /// The KMS key the request needs cannot be used: `KMS.DisabledException`,
     /// `KMS.InvalidKeyUsageException`, `KMS.KMSInvalidStateException` or

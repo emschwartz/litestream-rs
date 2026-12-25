@@ -21,7 +21,7 @@
 //!   answer's declared length, need at 16 KiB a second.
 //!
 //! The own client follows no redirects. An application client keeps its own redirect policy;
-//! reqwest's default follows up to ten, and a presigned URL redirected to another host fails its
+//! reqwest's default follows up to ten, and a signed request redirected to another host fails its
 //! signature there, so the store sees a 403 instead of the redirect. Build the client with
 //! `redirect(Policy::none())` to see the redirect itself.
 //!

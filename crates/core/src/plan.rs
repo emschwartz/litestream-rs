@@ -260,7 +260,7 @@ impl ContiguousChain {
 
 /// The smallest base for which a restore looks for a whole-database copy later in its chain
 /// ([`ContiguousChain::whole_candidate`]). Below it the base costs a few reads, and a guess that
-/// turns out wrong would cost one read more than Go makes.
+/// turns out wrong would cost reads Go does not make.
 pub(crate) const WHOLE_BASE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What the planner found. Exactly one variant is a plan; each other variant

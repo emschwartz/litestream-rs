@@ -127,7 +127,7 @@ impl CommandName {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Restore => {
-                "rebuild a database from a replica, Go's way (a REPLICA_URL, or a DB_PATH the config names) or with --replica; never touches an existing file without -force"
+                "rebuild a database from a replica, Go's way (a REPLICA_URL, or a DB_PATH the config names) or with --replica; replaces an existing file only when it is empty, or with -force"
             }
             Self::Databases => "list the databases of a config and the type of each one's replica",
             Self::Ltx => {

@@ -156,7 +156,7 @@ pub(crate) fn page_size(bytes: u32) -> Result<PageSize, OpenError> {
     PageSize::new(bytes).ok_or(OpenError::PageSize { bytes })
 }
 
-/// `BEGIN; SELECT COUNT(1) FROM _litestream_seq` (Go `db.go:1288`): the select takes the read mark.
+/// `BEGIN; SELECT COUNT(1) FROM _litestream_seq` (Go `db.go:1734`): the select takes the read mark.
 fn begin_read(reader: Handle<'_>) -> Result<(), SqliteError> {
     reader.exec("BEGIN")?;
     if let Err(err) = reader.query_int("SELECT COUNT(1) FROM _litestream_seq") {
@@ -179,7 +179,7 @@ impl Sqlite {
     /// Opens the database at `path`, which must already exist, puts it in WAL mode with
     /// autocheckpoint off and `SQLITE_FCNTL_PERSIST_WAL` on for both connections (so the
     /// replicator closing after the application keeps the WAL), creates `_litestream_seq` and
-    /// `_litestream_lock` (`db.go:1174`, `1180`, so Go and Rust leave the same schema), takes the
+    /// `_litestream_lock` (`db.go:1640`, `1646`, so Go and Rust leave the same schema), takes the
     /// first read transaction (the first epoch of a holder no earlier open had) and maps the
     /// wal-index. It returns once the read transaction is held, so nothing can checkpoint past it.
     ///
@@ -391,7 +391,7 @@ impl Inner {
         Ok(self.writer.handle())
     }
 
-    /// `BEGIN` then the lock-table insert (Go `db.go:2660`, `2759`), which is rolled back.
+    /// `BEGIN` then the lock-table insert (Go `db.go:3164`, `3278`), which is rolled back.
     /// One holder at a time ([`Inner::free_writer`]).
     pub(crate) fn begin_writer(&mut self) -> Result<u64, SourceError> {
         let writer = self.free_writer()?;

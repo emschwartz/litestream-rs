@@ -61,11 +61,11 @@ pub enum SourceOp {
     Checkpoint,
     /// `Checkpointer::bump_seq`.
     BumpSeq,
-    /// The write lock Go takes for a TRUNCATE (`db.go:2759-2771`). No longer called, since the
+    /// The write lock Go takes for a TRUNCATE (`db.go:3278-3290`). No longer called, since the
     /// engine takes no lock after a TRUNCATE (docs/decisions/D190.md); kept so recorded histories
     /// still read.
     BeginWriteLock,
-    /// The release of that write lock (Go `db.go:2795`).
+    /// The release of that write lock (Go `db.go:3318`).
     EndWriteLock,
     /// `WalSource::sync`.
     Sync,
