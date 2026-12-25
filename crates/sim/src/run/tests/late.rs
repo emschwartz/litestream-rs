@@ -571,8 +571,16 @@ fn two_snapshots(pages: u8) -> (Runner, [lsr_core::FileKey; 2], Vec<u8>) {
 }
 
 fn put_bytes(store: &impl ObjectStore, key: lsr_core::FileKey, bytes: &[u8]) {
+    put_bytes_at(
+        store,
+        key,
+        bytes,
+        Timestamp::from_unix_millis(1_700_000_000_000),
+    );
+}
+
+fn put_bytes_at(store: &impl ObjectStore, key: lsr_core::FileKey, bytes: &[u8], at: Timestamp) {
     lsr_core::conformance::block_on(async {
-        let at = Timestamp::from_unix_millis(1_700_000_000_000);
         let mode = lsr_core::WriteMode::New;
         let mut up = store.begin_upload(&key, at, mode).await.unwrap();
         up.write(bytes).await.unwrap();
@@ -815,15 +823,23 @@ struct Aged {
 }
 
 fn aged_snapshots() -> Aged {
+    snapshots_apart(TWO_DAYS)
+}
+
+/// Past the default snapshot retention of a day.
+const TWO_DAYS: i64 = 52 * 3_600_000;
+
+/// [`aged_snapshots`] with `millis` between the older snapshots and the newer one.
+fn snapshots_apart(millis: i64) -> Aged {
     let mut runner = s3_runner(Opts::default());
-    let two_days = Op::ClockJump(52 * 3_600_000);
+    let apart = Op::ClockJump(millis);
     apply_all(
         &mut runner,
         &[commit_op(), Op::Settle, Op::ShutdownWithSnapshot],
     );
     apply_all(
         &mut runner,
-        &[commit_op(), Op::Settle, two_days, Op::ShutdownWithSnapshot],
+        &[commit_op(), Op::Settle, apart, Op::ShutdownWithSnapshot],
     );
     let held: Vec<_> = (runner.w.remote_raw.stored().iter())
         .map(|file| file.key)
@@ -971,6 +987,85 @@ fn a_late_retention_delete_under_a_copy_rejected_again_still_cuts_restores() {
         assert!(runner.land_late(0).unwrap());
     }
     cuts_restores(&runner, merged);
+}
+
+/// The older snapshot was inside its window when the request was sent, so its restores were still
+/// promised. That the request lands after the window ended does not make the delete right.
+#[test]
+fn a_late_delete_of_a_file_still_promised_when_it_was_sent_cuts_restores() {
+    let Aged {
+        mut runner,
+        merged,
+        newer,
+        bytes,
+        ..
+    } = snapshots_apart(1_000);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    request_held(&mut runner, &[merged]);
+    assert!(runner.land_late(0).unwrap());
+    apply_all(&mut runner, &[Op::ClockJump(TWO_DAYS)]);
+    assert!(runner.land_late(0).unwrap());
+    cuts_restores(&runner, merged);
+}
+
+/// Two good copies stood when the request was sent, and both are lost before it lands. The earlier
+/// one was the oldest snapshot in its window, so a file it needs from before its end had to stay.
+#[test]
+fn a_late_delete_sent_under_two_lost_copies_is_judged_by_the_earlier_one() {
+    let Aged {
+        mut runner,
+        merged,
+        newer,
+        ..
+    } = aged_snapshots();
+    let end = newer.range().max().get();
+    let needed = level_key(8, merged.range().max().get() + 1, end);
+    let later = level_key(9, 1, end + 1);
+    put_file(&runner, needed);
+    put_file(&runner, later);
+    let now = runner.now();
+    for copy in [newer, later] {
+        runner.w.remote_recorder.note_rejected(copy);
+        delete_held(&mut runner, copy);
+        lsr_core::conformance::block_on(runner.w.remote.delete(&[copy])).unwrap();
+        put_bytes_at(&runner.w.remote, copy, b"a file", now);
+    }
+    request_held(&mut runner, &[needed]);
+    for _ in 0..3 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    cuts_restores(&runner, needed);
+}
+
+/// Level 0 is judged by age alone, since a restore refuses over the gap a wrong delete leaves. Here
+/// the accepted loss would excuse that gap, so the file must have been merged, or past every
+/// promised restore, when its delete was sent.
+#[test]
+fn a_late_delete_of_an_unmerged_level_zero_file_cuts_restores() {
+    for merged in [false, true] {
+        let Aged { mut runner, .. } = aged_snapshots();
+        let file = level_key(0, 900, 900);
+        let copy = level_key(9, 1, 900);
+        put_file(&runner, file);
+        if merged {
+            put_file(&runner, level_key(1, 899, 900));
+        }
+        put_file(&runner, copy);
+        runner.w.remote_recorder.note_rejected(copy);
+        delete_held(&mut runner, copy);
+        lsr_core::conformance::block_on(runner.w.remote.delete(&[copy])).unwrap();
+        put_file(&runner, copy);
+        request_held(&mut runner, &[file]);
+        for _ in 0..2 {
+            assert!(runner.land_late(0).unwrap());
+        }
+        if merged {
+            (runner.w.check_deletes(windows(&runner.maintenance)))
+                .unwrap_or_else(|violation| panic!("{violation}"));
+        } else {
+            cuts_restores(&runner, file);
+        }
+    }
 }
 
 /// A merged file written again after its own delete was sent is the engine's mistake.
