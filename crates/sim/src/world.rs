@@ -675,7 +675,7 @@ impl World {
         let (remote, staging) = (self.remote_recorder.clone(), self.staging_recorder.clone());
         let (clock, time) = (Arc::clone(&self.sim_clock), Arc::clone(&self.in_tick_time));
         let created_at = Box::new(move || {
-            let now = lsr_core::Clock::now(clock.as_ref());
+            let now = lsr_core::Clock::wall(clock.as_ref());
             *time.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
             (remote.len(), staging.len())
         });
@@ -1077,7 +1077,7 @@ impl World {
     /// transaction, when it is one of `left` (what an earlier life left), no staged file stands
     /// before it, and its WAL span is in another generation than the replica's level-0 file at
     /// that transaction, or the replica has none there: a file the boot has nothing to compare
-    /// with, so it counts it as a commit (`crate::failstop::FailStopJudge::unplaced`).
+    /// with, so it counts it as a commit.
     #[must_use]
     pub fn unplaced_staged(&self, left: &[FileKey]) -> Option<Timestamp> {
         use lsr_core::Level;

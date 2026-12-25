@@ -67,7 +67,7 @@ fn state_of(kind: u8, last: i64) -> CheckpointState {
     }
 }
 
-/// Go's ladder (db.go:1507-1594), flags mapped from the state; Idle is the one state the
+/// Go's ladder (db.go:1969-2056), flags mapped from the state; Idle is the one state the
 /// minimum and the interval skip, and only Pending waits out the interval.
 fn go_ladder(state: &CheckpointState, o: &Observed, c: &CheckpointConfig) -> Decision {
     let (failed, armed) = match state {

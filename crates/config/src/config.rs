@@ -103,7 +103,7 @@ impl GoConfig {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot
     }
-    /// `l0-retention`; zero keeps no L0 files past compaction.
+    /// `l0-retention`; zero keeps level 0.
     #[must_use]
     pub fn l0_retention(&self) -> GoDuration {
         self.l0_retention

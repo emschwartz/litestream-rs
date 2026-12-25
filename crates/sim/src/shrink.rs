@@ -327,10 +327,8 @@ pub fn simpler(op: &Op) -> Vec<Op> {
                 shape: shape.clone(),
             })
             .collect(),
-        Op::ClockJump(millis) => lower_signed(*millis)
-            .into_iter()
-            .map(Op::ClockJump)
-            .collect(),
+        Op::ClockJump(ms) => lower_signed(*ms).into_iter().map(Op::ClockJump).collect(),
+        Op::WallStep(ms) => lower_signed(*ms).into_iter().map(Op::WallStep).collect(),
         Op::Pause { read, millis } => lower(*millis)
             .into_iter()
             .map(|millis| Op::Pause {

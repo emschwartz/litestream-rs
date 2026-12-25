@@ -176,7 +176,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "budget.corrupt_retry_inputs",
-        "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish at level 0 or above that no boot's read-back finds; the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
+        "the read budget's charge for retries of a compaction over a file the store damaged behind a sound header and tail (docs/decisions/D458.md): needs a corrupt publish, which the random mix no longer draws (docs/decisions/D748.md); the scenario `remote_corrupt::each_retry_of_a_merge_over_a_damaged_input_is_charged_its_inputs` holds it",
     ),
     (
         "check.thinned",
@@ -216,7 +216,7 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "recovery_over_damage.judged",
-        "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish no boot's read-back finds and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
+        "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish, which the random mix no longer draws (docs/decisions/D748.md), and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
     ),
     (
         "recovery_over_damage.skipped",
@@ -233,6 +233,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "tail.create_only_refusal_in_flight_excused",
         "a refused upload of the tail's process begun before the store answered that process's first create-only refusal: needs that store and two uploads in flight at its first answer (docs/decisions/D769.md); the scenario `create_only::an_upload_in_flight_at_the_first_refusal_is_refused_too_and_is_no_waste` holds it",
+    ),
+    (
+        "later_windows.judged_behind",
+        "runs whose end-of-run compaction check waited longer because the clock still read below its latest time (docs/decisions/D778.md): a drawn step back is at most a minute and the healthy tail before the check lasts over six; the scenario `wall_steps::a_wall_clock_set_back_pauses_compaction_and_snapshots` floors it",
     ),
     (
         "liveness.clean_attempt_create_only_refused",

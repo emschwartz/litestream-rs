@@ -1,7 +1,7 @@
 //! Running totals of the engine's own work: its sync steps and the SQLite checkpoints it
 //! asks for. Go's `litestream_sync_*`, `litestream_total_wal_bytes`, `litestream_disk_full`
-//! and `litestream_checkpoint_*` series are read from them (`db.go:1359-1376`,
-//! `db.go:2256`, `db.go:2808-2820`). A report: nothing decides on it.
+//! and `litestream_checkpoint_*` series are read from them (`db.go:1811-1827`,
+//! `db.go:2743`, `db.go:3334-3343`). A report: nothing decides on it.
 //!
 //! A sync step is counted as Go counts `syncLocked`: once per attempt, an error when it
 //! fails, and the time it took on the engine's clock. A checkpoint is counted at the

@@ -19,8 +19,8 @@
 //! that transaction off the replica. The caller writes the key again; a create-only retry that
 //! finds it taken reads it back (`docs/decisions/D280.md`).
 //!
-//! **Every other delete** names its reason ([`Removal`]): retention, a rotten
-//! object a later file covers, a rejected snapshot or compaction output.
+//! **Every other delete** names its reason ([`Removal`]): retention, or a
+//! rejected snapshot or compaction output.
 //! Staged files go through [`remove_staged`].
 //!
 //! No other module of the engine calls a store's `begin_upload`, `commit` or

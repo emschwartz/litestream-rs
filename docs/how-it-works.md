@@ -54,7 +54,7 @@ A level is merged when its window has passed and the level below holds files abo
 
 A snapshot is a level-9 file holding every page. One is taken on the schedule, and whenever the replicator cannot prove the WAL continues from what it last replicated: a first sync, a deleted or restarted WAL, a `VACUUM`, a database that went backwards. Each snapshot records its cause.
 
-Deletes are a separate job. By default a level-0 file is deleted 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept.
+Deletes are a separate job. By default a level-0 file is deleted 5 minutes after a level-1 file covers it, and snapshots are kept for 24 hours. A file is deleted only when a higher level covers it and the remaining files still restore the newest state. While any task is degraded, the restore point the replica held when the trouble began is kept. A store without create-only writes is reported as degraded for as long as the process runs, and keeps none.
 
 ## Restore
 
@@ -89,7 +89,7 @@ Separately, `if-replication-stops` decides what a stopped or stuck replicator do
 
 A commit that waits long for the replica holds nothing: health and metrics report it (`unreplicated_since`, `lsr_unreplicated_since_timestamp_seconds`, the degraded state). The older `stop-app` value, which held a running application, was removed ([decisions/D603.md](decisions/D603.md)).
 
-"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them until the store accepts.
+"Held" means the replicator keeps SQLite's write lock, so every write, from any process, fails with "database is locked". Reads go on. Under `lsr replicate -exec` the application is also not started. A store that is down holds writes at start for 15 seconds of failed attempts and then releases them; a store that hangs holds them for the request deadline (60 seconds) as well ([decisions/D207.md](decisions/D207.md)). A refusal holds them for as long as the store refuses: they are released when it accepts, and when it starts failing another way the 15 seconds begin.
 
 The hold at start ends once the replica is listed and the start is decided. A first snapshot, when one is needed, is taken after that, with writes allowed. With no working folder, deciding the start also reads the replicator counter (`_litestream_seq`) from the database and from at most four replica files of up to 4 MiB each (at most 16 MiB total).
 
@@ -100,7 +100,7 @@ Beside each database is a folder named `.<name>-litestream`, as with Go, holding
 - `lsr-lock`: an exclusive lock held while a replicator runs, so two never stage into one folder. `lsr replicate` waits for it; the library refuses the second start. It excludes only on a local filesystem, and it does not exclude a Go process.
 - `lsr-takeover`: one line saying this database may replicate above the bucket's files, through one transaction. `lsr trust-local` writes it, and so does a restore of a database a config names (`lsr restore`, and `restore-if-db-not-exists` at start), so a container that restores at start does not then stop. A restore to a path no config names, a backup or a copy, leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
-After each staged level-0 file, litestream-rs also rewrites `ltx/wal-checksum`, Go's record of the WAL position that file reaches and the WAL's checksum there. Go builds from upstream commit 8d4bccd on (after the pinned build, in no release yet) read it at start and take a snapshot when it is missing or names another position. litestream-rs writes it and does not read it ([decisions/D632.md](decisions/D632.md)).
+After each staged level-0 file, litestream-rs also rewrites `ltx/wal-checksum`, Go's record of the WAL position that file reaches and the WAL's checksum there. Go from v0.5.21 on (upstream commit 8d4bccd, in the pinned build) reads it at start and takes a snapshot when it is missing or names another position. litestream-rs writes it and does not read it ([decisions/D632.md](decisions/D632.md)).
 
 Keep the folder on the same durable disk as the database. On a fresh folder the replicator falls back to the counter check above.
 

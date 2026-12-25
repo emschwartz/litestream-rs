@@ -138,8 +138,8 @@ sim-long $LSR_SIM_SECONDS="900" $LSR_SIM_DAY=`date -u +%Y%m%d` $LSR_SIM_SHARD="0
 nightly := env("LSR_NIGHTLY", "nightly")
 
 # The crates the sanitizer and Miri recipes build, type-checked with the nightly compiler: a nightly
-# regression in what they compile (a lifetime or Send proof stable accepts) fails a pull request,
-# not the scheduled run a day later. Seconds, no sanitizer runtime; CI runs it as its own job.
+# regression in what they compile (a lifetime or Send proof stable accepts) shows here before the
+# scheduled run. Seconds, no sanitizer runtime. No CI job runs it: it is run by hand.
 nightly-check:
     cargo +{{nightly}} check -p lsr-sqlite -p lsr-replica --lib --tests --locked
 

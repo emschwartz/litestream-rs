@@ -60,8 +60,8 @@
 //! A single PUT is judged by its status. Its body's SHA-256 is signed, so the store refuses a
 //! body that differs from it and publishes nothing; what the `ETag` says is not compared, as
 //! in Go. A completed multipart object whose ETag names another part count is visible and
-//! wrong, so it is deleted (best effort) before the error returns, as the file store does for
-//! a size mismatch; the uploader writes the same key again without listing.
+//! wrong. It is left: a delete whose answer is lost could land after the key was written
+//! again. The uploader writes the same key again without listing.
 //!
 //! A create-only upload ([`WriteMode::New`]) sends `If-None-Match: *` on its
 //! PUT, or on its complete (`multipart.rs`). A 412 is
@@ -637,9 +637,7 @@ fn append_bounded(buf: &mut Vec<u8>, bytes: &[u8], part: usize) {
 }
 
 impl<T: Transport> Inner<T> {
-    /// One PUT of `bytes` under `key`; see the module docs for the `ETag` rule. A part read
-    /// again lives until the answer is judged, so its reader outlasts the delete of a wrong
-    /// object.
+    /// One PUT of `bytes` under `key`; see the module docs for the `ETag` rule.
     async fn put(
         &self,
         key: &FileKey,

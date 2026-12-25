@@ -17,7 +17,7 @@ import subprocess
 # bound in run/tail.rs), so all of it counts; run/tests are scenarios. reach.rs lists the states
 # the fixed seeds must reach: moving one to UNREQUIRED lets a check pass without ever running.
 JUDGE = re.compile(
-    r"^crates/sim/src/(oracle|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
+    r"^crates/sim/src/(oracle|clock|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
     r"forcing|needless_snapshot|reach|store|run(?!/tests))\b"
 )
 PLANT = re.compile(r"^docs/planted-bugs(/|\.md$)")

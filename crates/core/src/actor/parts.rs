@@ -82,7 +82,8 @@ impl Stop {
 /// The restore point retention keeps while a task is degraded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskRestorePoint {
-    /// No task is degraded, or none has been since the last release.
+    /// No task holds one, or none has since the last release (a store without create-only
+    /// writes degrades a task and holds none, `docs/decisions/D779.md`).
     Free,
     /// The newest transaction the replica held when the first task degraded
     /// (`None`: it held nothing).
@@ -509,8 +510,8 @@ pub(super) struct Engine {
     /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
     /// then; `None` after a snapshot under any other read.
     pub(super) snapshot_read: Option<ResetRead>,
-    /// The created-at times of the files this engine put, as the store answered: what
-    /// retention ages them by without asking again.
+    /// The files this engine put, each at the length the store acknowledged: what shows
+    /// another writer's put over one of them.
     pub(super) known: Known,
     /// When the last sync step began, for [`super::ActorConfig::sync_interval`].
     pub(super) synced_at: Option<Timestamp>,

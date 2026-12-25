@@ -1441,13 +1441,13 @@ pub struct RecorderCounts {
     pub rereads_refused: u64,
 }
 
-/// The latest time the code under test has been told, shared between the
-/// run loop, which notes each tick's time, and the recorders.
+/// The latest wall-clock time the code under test has been told, shared between its clock
+/// (`crate::clock::SimClock`), which notes every reading, and the recorders.
 #[derive(Clone, Debug, Default)]
 pub struct HighWater(Arc<Mutex<Option<Timestamp>>>);
 
 impl HighWater {
-    /// Notes that the code under test was told `at`.
+    /// Notes that the code under test was told that the wall clock reads `at`.
     pub fn note(&self, at: Timestamp) {
         let mut high = lock(&self.0);
         *high = Some(high.map_or(at, |high| high.max(at)));

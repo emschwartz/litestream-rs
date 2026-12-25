@@ -77,10 +77,10 @@ pub struct Degraded {
     pub retries: u32,
 }
 
-/// Whether the cause is one a task's success does not end: a database page that did not match
-/// (until a frame rewrites it), or a store that cannot make create-only writes (until the
-/// process restarts, D79): every later success is a replacing write.
-const fn outlasts_success(cause: DegradedCause) -> bool {
+/// Whether the cause is one a task's success does not end: a store that cannot make create-only
+/// writes (until the process restarts, D79). It says how every later write is made, not that the
+/// replica may be wrong, so it keeps no restore point (`docs/decisions/D779.md`).
+pub(super) const fn outlasts_success(cause: DegradedCause) -> bool {
     match cause {
         DegradedCause::ConditionalWritesUnsupported => true,
         DegradedCause::StoreDenied
@@ -308,8 +308,12 @@ impl Tasks {
         self.get(task).degraded().or(bug)
     }
 
-    pub(super) fn any_degraded(&self) -> bool {
-        Task::ALL.iter().any(|task| self.degraded(*task).is_some())
+    /// Whether a task is degraded by a cause retention keeps a restore point for.
+    pub(super) fn hold_restore_point(&self) -> bool {
+        Task::ALL.iter().any(|task| {
+            let degraded = self.degraded(*task);
+            degraded.is_some_and(|was| !outlasts_success(was.cause))
+        })
     }
 
     /// Counts a bug met at `now`, which takes the sync task's degradation from any other.

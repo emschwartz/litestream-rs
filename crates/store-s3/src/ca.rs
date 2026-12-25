@@ -8,8 +8,7 @@
 //! are skipped, a certificate block whose contents are not a certificate is skipped, and a file
 //! that gives no certificate is refused. One difference: a block that is not well-formed PEM (no
 //! end line, bad base64) refuses the file, where Go skips it and reads on
-//! (`docs/decisions/D545.md`). A build with neither HTTP client
-//! has no TLS stack to parse certificates with, and keeps every certificate block.
+//! (`docs/decisions/D545.md`).
 
 use std::fmt;
 use std::fs::File;

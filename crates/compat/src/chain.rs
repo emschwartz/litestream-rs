@@ -3,7 +3,7 @@
 //! Test support, over the production backend [`Sqlite`]. A [`AppFixture`] is the application's side
 //! (the database, an open application connection, the meta directory Go would use and the
 //! replica directory); a [`Chain`] is the actor over a [`Sqlite`] of that fixture, staging L0 files
-//! in `<meta>/ltx/0` (Go's own layout, `db.go:600`) and publishing to the replica.
+//! in `<meta>/ltx/0` (Go's own layout, `db.go:640`) and publishing to the replica.
 //!
 //! The clock is virtual and ends near the real time (`clock_ending_now`): the maintenance
 //! windows are seconds long, and waiting for them would make the run slow and its shape racy.
@@ -204,7 +204,7 @@ impl AppFixture {
     /// Readies the fixture for replicator processes: `rows` rows of 3000 bytes in one
     /// transaction (about one 4096-byte page each, so a snapshot holds many more pages than
     /// a few commits write), the two tables both replicators create on their first boot
-    /// (Go's statements, `db.go:1172-1182`), so no replicator ever commits a transaction of
+    /// (Go's statements, `db.go:1638-1648`), so no replicator ever commits a transaction of
     /// its own, then a TRUNCATE checkpoint, so the WAL starts empty.
     ///
     /// # Errors

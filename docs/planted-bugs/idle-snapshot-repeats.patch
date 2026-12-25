@@ -9,7 +9,7 @@ index f0778c191..26d51f682 100644
 -    if pos <= after {
 -        return Step::Idle;
 -    }
-     let (start, next) = next_window(now, config.snapshot_interval());
+     let (start, next) = state.window(now, config.snapshot_interval());
 -    if snapshot_closed(state, snap, start) {
 +    if snapshot_closed(state, snap, start) && pos > after {
          return Step::Wait(next);
@@ -21,7 +21,7 @@ index 52448dd1d..ac0109346 100644
 +++ b/crates/core/src/maintain/short.rs
 @@ -423,7 +423,7 @@ impl Remembered {
      ) -> Option<Timestamp> {
-         let (start, next) = next_window(now, config.snapshot_interval());
+         let (start, next) = state.window(now, config.snapshot_interval());
          self.snapshot
 -            .is_some_and(|newest| snapshot_closed(state, &newest, start))
 +            .is_some_and(|newest| snapshot_closed(state, &newest, start) && newest.key.range().max() < lsr_ltx::Txid::MIN)
