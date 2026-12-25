@@ -582,11 +582,21 @@ fn put_bytes(store: &impl ObjectStore, key: lsr_core::FileKey, bytes: &[u8]) {
 
 /// The running engine's delete of `key`, whose answer is lost: it is held to land late.
 fn delete_held(runner: &mut Runner, key: lsr_core::FileKey) {
+    tick_begins(runner);
+    delete_unanswered(runner, key);
+    runner.note_late_sent();
+}
+
+/// What the recorder holds from here on is one tick's, until the next request is noted.
+fn tick_begins(runner: &mut Runner) {
+    runner.unguarded_seen = runner.w.remote_recorder.len();
+}
+
+fn delete_unanswered(runner: &Runner, key: lsr_core::FileKey) {
     wire(runner).push(lsr_store_s3::Fault::LandsLate {
         on: lsr_store_s3::Shape::DeleteObjects,
     });
     lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
-    runner.note_late_sent();
 }
 
 /// The newer snapshot is deleted, with the answer lost, and written again; `distrusted`: the
@@ -645,6 +655,72 @@ fn a_retention_delete_sent_before_the_snapshot_was_rewritten_is_not_excused() {
     assert!(runner.land_late(1).unwrap());
     assert!(runner.land_late(0).unwrap());
     refused_with_no_snapshot(&mut runner);
+}
+
+/// The snapshot written again was rejected too. Nothing sound stood above the older snapshot when
+/// retention deleted it, as in the wait before the first retry, so its loss is not the accepted one.
+#[test]
+fn a_retention_delete_under_a_rewritten_snapshot_rejected_again_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    runner.w.remote_recorder.doubt_newest_put(&newer);
+    delete_held(&mut runner, older);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// One tick deletes the older snapshot and then writes the newer one again: the delete was sent
+/// before the good copy was there, though the tick ended with it.
+#[test]
+fn a_retention_delete_sent_before_the_rewrite_in_one_tick_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    runner.w.remote_recorder.note_rejected(newer);
+    delete_held(&mut runner, newer);
+    tick_begins(&mut runner);
+    delete_unanswered(&runner, older);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[newer])).unwrap();
+    put_bytes(&runner.w.remote, newer, &bytes);
+    runner.note_late_sent();
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// An engine that writes a key again after retention deleted it, while that delete may still land,
+/// loses it by its own mistake: the accepted loss does not cover it.
+#[test]
+fn a_retention_deleted_snapshot_written_again_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    let older_bytes = crate::world::read_all(&runner.w.remote, &older).unwrap();
+    write_newer_again(&mut runner, newer, &bytes, true);
+    delete_held(&mut runner, older);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[older])).unwrap();
+    put_bytes(&runner.w.remote, older, &older_bytes);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// A late delete of a file that ends above the lost copy was never covered by it, so its
+/// transactions are judged in full.
+#[test]
+fn a_late_delete_of_a_file_above_the_lost_snapshot_loses_nothing() {
+    let (mut runner, [_, newer], bytes) = two_snapshots(1);
+    let above = level_key(1, 900, 901);
+    put_file(&runner, above);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    delete_held(&mut runner, above);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    let reach = &runner.report.reach;
+    assert_eq!(reach.get("late_delete.took_a_rewritten_key"), 1);
+    assert_eq!(reach.get("late_delete.took_a_file_under_one"), 0);
+    assert!(!runner.w.lost.contains(&above.range().min()));
 }
 
 /// Once a file covers the lost copy's transactions again, the accepted loss is over: an engine
