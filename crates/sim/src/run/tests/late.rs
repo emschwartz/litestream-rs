@@ -554,7 +554,7 @@ fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
 
 /// Two snapshots on the replica, the first and the one that a drain ends with after a second
 /// commit of `pages` pages: the older and the newer, with the newer's bytes.
-fn two_snapshots(pages: u32) -> (Runner, [lsr_core::FileKey; 2], Vec<u8>) {
+fn two_snapshots(pages: u8) -> (Runner, [lsr_core::FileKey; 2], Vec<u8>) {
     let mut runner = s3_runner(Opts::default());
     let second = Op::Commit { pages, grow: true };
     apply_all(&mut runner, &[second, Op::Settle, Op::ShutdownWithSnapshot]);
