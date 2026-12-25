@@ -12,6 +12,7 @@ spec.loader.exec_module(checker_deltas)
 class Kinds(unittest.TestCase):
     def test_each_checker_class_is_named(self):
         for path, want in (
+            ("crates/sim/src/forcing.rs", "judge"),
             ("crates/sim/src/oracle/levels.rs", "judge"),
             ("crates/sim/src/reach.rs", "judge"),
             ("crates/sim/src/store.rs", "judge"),

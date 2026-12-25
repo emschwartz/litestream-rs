@@ -18,7 +18,7 @@ import subprocess
 # the fixed seeds must reach: moving one to UNREQUIRED lets a check pass without ever running.
 JUDGE = re.compile(
     r"^crates/sim/src/(oracle|go_judge|contract|crash_law|failstop|budget|marks|taint|ladder|"
-    r"needless_snapshot|reach|store|run(?!/tests))\b"
+    r"forcing|needless_snapshot|reach|store|run(?!/tests))\b"
 )
 PLANT = re.compile(r"^docs/planted-bugs(/|\.md$)")
 SCENARIO = re.compile(r"^crates/sim/(src/(scenario|run/tests)|tests/sim)\b")

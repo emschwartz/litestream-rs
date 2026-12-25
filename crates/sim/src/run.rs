@@ -503,6 +503,8 @@ struct Runner {
     slow_staging: Option<u16>,
     // What the write barrier was held across (`crate::barrier`).
     barrier: crate::barrier::BarrierWatch,
+    // The WAL's end at the engine's last read of it in the last tick; `None` when it read none.
+    wal_read: Option<crate::barrier::WalEnd>,
     // The healthy tail is running (`run::tail`): every tick is charged.
     tail: bool,
     // How the S3 replica sends in parts, when it does ([`Opts::remote_parts`]).
@@ -836,6 +838,7 @@ impl Runner {
             latency: None,
             slow_staging: None,
             barrier: crate::barrier::BarrierWatch::default(),
+            wal_read: None,
             tail: false,
             parts: None,
             turns: SendTurns::default(),
@@ -1028,6 +1031,8 @@ impl Runner {
 
     fn run_one(&mut self, plan: Option<CrashPlan>) -> TickEnd<Tick> {
         let (side, watch) = (self.w.sqlite.clone(), self.barrier.clone());
+        let read = std::rc::Rc::new(std::cell::Cell::new(None));
+        let noted = std::rc::Rc::clone(&read);
         let staging = self.w.staging_recorder.clone();
         let mut wal = self
             .w
@@ -1035,7 +1040,9 @@ impl Runner {
             .source()
             .with_modified(self.w.modified())
             .on_committed_read(Box::new(move || {
-                watch.committed_read((side.wal_header_salts(), side.mx_frame()), staging.counts());
+                let end = (side.wal_header_salts(), side.mx_frame());
+                noted.set(Some(end));
+                watch.committed_read(end, staging.counts());
             }));
         let mut db = self.w.sqlite.pages();
         let sqlite = self.w.sqlite.clone();
@@ -1090,6 +1097,10 @@ impl Runner {
             std::collections::BTreeSet::new()
         };
         self.w.sim_clock.settle();
+        self.wal_read = read.get();
+        if self.wal_read.is_some() {
+            self.forcings.committed_read();
+        }
         self.app_in_tick_seen();
         ended
     }
@@ -1967,7 +1978,9 @@ impl Runner {
         if crashed {
             self.forcings.see_wal(wal, pinned);
         } else {
-            self.forcings.see_wal_after_tick(wal, pinned);
+            let met = self.wal_read.is_some_and(|(header, _)| header == wal)
+                && !self.w.committed_in_tick();
+            self.forcings.see_wal_after_tick(wal, pinned, met);
         }
         Ok(())
     }

@@ -98,7 +98,7 @@ pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'stat
         ],
         // A running engine holds its read lock and pins the restarts it sees
         // follow it: a restart alone is no reason, one after the lock lapsed,
-        // a second change with no tick between, a fault or damage is.
+        // a second change before the engine read the WAL again, a fault or damage is.
         SnapshotCauseKind::GenerationChanged => &[
             ReadLockLapsed,
             WalChangedTwice,
