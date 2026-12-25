@@ -1158,6 +1158,8 @@ pub struct Ground<'a> {
     /// The puts another hand made at the replica's keys, in order, which date an engine file
     /// put over again.
     pub over: &'a [PutOver],
+    /// The keys late requests took that are judged with the snapshot that stood when each was sent.
+    pub under: &'a [SentUnder],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
@@ -1200,6 +1202,7 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             over: &[],
+            under: &[],
             lost: &NONE_LOST,
             still_lost: &NONE_LOST,
             taint: None,
@@ -1302,7 +1305,13 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt, ground.over)?;
+        out.deletes = retention::deletes(
+            recorder.events(),
+            windows,
+            ground.exempt,
+            ground.over,
+            ground.under,
+        )?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
@@ -1336,7 +1345,7 @@ mod witness;
 
 pub use levels::{LevelPut, judge_level_put, judge_level_put_own};
 pub use reread::{SecondReads, judge_rereads};
-pub use retention::{DeletesJudged, PutOver, Windows, deletes};
+pub use retention::{DeletesJudged, PutOver, SentUnder, Windows, deletes};
 pub use witness::{Judged, judge_put};
 
 #[cfg(test)]
