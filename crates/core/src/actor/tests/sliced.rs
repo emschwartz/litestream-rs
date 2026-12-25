@@ -391,7 +391,7 @@ fn a_ticks_bytes_are_shared_by_the_files_it_sends() {
 fn a_drain_finishes_the_file_in_flight() {
     let (mut rig, mut actor) = caught_up_with(slicing(SLICE));
     in_flight(&mut rig, &mut actor, 2, T0 + 1);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 40);
     assert_eq!(
         seen.last(),

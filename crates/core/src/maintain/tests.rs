@@ -1112,7 +1112,7 @@ proptest! {
                 }
                 // Where the snapshot window's wake lands: its first second or two.
                 10 => {
-                    let (_, opens) = next_window(at(now), cfg.snapshot_interval());
+                    let (_, opens) = MaintainState::default().window(at(now), cfg.snapshot_interval());
                     now = opens.unix_millis() + i64::from(gap % 2000);
                     drive(&mut model, &mut check, now, &cfg);
                 }
@@ -1517,12 +1517,12 @@ fn an_upload_lists_at_the_next_window_or_the_check_interval() {
     // 10 s into a window: the check interval, 15 s later, comes first.
     let window = go_truncate(at(T0), iv(30)).unix_millis();
     assert_eq!(
-        listing_after_upload(at(window + 1_000), &go),
+        listing_after_upload(at(window + 1_000), &go, &MaintainState::default()),
         at(window + 16_000)
     );
     // 20 s into it: the window's end comes first.
     assert_eq!(
-        listing_after_upload(at(window + 20_000), &go),
+        listing_after_upload(at(window + 20_000), &go, &MaintainState::default()),
         at(window + 30_000)
     );
     // With nothing to delete from level 0 only the windows wake it.
@@ -1536,13 +1536,13 @@ fn an_upload_lists_at_the_next_window_or_the_check_interval() {
     let off = go.clone().with_retention(RetentionMode::Off);
     for cfg in [keep, off] {
         assert_eq!(
-            listing_after_upload(at(window + 1_000), &cfg),
+            listing_after_upload(at(window + 1_000), &cfg, &MaintainState::default()),
             at(window + 30_000)
         );
     }
     let slow = go.with_l0_check_interval(iv(60));
     assert_eq!(
-        listing_after_upload(at(window + 1_000), &slow),
+        listing_after_upload(at(window + 1_000), &slow, &MaintainState::default()),
         at(window + 30_000)
     );
 }
@@ -1563,12 +1563,12 @@ proptest! {
         let base = if which == 0 { defaults() } else { small() };
         let mode = if off { RetentionMode::Off } else { RetentionMode::Enforce };
         let cfg = base.with_l0_check_interval(iv(check)).with_retention(mode);
-        let wake = listing_after_upload(at(now), &cfg);
+        let wake = listing_after_upload(at(now), &cfg, &MaintainState::default());
         prop_assert!(wake > at(now));
         for l in 1..=9 {
             let interval = if l == 9 { Some(cfg.snapshot_interval()) } else { cfg.interval(level(l)) };
             if let Some(interval) = interval {
-                let (_, next) = next_window(at(now), interval);
+                let (_, next) = MaintainState::default().window(at(now), interval);
                 prop_assert!(wake <= next);
             }
         }
@@ -1975,39 +1975,42 @@ fn a_store_without_create_only_writes_takes_no_create_only_output() {
 }
 
 /// A merge whose output began create-only before the store said it cannot make create-only
-/// writes sends no more of it: the store would refuse it once whole. The next slice, under the
-/// replace mode, begins it again from its first page and publishes it.
+/// writes is sent whole in that mode, whatever the guard says by then, and its commit is refused:
+/// nothing is published, and the next run of the job replaces (`docs/decisions/D769.md`).
 #[test]
-fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
+fn a_create_only_output_begun_before_the_refusal_is_refused_and_the_next_run_replaces() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
     let job = l1_job(&replica);
     let (from, to) = (Staging(&local), Replica(&replica));
     let begin = Merging::begin(job.inputs(), job.level(), (&from, &to));
     let mut merging = block_on(begin).unwrap();
-    while merging.job.begun_as().is_none() {
+    while merging.handoff().sent == 0 {
         merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
     }
-    assert_eq!(merging.job.begun_as(), Some(WriteMode::New));
     replica.refuse_create_only();
     let mut out = None;
     for _ in 0..1_000 {
         match block_on(merging.slice((&from, &to), 1, true, WriteMode::Replace)) {
-            Ok(next) => {
-                assert_ne!(
-                    next.job.begun_as(),
-                    Some(WriteMode::New),
-                    "sent on create-only"
-                );
-                merging = next;
-            }
+            Ok(next) => merging = next,
             Err(ended) => {
                 out = Some(ended);
                 break;
             }
         }
     }
-    assert!(matches!(out, Some(Outcome::Compacted { .. })), "{out:?}");
+    assert!(
+        matches!(
+            &out,
+            Some(Outcome::Failed(MaintainError::Compact(
+                CompactError::Commit(StoreError::CreateOnlyUnsupported { .. })
+            )))
+        ),
+        "{out:?}"
+    );
+    assert!(listed(&replica, 1).is_empty());
+    let out = block_on(run_compact_as(&job, &from, &to, WriteMode::Replace));
+    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
     assert_eq!(listed(&replica, 1), vec![job.output_key()]);
 }
 
@@ -2933,4 +2936,28 @@ fn a_hold_ends_once_the_level_above_reaches_into_the_damaged_input() {
         !state.held_over_damage(),
         "no merge reads an input level 2 reaches into"
     );
+}
+
+/// Windows are the wall clock's and wakes are engine time, whichever way the two are apart. A
+/// distance that changes by less than a second is the time between two readings: taking it would
+/// wake a pass just before its window, to list for nothing.
+#[test]
+fn a_window_is_the_wall_clocks_and_its_wake_is_engine_time() {
+    // The wall clock reads 10 seconds into a 30-second window.
+    let start = go_truncate(at(T0), iv(30));
+    let wall = start.unix_millis() + 10_000;
+    for apart in [86_400_000, 1_000, 0, -3_600_000] {
+        let now = at(wall - apart);
+        let mut state = MaintainState::default();
+        state.see_wall(now, at(wall));
+        let wake = at(now.unix_millis() + 20_000);
+        assert_eq!(state.window(now, iv(30)), (Wall(start), wake), "{apart} ms");
+        state.see_wall(now, at(wall + 999));
+        assert_eq!(state.wall(now), Wall(at(wall)), "{apart} ms");
+        state.see_wall(now, at(wall + 1_000));
+        assert_eq!(state.wall(now), Wall(at(wall + 1_000)), "{apart} ms");
+        // A loss counts at once: no window opens before the wall clock says so.
+        state.see_wall(now, at(wall + 999));
+        assert_eq!(state.wall(now), Wall(at(wall + 999)), "{apart} ms");
+    }
 }

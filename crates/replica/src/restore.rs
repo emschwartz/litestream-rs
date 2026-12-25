@@ -3,8 +3,11 @@
 //!
 //! Each runs on the caller's thread, over a runtime of its own for the call ([`crate::block_on`]),
 //! and blocks until done; a runtime that cannot start fails it as a transient store error. The restore writes a scratch file
-//! beside the target and publishes it by hard link only after every file verified
-//! ([`crate::local::FileSink`]); an existing target or a stale sidecar is refused, never replaced.
+//! beside the target and renames it into place only after every file verified
+//! ([`crate::local::FileSink`]). An existing target, an empty file included, or a stale sidecar
+//! is refused, at the start and again just before the rename. A file another process creates
+//! after that last look is replaced, and journal files it makes beside it stay
+//! (`docs/decisions/D770.md`).
 //! The target's missing directories are made first, and removed again when nothing is published.
 //! A [`Cancel`] ends a restore from another thread by dropping what it waits on, so it cleans up
 //! as after any failure.

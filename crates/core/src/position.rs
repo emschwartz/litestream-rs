@@ -316,6 +316,7 @@ impl ReachedEnd {
 
     /// The position, unpinned, giving up the chance to prove it.
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub const fn into_position(self) -> Position {
         self.position
     }
@@ -353,6 +354,7 @@ impl SyncedThrough {
 
     /// The position, giving up the proof.
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_position(self) -> Position {
         self.0
     }

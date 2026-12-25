@@ -422,6 +422,12 @@ The move made every line of the boot's code a changed line. Of the three mutants
 | `actor/boot.rs` `boot_recover` | `behind`'s `<` becomes `<=` | The staged file is the newest one left in staging after the boot's drops, so its id is at most `gate.local`, the newest id staging held when the boot began. Where it equals the tip, `gate.above(tip)` (`local < tip`) is false and `wanted` is `None` as before. |
 | `actor/boot.rs` `boot_recover` | the guard `matches!(verdict, Some(Recovered::Continue(_)))` becomes `true` | `vouched` holds for `Continue` and `WalRestarted`; `WalRestarted` comes only from a running position (`recover.rs` `restarted`), and the boot judges a `PositionSource::Boot`, so the verdict is always `Continue` here. |
 
+`MaintainState::see_wall` (how far the wall clock reads ahead of the timers' clock) has one equivalent mutant:
+
+| Where | Mutation | Why |
+| --- | --- | --- |
+| `maintain/state.rs` `MaintainState::see_wall` | the loss test's `<` becomes `<=` | Where the distance is unchanged, the branch assigns `wall_ahead` the value it already holds. The one-second gain is the other comparison, tested at 999 and 1,000 ms by `a_window_is_the_wall_clocks_and_its_wake_is_engine_time`. |
+
 ## wal
 
 `cargo mutants -p lsr-wal --test-package lsr-wal --test-tool nextest --jobs 4 --timeout 240` at commit
@@ -480,7 +486,7 @@ clock that reads scripted instants. Four places were simplified instead of teste
 
 | Where | Mutation | Why |
 | --- | --- | --- |
-| `local.rs` `ReplaceFs` and `PublishFs` `sync_scratch` and `sync_dir`, `sync_dir` | replaced by `Ok(())` | An fsync that does nothing shows only after a power loss. The publish and replace order tests check the calls are made in order. |
+| `local.rs` `PublishFs` `sync_scratch` and `sync_dir`, `sync_dir` | replaced by `Ok(())` | An fsync that does nothing shows only after a power loss. The publish order test checks the calls are made in order. |
 | `thread.rs` `Worker::connection` | guard `opened == self.shared.database` becomes `true` | The path naming another file between the open and the check needs a rename inside one call. The swap before the open is tested (`a_database_replaced_after_a_panic_is_degraded_and_not_reopened`). |
 | `thread.rs` `Progress::advance` | `>` becomes `<` on the unsynced WAL bytes | Committed WAL bytes past the synced position, while the engine can measure, exist only between two steps of one turn, and no health snapshot a test can wait for shows that moment. |
 | `thread.rs` `Worker::ran` | guard `!idle` becomes `true` | The engine never answers an idle tick with "run again now". The guard keeps the thread from spinning if it ever did. |

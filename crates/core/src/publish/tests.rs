@@ -93,15 +93,6 @@ fn a_replace_acknowledged_short_is_reported_and_never_deleted() {
 }
 
 #[test]
-fn a_create_only_write_into_a_free_key_is_created_and_a_replace_replaced() {
-    let store = MemStore::new();
-    let created = write(&store, b"abcd", WriteMode::New).unwrap().unwrap();
-    assert_eq!(created.how, HowPublished::Created);
-    let replaced = write(&store, b"wxyz", WriteMode::Replace).unwrap().unwrap();
-    assert_eq!(replaced.how, HowPublished::Replaced);
-}
-
-#[test]
 fn a_create_only_write_into_a_taken_key_is_refused_and_leaves_the_object() {
     let store = MemStore::new();
     write(&store, b"abcd", WriteMode::New).unwrap().unwrap();

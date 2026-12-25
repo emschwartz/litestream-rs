@@ -58,14 +58,6 @@ mod stream;
 use root::Root;
 use stream::S3Stream;
 
-/// What the store's create-only writes ([`WriteMode::New`]) met, for the
-/// event layer (this crate emits no events).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct WriteStats {
-    /// Writes the bucket refused because the key was taken (412).
-    pub refused_taken: u64,
-}
-
 /// A replica on an S3-compatible bucket.
 pub struct S3Store<T: Transport = ReqwestTransport> {
     pub(crate) inner: Arc<Inner<T>>,
@@ -93,7 +85,6 @@ pub(crate) struct Inner<T> {
     /// answer instead of looking again.
     settling: tokio::sync::Mutex<()>,
     deadline: Duration,
-    writes: Mutex<WriteStats>,
     pub(crate) orphans: Orphans,
     /// Parts started by any upload of this store that have not ended, and who waits for
     /// none to be left (the boot sweep, `orphans.rs`).
@@ -261,7 +252,6 @@ impl<T: Transport> S3Store<T> {
                 root: Mutex::new(Root::new(config.prefix().clone())),
                 settling: tokio::sync::Mutex::new(()),
                 deadline: config.deadline(),
-                writes: Mutex::new(WriteStats::default()),
                 orphans: Orphans::default(),
             }),
         })
@@ -296,16 +286,6 @@ impl<T: Transport> S3Store<T> {
     #[cfg(any(test, feature = "testing"))]
     pub fn forget_orphans(&self) -> usize {
         self.inner.orphans.take().len()
-    }
-
-    /// What create-only writes met since the store was made.
-    #[must_use]
-    pub fn write_stats(&self) -> WriteStats {
-        *self
-            .inner
-            .writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -489,10 +469,6 @@ impl<T: Transport> Inner<T> {
         self.clock.now()
     }
 
-    fn writes(&self, change: impl FnOnce(&mut WriteStats)) {
-        change(&mut self.writes.lock().unwrap_or_else(PoisonError::into_inner));
-    }
-
     /// The condition a write in `mode` carries: `If-None-Match: *` for a
     /// create-only write, always. A provider without conditional writes fails
     /// it with [`StoreError::CreateOnlyUnsupported`] (D79).
@@ -501,11 +477,6 @@ impl<T: Transport> Inner<T> {
             WriteMode::Replace => Precondition::None,
             WriteMode::New => Precondition::KeyIsFree,
         }
-    }
-
-    /// Counts a write the bucket refused because the key was taken.
-    pub(crate) fn tally_taken(&self) {
-        self.writes(|stats| stats.refused_taken = stats.refused_taken.saturating_add(1));
     }
 
     /// What every request needs first: the bare bucket's layout settled and the credentials

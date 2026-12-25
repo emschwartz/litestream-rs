@@ -108,7 +108,7 @@ use crate::fault::role::Role;
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::PlanOutcome;
-use crate::publish::{Handoff, Parts};
+use crate::publish::Handoff;
 use crate::store::{CorruptCause, ObjectStore, ReadLen, StoreError, WriteMode};
 use retain::{Retention, retention};
 
@@ -119,6 +119,7 @@ pub use config::{
 pub(crate) use short::FULL_LISTING_INTERVAL;
 pub(crate) use short::{Gate, Remembered, ShortDecided, Tail, due_short};
 pub use state::MaintainState;
+pub(crate) use state::Wall;
 
 #[cfg(test)]
 #[expect(
@@ -433,17 +434,10 @@ pub(crate) fn go_truncate(now: Timestamp, interval: Interval) -> Timestamp {
     Timestamp::from_unix_millis(i64::try_from(start).unwrap_or(i64::MIN))
 }
 
-fn next_window(now: Timestamp, interval: Interval) -> (Timestamp, Timestamp) {
-    let start = go_truncate(now, interval);
-    let step = i64::try_from(interval.millis()).unwrap_or(i64::MAX);
-    let next = Timestamp::from_unix_millis(start.unix_millis().saturating_add(step));
-    (start, next)
-}
-
 /// When maintenance next lists the replica after an upload at `now`: the
 /// earliest of the next window of every compaction level and of the snapshot,
 /// and, while retention deletes level 0, `now` plus the level-0 retention
-/// check interval. Always after `now`.
+/// check interval. Always after `now`. The windows are the wall clock's, as `state` last saw it.
 ///
 /// An upload gives a level something to compact, but no level compacts twice
 /// inside one window, so listing before the next window opens can only find
@@ -452,7 +446,11 @@ fn next_window(now: Timestamp, interval: Interval) -> (Timestamp, Timestamp) {
 /// (`store.go:591-656`). Listing at once after every upload instead lists level 0
 /// and a tail of every level once a second for a database that writes once a second.
 #[must_use]
-pub(crate) fn listing_after_upload(now: Timestamp, config: &Maintenance) -> Timestamp {
+pub(crate) fn listing_after_upload(
+    now: Timestamp,
+    config: &Maintenance,
+    state: &MaintainState,
+) -> Timestamp {
     let check = match (config.retention(), config.l0_retention()) {
         (RetentionMode::Enforce, L0Retention::After(_)) => {
             let step = i64::try_from(config.l0_check_interval().millis()).unwrap_or(i64::MAX);
@@ -468,7 +466,7 @@ pub(crate) fn listing_after_upload(now: Timestamp, config: &Maintenance) -> Time
         .filter_map(|level| config.interval(*level));
     levels
         .chain([config.snapshot_interval()])
-        .map(|interval| next_window(now, interval).1)
+        .map(|interval| state.window(now, interval).1)
         .chain(check)
         .min()
         .unwrap_or(now)
@@ -706,7 +704,7 @@ fn plan_level(
     {
         return step;
     }
-    let (start, next) = next_window(now, interval);
+    let (start, next) = state.window(now, interval);
     // This engine's own compaction closed the window, whatever time its output carries.
     if state.drained_since(dst, start) {
         return Step::Wait(next);
@@ -869,7 +867,7 @@ fn plan_snapshot(
     if pos <= after {
         return Step::Idle;
     }
-    let (start, next) = next_window(now, config.snapshot_interval());
+    let (start, next) = state.window(now, config.snapshot_interval());
     if snapshot_closed(state, snap, start) {
         return Step::Wait(next);
     }
@@ -897,13 +895,13 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
 /// The start is inside: S3 lists whole seconds, so a snapshot begun in a window's first second
 /// is listed at the start itself. A level's window is Go's strict test ([`created_after`]),
 /// where a second compaction takes only what the first left.
-fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Timestamp) -> bool {
-    state.drained_since(Level::SNAPSHOT, start) || newest.listed_at().at() >= start
+fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Wall) -> bool {
+    state.drained_since(Level::SNAPSHOT, start) || Wall(newest.listed_at().at()) >= start
 }
 
 /// Whether the listing dates the file after `start`.
-fn created_after(info: &FileInfo, start: Timestamp) -> bool {
-    info.listed_at().at() > start
+fn created_after(info: &FileInfo, start: Wall) -> bool {
+    Wall(info.listed_at().at()) > start
 }
 
 /// Why a job did not finish.
@@ -1047,7 +1045,8 @@ impl Merging {
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
     /// its first page. An output not begun yet is written under `mode`, the engine's guard
     /// now: a store can say it cannot make create-only writes after the merge was planned
-    /// ([`Compacting::slice`]).
+    /// ([`Compacting::slice`]). One begun create-only before that is sent whole and its commit
+    /// refused, and the next run replaces (`docs/decisions/D769.md`).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1060,43 +1059,6 @@ impl Merging {
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
         self.job.handoff.begin_slice();
-        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
-            // The store said it cannot make create-only writes after this output began as one,
-            // so it would refuse the output once every byte of it was sent. Once its parts are
-            // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
-            // then it encodes nothing more and waits for them (asking may start the one part
-            // already waiting, on S3). A part that failed ends the merge as
-            // a slice would have. The cost is one abort and the inputs opened again (one
-            // read each), which the refused output would have cost too, as a later run of the
-            // same merge; the saving is the rest of the output, its parts and the commit the
-            // store would refuse.
-            match self.job.parts().await {
-                Ok(Parts::Busy) => {
-                    self.job.handoff.waits = true;
-                    return Ok(self);
-                }
-                Err(err) => {
-                    self.job.abort().await;
-                    return Err(judge(Err(err), output, replica).await);
-                }
-                Ok(Parts::Settled) => {
-                    let reopened = open(self.staged, &self.inputs, self.level, (local, replica));
-                    let refused = match reopened.await {
-                        Ok((job, staged)) => {
-                            self.staged = staged;
-                            let refused = std::mem::replace(&mut self.job, job);
-                            self.job.handoff.work();
-                            refused
-                        }
-                        Err(err) => {
-                            self.job.abort().await;
-                            return Err(judge(Err(err), output, replica).await);
-                        }
-                    };
-                    refused.abort().await;
-                }
-            }
-        }
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
             self.job.slice(local, replica, budget, patient, mode).await

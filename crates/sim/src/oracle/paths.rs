@@ -60,8 +60,9 @@ pub(super) fn stale_files(
 }
 
 /// A key sent with two contents whose replica copy holds the older one, the put that was in
-/// doubt. The later files were built on the newer content, so a restore past the key's id, up to
-/// the next snapshot, reads files that do not belong together. Two answers are right:
+/// doubt. The later files were built on the newer content, so a restore past the key's id reads
+/// files that do not belong together, unless it could start from a snapshot past the key. Two
+/// answers are right:
 ///
 /// - The restore refuses, because the level-0 file after the key does not continue the WAL where
 ///   the key's file ended (`docs/decisions/D718.md`, [`with_newer`]).
@@ -77,16 +78,44 @@ pub struct OlderHeld {
     pub held: u64,
     /// The bytes of the newer content, when the recorder kept them.
     pub newer: Option<Arc<Vec<u8>>>,
-    /// The end of the first snapshot (level 9) at or past the key's id, which a restore that
-    /// far starts from instead of reading the key.
-    pub until: Option<Txid>,
+    /// The snapshots (level 9) that end at or past the key's id, which a restore that can use one
+    /// starts from instead of reading the key ([`Self::covered`]).
+    pub snapshots: Vec<Snapshot>,
+}
+
+/// Where a level-9 snapshot ends, and its created-at time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Its last transaction.
+    pub end: Txid,
+    /// Its created-at time.
+    pub created: Timestamp,
+}
+
+/// Whether a restore of `target` may read a file created at `created`: one to an instant takes
+/// only files created before it.
+fn admits(target: RestoreTarget, created: Timestamp) -> bool {
+    match target {
+        RestoreTarget::Latest | RestoreTarget::Txid(_) => true,
+        RestoreTarget::AsOf(instant) => created < instant,
+    }
 }
 
 impl OlderHeld {
-    /// Whether a restore that reached `reached` may have gone on past the key.
+    /// Whether a restore of `target` that reached `reached` may have gone on past the key.
     #[must_use]
-    pub fn passes(&self, reached: Txid) -> bool {
-        self.key.range().max() < reached && self.until.is_none_or(|until| reached < until)
+    pub fn passes(&self, target: RestoreTarget, reached: Txid) -> bool {
+        self.key.range().max() < reached && !self.covered(target, reached)
+    }
+
+    /// Whether a restore of `target` that reached `reached` had a snapshot to start from that
+    /// holds the key's id, so that reading the key is the engine's error. A restore to an instant
+    /// has none in a snapshot created at or after it (`docs/decisions/D782.md`).
+    #[must_use]
+    pub fn covered(&self, target: RestoreTarget, reached: Txid) -> bool {
+        self.snapshots
+            .iter()
+            .any(|snapshot| snapshot.end <= reached && admits(target, snapshot.created))
     }
 
     /// The same restore of `target` over a copy of `remote` (listed as `files`) whose key holds
@@ -108,7 +137,7 @@ impl OlderHeld {
         let Ok(built) = restored_with(remote, files, &[(self.key, newer)], target)? else {
             return Ok(None);
         };
-        let path = path_to(files, built.reached)?;
+        let path = path_to(files, target, built.reached)?;
         Ok(self.unseen(remote, files, &path)?.then_some(built))
     }
 
@@ -160,9 +189,18 @@ pub(crate) fn out_of_line(
     Ok(starts.offset() > first_frame && !follows)
 }
 
-/// The files a restore to `reached` applies, in order, by the planner's own choice.
-fn path_to(files: &[FileInfo], reached: Txid) -> Result<Vec<FileKey>, Violation> {
-    let inventory = Inventory::from_files(files.iter().copied())
+/// The files a restore of `target` that reaches `reached` applies, in order, by the planner's own
+/// choice among those the target admits.
+fn path_to(
+    files: &[FileInfo],
+    target: RestoreTarget,
+    reached: Txid,
+) -> Result<Vec<FileKey>, Violation> {
+    let admitted = files
+        .iter()
+        .filter(|file| admits(target, created_of(file)))
+        .copied();
+    let inventory = Inventory::from_files(admitted)
         .map_err(|e| bug_fault(format!("listing the replica: {e}")))?;
     let outcome = plan(&inventory, KeyTarget::Txid(reached));
     Ok(outcome.chain().map_or_else(Vec::new, |chain| {
@@ -171,6 +209,13 @@ fn path_to(files: &[FileInfo], reached: Txid) -> Result<Vec<FileKey>, Violation>
             .map(|file| file.key)
             .collect()
     }))
+}
+
+/// The created-at time `file` is listed with. One listed with none is taken as created before
+/// every instant, which excuses less.
+fn created_of(file: &FileInfo) -> Timestamp {
+    file.created_at()
+        .map_or(Timestamp::from_unix_millis(0), |created| created.at())
 }
 
 fn read_whole(
@@ -286,19 +331,25 @@ pub(crate) fn older_held(
         let newer = sent.newer.clone();
         let id = key.range().max();
         // A snapshot the recorder saw put closes the window for good, even once retention
-        // deletes it; one listed now and not put through the recorder closes it too.
-        let listed = files
+        // deletes it; one listed now and not put through the recorder closes it too. A listed
+        // one counts by its listed time alone, which is the one the engine goes by.
+        let listed: Vec<Snapshot> = files
             .iter()
             .filter(|f| f.key.level().is_snapshot())
-            .map(|f| f.key.range().max())
-            .filter(|end| *end >= id)
-            .min();
-        let until = [sent.snapshot, listed].into_iter().flatten().min();
+            .map(|f| Snapshot {
+                end: f.key.range().max(),
+                created: created_of(f),
+            })
+            .filter(|snapshot| snapshot.end >= id)
+            .collect();
+        let gone = |put: &&Snapshot| listed.iter().all(|now| now.end != put.end);
+        let recorded = sent.snapshots.iter().filter(gone).copied();
+        let snapshots = recorded.chain(listed.iter().copied()).collect();
         out.push(OlderHeld {
             key,
             held: digest,
             newer,
-            until,
+            snapshots,
         });
     }
     Ok(out)
@@ -319,9 +370,7 @@ fn copy_of(
             .iter()
             .find(|f| f.key == key)
             .ok_or_else(|| fail(&format_args!("{key:?} is not in the listing")))?;
-        let created = file
-            .created_at()
-            .map_or(Timestamp::from_unix_millis(0), |c| c.at());
+        let created = created_of(file);
         let bytes = match put_back.iter().find(|(put, _)| *put == key) {
             Some((_, bytes)) => bytes.to_vec(),
             None => read_whole(remote, files, &key)?,

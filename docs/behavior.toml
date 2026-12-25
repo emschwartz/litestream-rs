@@ -556,23 +556,23 @@ recovered_by = "core::`a_staged_file_replaced_by_another_valid_one_is_sent_and_a
 table = "Running"
 id = "RUN-19"
 circumstance = "The clock reads earlier than its last reading (`actor/clock.rs`)"
-response = "The host's clock is the wall clock read once at start and moved by a monotonic clock, so a wall-clock step never reaches a timer (as Go's). A reading that still goes back (a test or simulated clock) ends the tick and is reported; engine time keeps its value for that reading and then advances at the clock's full rate, so it runs ahead of the clock by the sum of the steps back. Every timer (retry waits, the checkpoint schedule, compaction windows, retention) uses engine time. The wake handed to the host is on the host's clock. File stamps take the wall clock (`Clock::wall`), never below the last stamp (decision D617)"
+response = "The host's clock is the wall clock read once at start and moved by a monotonic clock, so a wall-clock step never reaches a timer (as Go's). A reading that still goes back (a test or simulated clock) ends the tick and is reported; engine time keeps its value for that reading and then advances at the clock's full rate, so it runs ahead of the clock by the sum of the steps back. Every wait (retries, the checkpoint schedule, the wake for a compaction window or a file's age) uses engine time; the windows and ages themselves are compared on the wall clock, as in Go (decision D778). The wake handed to the host is on the host's clock. File stamps take the wall clock (`Clock::wall`), never below the last stamp (decision D617)"
 signal = "Event `Clamped`, log \"clock went backwards\""
 at_risk = "Files stamped while the wall clock reads below the last stamp all carry that stamp; as-of restores inside that window cannot tell them apart"
 recovery = "Automatic"
 detected_by = "core::`a_backward_clock_step_does_not_freeze_a_retry_wait`, core::`engine_time_stays_ahead_by_the_step_after_a_step_back`, core::`clock_back_clamped_once`, sim::`clock_steps_back_10s`, sim::`clock_steps_back_an_hour_mid_retry`; plant::`clock-step-back-freezes-timers`, plant::`clock-step-back-freezes-timers-sim`"
 recovered_by = "sim::`clock_steps_back_10s`, sim::`clock_steps_back_an_hour_mid_retry`"
-notes = "Timers run at the clock's rate throughout. Comparisons of stamps with engine time (the snapshot schedule) see files as older by the sum of the steps back; retention anchors on the replica's newest stamp"
+notes = "Timers run at the clock's rate throughout. After the wall clock steps back by some time, compaction and snapshots can pause for up to that time, as a running Go's do; nothing is deleted early and no window gets a second snapshot (core `a_minute_back_past_midnight_takes_no_second_snapshot_and_deletes_nothing_early`, `an_hour_back_past_midnight_takes_no_second_snapshot_and_deletes_nothing_early`)"
 
 [[row]]
 table = "Running"
 id = "RUN-20"
 circumstance = "A panic inside a tick, or a condition the code rules out (`BugSite`, fourteen sites, `fault.rs`). Release builds report `Fault::Bug`; debug and test builds panic"
-response = "degraded, `Bug`: the engine and its SQLite connections are dropped, and a fresh engine boots after the wait. Kept across the rebuild: the configuration, a drain's deadline, each task's degraded state, a pending operator snapshot request (`actor.rs`)"
+response = "degraded, `Bug`: the engine is dropped (after a panic its SQLite connections too), and a fresh engine boots after the wait. A boot that succeeds does not reset the count: a bug that comes back waits twice as long as the last, up to `MAX_BACKOFF`, and health keeps saying `Bug` until `MAX_BACKOFF` has passed since a boot with no other (D771). A stop during the wait tries one boot at once. A bug the engine itself reports also keeps retention's restore point that long; a panic takes none. Kept across the rebuild: the configuration, a drain's deadline, each task's degraded state, a pending operator snapshot request (`actor.rs`)"
 signal = "`bug`; `lsr_panics_total`"
-at_risk = "None by design. The fresh boot decides from disk and bucket, as any boot"
+at_risk = "Nothing is restored wrong, but new commits may reach the replica up to `MAX_BACKOFF` late while a bug keeps coming back, and the WAL grows until the boot. The fresh boot decides from disk and bucket, as any boot"
 recovery = "Automatic"
-detected_by = "replica::`a_panic_keeps_what_is_left_in_health_and_the_deadline_report`, replica::`an_operator_snapshot_request_survives_a_panic_before_the_boot`, replica::`a_degraded_task_is_still_reported_while_the_engine_is_rebuilt`; oracle::`BugFault`"
+detected_by = "replica::`a_panic_keeps_what_is_left_in_health_and_the_deadline_report`, replica::`an_operator_snapshot_request_survives_a_panic_before_the_boot`, replica::`a_degraded_task_is_still_reported_while_the_engine_is_rebuilt`, core::`a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run`, replica::`a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run`, core::`another_failure_between_bugs_does_not_start_their_wait_over`, core::`a_stop_during_a_bugs_wait_boots_once_and_drains`, replica::`a_stop_during_a_rebuild_wait_boots_and_drains`; oracle::`BugFault`; plant::`boot-forgets-a-bug`, plant::`boot-forgets-a-panic`"
 notes = "fails any run that meets one"
 
 [[row]]
@@ -1080,11 +1080,11 @@ notes = "Before, the divergence snapshotted above the other writer's file, which
 table = "Upload"
 id = "UP-18"
 circumstance = "The replica's store cannot make create-only writes: an S3 provider answers `If-None-Match: *` with `NotImplemented` (`docs/decisions.md` D79)"
-response = "The store fails the write with `CreateOnlyUnsupported` and publishes nothing; it never drops the condition itself. Default: the upload task is degraded at `ConditionalWritesUnsupported` and level-0 uploads replace from then on, as Go's do; the process's first refused upload is tried again at once, however many uploads failed before it, and any later refusal waits as other failures do (`docs/decisions/D394.md`); the cause stands after every later success until the process restarts, and comes back at the task's next success after any other fault held it, or at the listing that ends a regression (`docs/decisions/D722.md`). The cause keeps no restore point from retention, so maintenance goes on with short listings (`docs/decisions/D779.md`); another fault keeps its own until it recovers. Each process asks the store again at its first level-0 upload. A compaction's output is refused the same way when it is the process's first create-only write: maintenance is degraded at the same cause, and the output is then written as a replace after a read of its key (MAINT-19)"
+response = "The store fails the write with `CreateOnlyUnsupported` and publishes nothing; it never drops the condition itself. Default: the upload task is degraded at `ConditionalWritesUnsupported` and level-0 uploads replace from then on, as Go's do; the process's first refused upload is tried again at once, however many uploads failed before it, and any later refusal waits as other failures do (`docs/decisions/D394.md`); the cause stands after every later success until the process restarts, and comes back at the task's next success after any other fault held it, or at the listing that ends a regression (`docs/decisions/D722.md`). The cause keeps no restore point from retention, so maintenance goes on with short listings (`docs/decisions/D779.md`); another fault keeps its own until it recovers. Each process asks the store again at its first level-0 upload. A compaction's output is refused the same way when it is the process's first create-only write: maintenance is degraded at the same cause, and the output is then written as a replace after a read of its key (MAINT-19). An upload begun create-only before that first refusal (a merge's output beside a level-0 file) is sent on whole and refused as well, and then goes up as a replace (`docs/decisions/D769.md`)"
 signal = "`conditional_writes_unsupported` in `Health.degraded`; `/healthz` stays 200"
 at_risk = "Nothing is lost by the refusal. While uploads replace, another writer's file under the same key is not refused by the bucket (UP-14), only reported here"
 recovery = "Automatic, as Go; a provider with conditional writes ends it"
-detected_by = "core::`a_store_without_create_only_writes_degrades_and_uploads_by_replacing`, core::`the_refused_create_only_write_publishes_nothing`, core::`a_restart_asks_for_create_only_writes_again`, core::`the_cause_comes_back_after_another_fault_on_the_upload_task`, core::`the_cause_comes_back_when_a_listing_ends_a_regression`, core::`a_refused_compaction_output_is_written_again_by_replacing`, core::`a_store_without_create_only_writes_takes_no_create_only_output`, store-s3::`a_provider_without_conditional_writes_fails_every_create_only_write`, store-s3::`a_complete_refused_as_not_implemented_publishes_nothing`, sim::`create_only::every_replace_on_a_store_without_create_only_writes_is_reported`, sim::`faults::create_only_refused_mid_run`, core::`a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures`, core::`a_store_that_refuses_forever_is_tried_at_once_only_once`, core::`a_success_does_not_earn_another_retry_at_once`, core::`the_retry_costs_one_listing_and_one_write`, core::`the_retry_overwrites_no_other_writers_file`, core::`a_store_without_create_only_writes_keeps_the_short_passes_after_a_restart`, core::`another_fault_keeps_a_restore_point_until_its_own_success`, sim::`create_only::a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it`; plant::`refused-upload-counts-as-a-failure`, plant::`refused-upload-always-tried-at-once`, plant::`regression-end-hides-unguarded-writes`, plant::`unguarded-store-keeps-a-restore-point`"
+detected_by = "core::`a_store_without_create_only_writes_degrades_and_uploads_by_replacing`, core::`the_refused_create_only_write_publishes_nothing`, core::`a_restart_asks_for_create_only_writes_again`, core::`the_cause_comes_back_after_another_fault_on_the_upload_task`, core::`the_cause_comes_back_when_a_listing_ends_a_regression`, core::`a_refused_compaction_output_is_written_again_by_replacing`, core::`a_store_without_create_only_writes_takes_no_create_only_output`, store-s3::`a_provider_without_conditional_writes_fails_every_create_only_write`, store-s3::`a_complete_refused_as_not_implemented_publishes_nothing`, sim::`create_only::every_replace_on_a_store_without_create_only_writes_is_reported`, sim::`faults::create_only_refused_mid_run`, core::`a_first_refused_upload_is_tried_again_at_once_and_keeps_the_earlier_failures`, core::`a_store_that_refuses_forever_is_tried_at_once_only_once`, core::`a_success_does_not_earn_another_retry_at_once`, core::`the_retry_costs_one_listing_and_one_write`, core::`the_retry_overwrites_no_other_writers_file`, core::`a_store_without_create_only_writes_keeps_the_short_passes_after_a_restart`, core::`another_fault_keeps_a_restore_point_until_its_own_success`, sim::`create_only::a_refused_upload_goes_out_again_with_no_wait_for_the_failures_before_it`, core::`a_create_only_send_begun_before_the_refusal_is_refused_and_then_replaces`, core::`a_merge_part_way_when_an_upload_is_refused_is_refused_too_and_runs_again_as_a_replace`; plant::`refused-upload-counts-as-a-failure`, plant::`refused-upload-always-tried-at-once`, plant::`regression-end-hides-unguarded-writes`, plant::`unguarded-store-keeps-a-restore-point`"
 notes = "Before, the S3 store dropped the condition on its own after the first refusal and counted it in `WriteStats`, which nothing read: the engine went on claiming create-only writes it was not making. The simulator draws a store without create-only writes in a quarter of its swarm mixes, and its judge fails a run that takes a level-0 replace on such a store while the upload task is not degraded. A task holds one degraded cause, so while another fault holds it health names that one. A directory replica without hard links is UP-26"
 
 [[row]]
@@ -1385,7 +1385,7 @@ notes = "Before: the file uploaded after a window's compaction was compacted at 
 table = "Restore"
 id = "REST-1"
 circumstance = "A chain from a file that begins at transaction 1 reaches the target exactly (`plan.rs`)"
-response = "The database is built in `<target>.restore`, fsynced, hard-linked to the target; the directory is fsynced"
+response = "The database is built in `<target>.restore`, fsynced, renamed to the target; the directory is fsynced"
 signal = "exit 0"
 at_risk = "None"
 recovery = "n/a"
@@ -1395,11 +1395,11 @@ detected_by = "core::`restore_equals_the_model_at_every_transaction`, core::`app
 table = "Restore"
 id = "REST-2"
 circumstance = "Something is at the output: a file, or a `-wal`, `-shm` or `-journal` beside it"
-response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
+response = "An empty regular file is replaced at publish, as Go replaces it. Any other file, or a journal file, is refused unless `-force` is given; with `-force` the old file and its journal files stay in place until the restored database is complete and checked, then the journal files are removed (directory fsynced) and the restored file renamed over the old one (directory fsynced). A failure in between leaves the old file without its journal files (REST-7). A directory is never replaced. Go removes the old file and journal files before it restores (D160)"
 signal = "exit 1, as Go; `AlreadyExists` naming the path"
 at_risk = "None"
 recovery = "Pass `-force`, remove the file, or run `--clear-journal-files`"
-detected_by = "cli::`an_existing_output_exits_1_and_stays_byte_identical`, cli::`a_stale_journal_file_refuses_until_clear_journal_files`, cli::`force_replaces_an_existing_database_and_its_journal_files`, cli::`a_failed_forced_restore_keeps_the_old_database`, replica::`journal_removals_are_synced_before_the_rename`, replica::`each_failed_replace_step_says_whether_the_target_is_visible`, replica::`a_target_filled_during_the_restore_is_not_replaced_in_empty_mode`, compat::`go_and_lsr_restore_the_same_command_lines`; plant::`force-removes-before-restoring`, plant::`replace-renames-before-journals-synced`"
+detected_by = "cli::`an_existing_output_exits_1_and_stays_byte_identical`, cli::`a_stale_journal_file_refuses_until_clear_journal_files`, cli::`force_replaces_an_existing_database_and_its_journal_files`, cli::`a_failed_forced_restore_keeps_the_old_database`, replica::`journal_removals_are_synced_before_the_rename`, replica::`each_failed_step_says_whether_the_target_is_visible`, replica::`a_target_filled_during_the_restore_is_not_replaced_in_empty_mode`, compat::`go_and_lsr_restore_the_same_command_lines`; plant::`force-removes-before-restoring`, plant::`replace-renames-before-journals-synced`"
 
 [[row]]
 table = "Restore"
@@ -1470,12 +1470,12 @@ notes = "S: restores through a replica store that fails every read or listing fa
 [[row]]
 table = "Restore"
 id = "REST-7"
-circumstance = "Publish fails. Before the hard link (or, replacing, the rename): nothing new at the target (`NotVisible`). After it: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
+circumstance = "Publish fails. Up to the rename: nothing new at the target (`NotVisible`); with `-force`, once a journal file of the old database was removed, the error says that too (`JournalsRemoved`). After it, when the directory's fsync fails: the target is in place with its data fsynced, but the name may not survive a crash (`VisibleNotDurable`). With `--integrity-check`, a database SQLite finds invalid is refused and its scratch removed"
 response = "refuse"
 signal = "exit 1, as Go"
-at_risk = "None"
+at_risk = "None from a restore without `-force`. With it, what only the removed journal files held"
 recovery = "Run again"
-detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`"
+detected_by = "cli::`integrity_check_refuses_a_corrupt_b_tree_with_exit_1`, replica::`each_failed_step_says_whether_the_target_is_visible`, replica::`a_forced_publish_that_fails_after_removing_a_journal_says_so`"
 
 [[row]]
 table = "Restore"
@@ -1584,7 +1584,7 @@ detected_by = "cli::`follow_mode_is_refused_as_not_built`"
 [[row]]
 table = "Restore"
 id = "REST-17"
-circumstance = "`restore -force` after a restore killed between the hard link of the scratch to the target and the unlink of the scratch's name: `<target>.restore` and the target are one file (or the scratch has any other name)"
+circumstance = "`restore -force` after a restore by an `lsr` that published by hard link (before `docs/decisions/D770.md`), killed between the link and the unlink of the scratch's name: `<target>.restore` and the target are one file (or the scratch has any other name)"
 response = "the scratch's name is dropped and a fresh file made; the existing target is never written. A restore that fails leaves the target as it was; one that succeeds replaces it by rename, so another name of the old file still holds the old bytes. Before, the open truncated the scratch, which was the target, and pages of the new file were written into it before the file's checksum was checked"
 signal = "none"
 at_risk = "None"
@@ -1612,6 +1612,17 @@ signal = "exit 1, as Go; a `restore: ...` line on stderr for each re-plan; the e
 at_risk = "None. Where the listed times are wrong for good, an instant between the listed time and the header's has no answer"
 recovery = "Run again if another process writes to the replica; else restore by transaction, or to a time after the header's"
 detected_by = "core::`an_as_of_restore_never_takes_a_planned_file_put_again_after_the_instant`, core::`a_planned_file_put_again_is_taken_only_when_stamped_before_the_instant`, core::`a_base_put_again_after_the_instant_is_not_the_start`, core::`a_whole_copy_put_again_after_the_instant_is_not_the_start`, core::`the_rest_after_a_kept_part_never_takes_a_file_stamped_after_the_instant`, core::`a_file_listed_earlier_than_its_header_fails_only_between_the_two_times`, core::`files_put_again_under_every_plan_end_at_the_bound`, compat::`no_file_go_wrote_is_stamped_later_than_it_is_listed`; plant::`as-of-takes-a-later-header`"
+
+[[row]]
+table = "Restore"
+id = "REST-23"
+circumstance = "Another process creates a database at the restore's target after the publish's second check and before its rename, the next system call"
+response = "The rename replaces its file, and any `-wal` or `-journal` it made stays beside the restored database (`docs/decisions/D770.md`). What is there at either check, before and after the fsync of the directory, is refused (REST-2). Go looks once, before the download, and replaces whatever is there at its rename"
+signal = "none"
+at_risk = "The other process's file: a process that still has it open goes on writing to a file with no name. The restored database: SQLite can replay the `-wal` over it, or roll it back with the `-journal`"
+recovery = "Stop the other process, delete the database and its journal files, and restore again. Start applications on the database only after the restore"
+detected_by = "replica::`a_target_created_after_the_last_check_is_overwritten_and_its_wal_stays`, replica::`files_created_between_the_two_checks_are_refused_and_kept`, replica::`a_target_created_during_the_restore_is_not_overwritten`, replica::`refuse_mode_refuses_an_empty_file_before_and_during_the_restore`"
+notes = "Accepted limit. The tests show which files are left; what SQLite does with them is read from its rules, not reproduced. Before, the library and the sidecar published by hard link, which refused such a file; `lsr restore` always renamed. With `-force`, a process still using the old database can make a new `-wal` after the removal, and neither check looks for one"
 
 [[row]]
 table = "Verify"
@@ -2402,7 +2413,7 @@ notes = "The lock's reach is by reading the platforms' `flock` semantics; only L
 table = "Circumstances the code does not distinguish"
 id = "WORLD-2"
 circumstance = "The process is paused while it holds the write barrier (CKPT-1) or only its read transaction"
-response = "The barrier is an open write transaction. While paused, every application writer blocks and then gets `SQLITE_BUSY` at its `busy_timeout`; under the read transaction alone the WAL cannot be recycled and grows. On resume the wall clock has jumped forward (G3), every in-flight store request has passed its stall bound, 60 s (UP-2), and a multipart upload may have expired"
+response = "The barrier is an open write transaction. While paused, every application writer blocks and then gets `SQLITE_BUSY` at its `busy_timeout`; under the read transaction alone the WAL cannot be recycled and grows. On resume the wall clock has jumped forward (G3), every in-flight store request has passed its stall bound, 60 s (UP-2), and a multipart upload may have expired. Compaction, snapshots and retention follow the wall clock from the next maintenance pass (decision D778)"
 signal = "None while paused: the process cannot report. `reported_at` in `Health` goes stale; `lsr_health_report_age_seconds` shows it only if something else scrapes"
 at_risk = "Application availability for the length of the pause. No replica damage expected. Guess"
 recovery = "Automatic on resume. Guess"
@@ -2763,17 +2774,6 @@ notes = "A5 does not cover staleness"
 
 [[row]]
 table = "Circumstances the code does not distinguish"
-id = "WORLD-36"
-circumstance = "The restore target is on a filesystem with no hard links"
-response = "Publish fails at the link step with nothing at the target (`NotVisible`)"
-signal = "exit 3"
-at_risk = "None. The restore cannot complete there"
-recovery = "Restore elsewhere"
-detected_by = "replica::`each_failed_step_says_whether_the_target_is_visible`"
-notes = "The test injects the failing step; no linkless filesystem is used"
-
-[[row]]
-table = "Circumstances the code does not distinguish"
 id = "WORLD-37"
 circumstance = "An application write transaction stays open for minutes"
 response = "The engine cannot take its write barrier: each checkpoint is skipped and asked for again, once a second (CKPT-10), and the WAL grows. Nothing fails or degrades. Sync and upload of committed frames go on"
@@ -2992,7 +2992,7 @@ detected_by = "cli::`stop_app_is_refused`, config::`if_replication_stops_default
 table = "Fail-stop"
 id = "FS-10"
 circumstance = "The boot has not been judged yet (gate `Pending`), under `hold-start`"
-response = "writes are held from the start: the replicator takes the write lock before its thread runs and lets go once the boot is judged, which is once it has listed the replica and decided how to start (continue, or snapshot for a named cause), or once a boot attempt failed for anything but a refusal. A snapshot the boot asked for is taken after the release, while the application writes (D201); `Replicator::ready` and `wait_booted` answer `Booted` at the release, and the first snapshot is on the replica once `Health::resnapshot` and `unreplicated_since` are both `None`. Stops found before the decision (another writer, a page size change seen in the WAL, a refusal) are judged before any release. Under `report` nothing is held (decision D192)"
+response = "writes are held from the start: the replicator takes the write lock before its thread runs and lets go once the boot is judged, which is once it has listed the replica and decided how to start (continue, or snapshot for a named cause), or once failed boot attempts, none a refusal, have lasted 15 s (FS-14). A snapshot the boot asked for is taken after the release, while the application writes (D201); `Replicator::ready` and `wait_booted` answer `Booted` at the release, and the first snapshot is on the replica once `Health::resnapshot` and `unreplicated_since` are both `None`. Stops found before the decision (another writer, a page size change seen in the WAL, a refusal) are judged before any release. Under `report` nothing is held (decision D192)"
 signal = "log `writes blocked` with `held_by=booting` (INFO), then `writes allowed`; `Health::writes`; events `WritesBlocked`, `WritesAllowed`"
 at_risk = "None: writes wait a boot's listing and decision, not its snapshot (a 294 MiB database on a file replica: held 0.9 to 2.1 s before D201, 1 to 5 ms after)"
 recovery = "Automatic once the boot is judged"
@@ -3001,13 +3001,13 @@ detected_by = "core::`writes_are_blocked_by_a_held_gate_and_by_a_pending_boot_ex
 [[row]]
 table = "Fail-stop"
 id = "FS-14"
-circumstance = "Before the replica was listed, boot attempts fail: a store that is down or slow, a DNS error, a local fault, or the boot's own deliberate retry (`StagedLost`, `WalMoved`)"
-response = "one failed attempt, of any kind, never judges the boot: the next attempt may list the replica and find another writer. A run of failed attempts, none by a refusal, that has lasted 15 s (`BOOT_UNDECIDED_BOUND`, counted from the run's first failure) judges it: writes are released and an `-exec` child starts, as Go would have started it. A refusal ends the run and holds until healed (FS-6); a hang holds for the request deadline plus the bound (decision D207)"
+circumstance = "Before the replica was listed, boot attempts fail: a store that is down or slow, a DNS error, a local fault, the boot's own deliberate retry (`StagedLost`, `WalMoved`), or a panic"
+response = "one failed attempt that returns quickly, of any kind, never judges the boot: the next attempt may list the replica and find another writer. A run of failed attempts, none by a refusal, that has lasted 15 s (`BOOT_UNDECIDED_BOUND`, counted from the start of the run's first failed attempt) judges it: writes are released and an `-exec` child starts, as Go would have started it. A refusal ends the run and holds until healed (FS-6); an attempt that itself lasted the bound judges it as it fails, so a hang holds for the request deadline alone (decision D207, its note). A panicked attempt counts the same, and the wait before the rebuild ends at the bound (D775)"
 signal = "`writes blocked` with `held_by=booting` until `writes allowed`; `Health::writes`"
 at_risk = "After a release without a decision, commits are unreplicated until the boot succeeds; if that boot then stops for another writer, the application has already started. Fail-stop's age bound does not run before the first boot (D80)"
 recovery = "Automatic once the store answers"
-detected_by = "core::`a_local_failure_before_the_listing_does_not_release_a_start_another_writer_stops`, core::`a_timeout_at_boot_is_no_refusal`, core::`a_store_down_for_the_bound_judges_the_boot`, core::`a_failing_boot_wakes_at_the_bound`, core::`a_refusal_restarts_the_bound`, sim::`a_store_down_at_boot_does_not_trip`, plant::`boot-judged-by-one-failed-attempt`"
-notes = "Found by a review of what a start does when one attempt fails before the listing. **untested** end to end: no replica or CLI test shows the child starting after the bound"
+detected_by = "core::`a_local_failure_before_the_listing_does_not_release_a_start_another_writer_stops`, core::`a_timeout_at_boot_is_no_refusal`, core::`a_store_down_for_the_bound_judges_the_boot`, core::`a_failing_boot_wakes_at_the_bound`, core::`a_refusal_restarts_the_bound`, core::`a_panic_after_a_refusal_ends_its_hold_and_starts_the_bound`, sim::`a_store_down_at_boot_does_not_trip`, replica::`a_boot_that_keeps_panicking_releases_held_writes_at_the_bound`, plant::`boot-judged-by-one-failed-attempt`, plant::`panicked-boot-holds-writes`"
+notes = "Found by a review of what a start does when one attempt fails before the listing. **untested** end to end for a store that fails: no replica or CLI test shows the child starting after the bound"
 
 [[row]]
 table = "Fail-stop"

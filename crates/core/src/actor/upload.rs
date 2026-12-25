@@ -67,9 +67,8 @@ impl Actor {
             .await;
             match uploaded {
                 // The send stopped for parts its upload has in flight and read nothing (the
-                // tick's budget is whole, which a send begun again cannot fake by reaching the
-                // offset it had): not a slice, and no turn taken. The tick goes on to its other work; the upload
-                // wakes this task when a part ends (`docs/decisions/D233.md`).
+                // tick's budget is whole): not a slice, and no turn taken. The tick goes on to its
+                // other work; the upload wakes this task when a part ends (`docs/decisions/D233.md`).
                 Ok(None)
                     if last == Did::Nothing
                         && self.engine.in_flight.waits()

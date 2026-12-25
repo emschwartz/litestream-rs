@@ -263,7 +263,6 @@ impl Rig {
             },
             maintenance: Maintenance::go_default(),
             retry_interval: Duration::from_secs(1),
-            shutdown_grace: Duration::from_secs(10),
         };
         let reads = Arc::new(AtomicU64::new(0));
         Self {
@@ -282,6 +281,7 @@ impl Rig {
     }
 
     fn tick(&mut self, now: i64) -> Tick {
+        self.clock.set(at(now));
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,

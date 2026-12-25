@@ -425,52 +425,39 @@ fn a_tick_that_asked_the_store_for_a_compaction_is_not_idle() {
     );
 }
 
-/// Simulator seed 0x4bb59f6e2f3cf022: a small merge whose output was all sent, create-only, and
-/// waits for its last part when the store refuses create-only writes. The next slice aborts the
-/// output, reads the inputs again, begins it as a replace and sends the same bytes: that tick
-/// asked the store for reads, a begin and a part, and is not idle (docs/decisions/D479.md).
+/// A merge part-way create-only when an upload is refused goes on, and the store refuses its
+/// output too once it is whole: maintenance says so, nothing is published, and the merge runs again
+/// as a replace once its level's wait is over (`docs/decisions/D769.md`).
 #[test]
-fn a_merge_begun_again_as_a_replace_that_sends_what_it_sent_is_not_idle() {
-    let mut rig = Rig::new();
-    let mut actor = Actor::new(cfg());
-    rig.settle(&mut actor, T0);
-    rig.follow(&mut actor, T0, 20);
-    let pages: Vec<_> = (1..=3).map(|n| (pg(n), noise(n))).collect();
-    rig.wal.append_tx(&pages, nz(3));
-    rig.settle(&mut actor, T0 + 1);
+fn a_merge_part_way_when_an_upload_is_refused_is_refused_too_and_runs_again_as_a_replace() {
+    let (mut rig, mut actor) = before_a_long_compaction();
     let now = T0 + 60_000;
-    // The first output is sent whole and its last part is in the way.
-    for _ in 0..100 {
-        rig.remote
-            .flights
-            .lock()
-            .unwrap()
-            .extend([Flight::Idle, Flight::Full, Flight::Full]);
-        rig.tick(&mut actor, now);
-        rig.remote.flights.lock().unwrap().clear();
-        if compacting(&actor) && actor.awaits_parts() {
+    part_way(&mut rig, &mut actor, now);
+    rig.remote.inner.refuse_create_only();
+    actor.kept.create_only.upload_refused(ts(now));
+    let mut refused = false;
+    for _ in 0..2_000 {
+        let tick = rig.tick(&mut actor, now);
+        refused = matches!(
+            event(&tick),
+            Some(Event::Degraded {
+                task: Task::Maintenance,
+                cause: DegradedCause::ConditionalWritesUnsupported,
+                ..
+            })
+        );
+        if refused {
             break;
         }
     }
-    assert!(compacting(&actor) && actor.awaits_parts());
-    let (calls, sent) = (store_calls(&rig), handed(&actor));
-    assert!(sent > Some(0), "the refused output sent its bytes");
-    actor.kept.create_only.upload_refused(ts(now));
-    // The parts are answered, so the output begins again, and its last part is in the way again.
-    rig.remote.flights.lock().unwrap().extend([
-        Flight::Idle,
-        Flight::Idle,
-        Flight::Full,
-        Flight::Full,
-        Flight::Full,
-    ]);
-    let tick = rig.tick(&mut actor, now);
-    assert!(compacting(&actor), "{tick:?}");
-    assert!(store_calls(&rig) > calls, "{tick:?}");
-    // The output sent again what the refused one had sent: the counts are equal, which is
-    // what once made the tick read as one that handed nothing over.
-    assert_eq!(handed(&actor), sent, "{tick:?}");
-    assert_ne!(event(&tick), Some(&Event::Idle), "{tick:?}");
+    assert!(refused, "the output begun create-only was not refused");
+    assert!(actor.engine.sliced.is_none());
+    assert_eq!(newest(&rig, Level::ONE), None);
+    assert!(
+        until_compacted(&mut rig, &mut actor, now + 120_000, 2_000).is_some(),
+        "the refused merge never ran again"
+    );
+    assert_eq!(restored_page(&rig, 3), noise(3));
 }
 
 /// An engine whose replica holds its first snapshot and a level-0 file of exactly one read

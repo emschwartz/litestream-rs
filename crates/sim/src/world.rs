@@ -675,12 +675,18 @@ impl World {
         let (remote, staging) = (self.remote_recorder.clone(), self.staging_recorder.clone());
         let (clock, time) = (Arc::clone(&self.sim_clock), Arc::clone(&self.in_tick_time));
         let created_at = Box::new(move || {
-            let now = lsr_core::Clock::now(clock.as_ref());
+            let now = lsr_core::Clock::wall(clock.as_ref());
             *time.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
             (remote.len(), staging.len())
         });
         self.sqlite
             .arm_commit_in_tick(pages, db_size, site, created_at);
+    }
+
+    /// Whether the app committed inside the last tick, until [`World::take_commit_in_tick`].
+    #[must_use]
+    pub const fn committed_in_tick(&self) -> bool {
+        self.in_tick.is_some()
     }
 
     /// The app's commit inside the last tick, once: see [`World::arm_commit_in_tick`].

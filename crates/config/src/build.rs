@@ -520,7 +520,9 @@ fn logging(fields: Option<&Fields>, env: &dyn Env, walk: &mut Walk) -> Logging {
     }
 }
 
-fn parse_level(value: &str) -> Option<LogLevel> {
+/// Go's level names, any case.
+#[must_use]
+pub fn parse_level(value: &str) -> Option<LogLevel> {
     match value.to_ascii_uppercase().as_str() {
         "TRACE" => Some(LogLevel::Trace),
         "DEBUG" => Some(LogLevel::Debug),

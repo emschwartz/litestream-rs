@@ -18,10 +18,19 @@ pub trait Clock: Send + Sync {
     /// monotonic clock, so a step of the wall clock does not reach a timer.
     fn now(&self) -> Timestamp;
 
-    /// The wall clock, for the stamps of files the engine writes. A clock with one timeline
-    /// (a test's, the simulator's) has no other to give.
+    /// The wall clock, for the stamps of files the engine writes and for what is compared with
+    /// them: compaction and snapshot windows, retention ages. A clock with one timeline has no
+    /// other to give.
     fn wall(&self) -> Timestamp {
         self.now()
+    }
+
+    /// How far [`Self::wall`] reads ahead of [`Self::now`], in milliseconds (below zero: behind).
+    /// The wall clock is read first, so it is never taken as further ahead than it is. An override
+    /// must answer `wall() - now()` as read in that order: never more, or a window opens early.
+    fn wall_ahead(&self) -> i64 {
+        let wall = self.wall().unix_millis();
+        wall.saturating_sub(self.now().unix_millis())
     }
 }
 
@@ -52,10 +61,13 @@ mod fakes {
 
     use super::{Clock, Entropy, Sleeper};
 
-    /// A clock that moves only when told to.
+    /// A clock that moves only when told to. Its wall clock reads the same until
+    /// [`Self::step_wall`] parts the two.
     #[derive(Debug)]
     pub struct FakeClock {
         millis: AtomicI64,
+        /// How far the wall clock reads ahead of `millis` (below zero: behind).
+        wall_ahead: AtomicI64,
     }
 
     impl FakeClock {
@@ -64,6 +76,7 @@ mod fakes {
         pub fn new(start: Timestamp) -> Self {
             Self {
                 millis: AtomicI64::new(start.unix_millis()),
+                wall_ahead: AtomicI64::new(0),
             }
         }
 
@@ -80,11 +93,25 @@ mod fakes {
         pub fn set(&self, to: Timestamp) {
             self.millis.store(to.unix_millis(), Ordering::Relaxed);
         }
+
+        /// Moves the wall clock alone by `millis`, for good: forward as a suspend leaves it (the
+        /// machine slept and the timers' clock did not run), either way as a correction does.
+        pub fn step_wall(&self, millis: i64) {
+            self.wall_ahead
+                .update(Ordering::Relaxed, Ordering::Relaxed, |ahead| {
+                    ahead.saturating_add(millis)
+                });
+        }
     }
 
     impl Clock for FakeClock {
         fn now(&self) -> Timestamp {
             Timestamp::from_unix_millis(self.millis.load(Ordering::Relaxed))
+        }
+
+        fn wall(&self) -> Timestamp {
+            let ahead = self.wall_ahead.load(Ordering::Relaxed);
+            Timestamp::from_unix_millis(self.now().unix_millis().saturating_add(ahead))
         }
     }
 
@@ -181,6 +208,50 @@ mod fakes {
             assert_eq!(clock.now().unix_millis(), 15);
             clock.set(Timestamp::from_unix_millis(-3));
             assert_eq!(clock.now().unix_millis(), -3);
+        }
+
+        #[test]
+        fn a_wall_step_moves_the_wall_clock_alone() {
+            let clock = FakeClock::new(Timestamp::from_unix_millis(10));
+            assert_eq!(clock.wall(), clock.now());
+            clock.step_wall(100);
+            clock.step_wall(-30);
+            clock.advance(Duration::from_millis(5));
+            assert_eq!(clock.now().unix_millis(), 15);
+            assert_eq!(clock.wall().unix_millis(), 85);
+            assert_eq!(clock.wall_ahead(), 70);
+        }
+
+        /// Two clocks 100 ms apart on which every reading takes a millisecond, and the readings
+        /// made of them.
+        #[derive(Default)]
+        struct Slow(Mutex<Vec<&'static str>>);
+
+        impl Slow {
+            fn read(&self, which: &'static str) -> i64 {
+                let mut readings = self.0.lock().unwrap();
+                readings.push(which);
+                i64::try_from(readings.len()).unwrap()
+            }
+        }
+
+        impl Clock for Slow {
+            fn now(&self) -> Timestamp {
+                Timestamp::from_unix_millis(self.read("now"))
+            }
+
+            fn wall(&self) -> Timestamp {
+                Timestamp::from_unix_millis(self.read("wall").saturating_add(100))
+            }
+        }
+
+        /// The time between the two readings makes the distance smaller, never larger, so a window
+        /// is not taken as open before the wall clock says so.
+        #[test]
+        fn the_wall_clock_is_read_first() {
+            let clock = Slow::default();
+            assert_eq!(clock.wall_ahead(), 99);
+            assert_eq!(*clock.0.lock().unwrap(), ["wall", "now"]);
         }
 
         #[test]

@@ -20,7 +20,7 @@
 //! ([`FileInfo::listed_at`]: the header created-at time where the listing carries it, else the
 //! listed last-modified time, as Go ages files; `docs/decisions/D605.md`), and are
 //! measured from the anchor, computed afresh on every call. The anchor is
-//! `min(now, newest listed time among the last file of each non-empty level and
+//! `min(wall clock now, newest listed time among the last file of each non-empty level and
 //! every snapshot start)`. On a writer's listing a file's time rises with its range, so the anchor
 //! equals the newest time anywhere; on any listing it is never above it, and a lower
 //! anchor only keeps more. A clock that jumps ahead deletes nothing the
@@ -99,7 +99,7 @@ use std::time::Duration;
 
 use lsr_ltx::{Timestamp, Txid};
 
-use super::{DeleteJob, L0Retention, MAX_DELETE, MaintainState, Maintenance, RetentionHold};
+use super::{DeleteJob, L0Retention, MAX_DELETE, MaintainState, Maintenance, RetentionHold, Wall};
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level, NonZeroCreatedAt};
 use crate::plan::{KeyTarget, PlanOutcome, plan, plan_without};
@@ -162,12 +162,12 @@ pub(super) fn retention(
     let Some(newest_created_at) = newest_created_at else {
         return Retention::Wait { until: None };
     };
-    let anchor = now.min(newest_created_at);
+    let anchor = state.wall(now).0.min(newest_created_at);
     let found = match candidates(inventory, anchor, newest_created_at, config) {
         Ok(found) => found,
         Err(hold) => return Retention::Held(hold),
     };
-    let until = found.wake;
+    let until = found.wake.map(|at| state.wake(Wall(at)));
     if found.keys.is_empty() {
         return Retention::Wait { until };
     }
@@ -633,7 +633,7 @@ pub(super) fn short_level_zero(
     let Some(newest_created_at) = newest else {
         return nothing;
     };
-    let anchor = now.min(newest_created_at);
+    let anchor = state.wall(now).0.min(newest_created_at);
     // One run per level: `merged_ranges` folds each run in one ascending pass.
     let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
         .iter()
@@ -673,7 +673,7 @@ pub(super) fn short_level_zero(
         if after(created, anchor, age) {
             let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
             if by_keys {
-                wake = aged;
+                wake = aged.map(|at| state.wake(Wall(at)));
             }
             settled_min = info.key.range().min();
             break;

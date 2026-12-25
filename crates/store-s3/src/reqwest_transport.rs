@@ -680,6 +680,14 @@ mod tests {
         std::num::NonZeroU64::new(524_288).expect("nonzero")
     }
 
+    /// 64 KiB a second: the floor for a test whose peer keeps moving on the real clock, so that
+    /// the cap that scales with the body sits far from the peer's pacing. At the half-MiB floor
+    /// it is a few seconds away, and a slow timer on a loaded macOS runner has pushed a paced
+    /// download past it.
+    fn floor_far_from_the_pacing() -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(64 * 1024).expect("nonzero")
+    }
+
     fn upload(url: &str, len: usize) -> HttpRequest {
         HttpRequest::with_body(
             Method::Put,
@@ -689,20 +697,21 @@ mod tests {
         )
     }
 
-    /// The server reads 4 MiB at about 1 MiB a second, so the request takes about 4 s on a
-    /// 3 s stall bound (the socket buffers hold some of it, a second's worth at most): it never
-    /// stalls, and it is not cut for taking longer than the bound.
+    /// The server reads the first 4 MiB at about 1 MiB a second (4 s, never less: a sleep does
+    /// not return early) on a 3 s stall bound, then the last 4 MiB, more than the socket buffers
+    /// hold, without a pause: the request never stalls, and it is not cut for taking longer than
+    /// the bound. The cap is 3 s plus 128 s, far from the pacing.
     #[test]
     fn an_upload_that_keeps_moving_outlives_the_stall_bound() {
         use crate::transport::slow_servers::serve_paced_reader;
-        let (url, served) = serve_paced_reader(4 * MIB, Duration::from_millis(62));
+        let (url, served) = serve_paced_reader(8 * MIB, 4 * MIB, Duration::from_millis(62));
         let transport = ReqwestTransport::new(Duration::from_secs(3))
             .expect("transport")
-            .with_floor(floor());
+            .with_floor(floor_far_from_the_pacing());
         let response =
-            send(&transport, upload(&url, 4 * MIB)).expect("an upload that moves is not a timeout");
+            send(&transport, upload(&url, 8 * MIB)).expect("an upload that moves is not a timeout");
         assert_eq!(response.status(), 200);
-        assert_eq!(served.join().expect("server"), 4 * MIB);
+        assert_eq!(served.join().expect("server"), 8 * MIB);
     }
 
     /// A server that never reads fails the write at the stall bound, not at the cap the body's
@@ -771,7 +780,7 @@ mod tests {
             }
         }
         let (url, served) =
-            crate::transport::slow_servers::serve_paced_reader(20, Duration::from_millis(1));
+            crate::transport::slow_servers::serve_paced_reader(20, 20, Duration::from_millis(1));
         let request = HttpRequest::with_body(
             Method::Put,
             Url::parse(&url).expect("url"),
@@ -804,16 +813,15 @@ mod tests {
 
     /// A download that keeps moving is not cut for taking longer than the stall bound: 1 MiB comes
     /// in 16 KiB pieces 31 ms apart (about 2 s, never less, a sleep does not return early) on a
-    /// 1 s bound. The floor is 64 KiB a second so that the whole-request cap (1 s plus 16 s) sits
-    /// far from the pacing: at the shared half-MiB floor the cap was 3 s, and a slow timer on a
-    /// loaded macOS runner pushed the 2 s of sleeps past it.
+    /// 1 s bound. At 64 KiB a second the whole-request cap is 1 s plus 16 s; at the shared
+    /// half-MiB floor it was 3 s.
     #[test]
     fn a_download_that_keeps_moving_outlives_the_stall_bound() {
         use crate::transport::slow_servers::serve_paced_writer;
         let url = serve_paced_writer(MIB, 16 * 1024, Duration::from_millis(31));
         let transport = ReqwestTransport::new(Duration::from_secs(1))
             .expect("transport")
-            .with_floor(std::num::NonZeroU64::new(64 * 1024).expect("nonzero"));
+            .with_floor(floor_far_from_the_pacing());
         let response = send(&transport, request(Method::Get, &url))
             .expect("a download that moves is not a timeout");
         assert_eq!(response.body().len(), MIB);

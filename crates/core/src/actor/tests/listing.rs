@@ -278,8 +278,8 @@ const STEADY: Hour = Hour {
 };
 
 /// Runs the hour a minute at a time, stopping as soon as a bound is passed: a replica that
-/// lists everything at every pass would otherwise take minutes to prove it.
-fn an_hour_stays_within_the_bounds(hour: &Hour) {
+/// lists everything at every pass would otherwise take minutes to prove it. The hour's ticks.
+fn an_hour_stays_within_the_bounds(hour: &Hour) -> Vec<Seen> {
     let (mut rig, mut actor, mut now) = long_history(hour.files, (hour.maintenance)(hour.days));
     if hour.stuck_level_zero {
         let range = TxidRange::new(Txid::new(3).unwrap(), Txid::new(3).unwrap()).unwrap();
@@ -295,6 +295,7 @@ fn an_hour_stays_within_the_bounds(hour: &Hour) {
     }
     let (lists, entries) = (rig.remote.lists(), rig.remote.listed());
     let files = hour.files;
+    let mut all = Vec::new();
     for minute in 0..60 {
         let seen = write_when(&mut rig, &mut actor, now + 1000, 60, |s| {
             (hour.writes)(minute * 60 + s)
@@ -313,7 +314,20 @@ fn an_hour_stays_within_the_bounds(hour: &Hour) {
             hour.requests,
             hour.entries
         );
+        all.extend(seen);
     }
+    all
+}
+
+/// Fails unless the ticks made exactly `expected` LIST requests, and says where they came from.
+fn assert_lists(seen: &[Seen], expected: u32) {
+    let lists: u32 = seen.iter().map(|s| s.lists).sum();
+    assert_eq!(
+        lists,
+        expected,
+        "LIST requests, by cause: {:#?}",
+        by_cause(seen)
+    );
 }
 
 /// Issue 324: with a week of retention, 20,000 level-1 files, every check listed
@@ -659,17 +673,77 @@ fn an_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests(
 
 /// A minute of writes, then an idle hour, with a level-0 file that stays. While nothing is
 /// written, no level-0 file can age out: ages are measured from the newest file's created-at
-/// time, and the files of the last five minutes stay young until the next write. The check still
-/// books the next one at each interval, as Go's does (`docs/decisions/D614.md`): a listing of
-/// level 0 and a level-1 tail every two minutes, and the whole listings between.
+/// time, and the files of the last five minutes stay young until the next write. Each check
+/// still books the next one two minutes later (`docs/decisions/D614.md`), until a whole listing
+/// finds nothing to do; the next compaction window starts the checks again.
+///
+/// The 84 is measured, and a replay of the rules of `maintain/short.rs` agrees: 8 for the
+/// minute's four level-1 compactions and its first level-2 one, 2 more for the level-2 one of
+/// the last files, 2 for each of 23 level-0 checks, and 4 whole listings of 7 (level 1 takes
+/// three pages). The fourth level-1 compaction holds one file. The last commit lands as the
+/// window at 60 s opens, and after [`state::FAIR_SHARE`] uploads with no listing between,
+/// maintenance goes ahead of the upload: it lists level 0 without that file, which then waits
+/// for the window at 90 s and costs one more listing of level 0.
+///
+/// Go v0.5.21 makes about 24 in the same hour, read from its code and not measured: 2 for each
+/// of three level-1 compactions (the sources, then a forced level-0 sweep, `db.go:3682-3683`),
+/// 1 each for levels 2 and 3, about 5 sweeps while the minute's files age out, and one every
+/// five minutes after that (`db.go:3778-3806`).
 #[test]
 fn an_idle_hour_with_a_level_zero_file_that_stays_lists_a_bounded_number_of_requests() {
-    an_hour_stays_within_the_bounds(&Hour {
+    let seen = an_hour_stays_within_the_bounds(&Hour {
         writes: |s| s < 60,
         stuck_level_zero: true,
         requests: 92,
         ..STEADY
     });
+    assert_lists(&seen, 84);
+}
+
+/// A database that stays idle costs no request: once every window its last write left open has
+/// been used, the snapshot's at midnight the last of them, a whole listing that finds nothing to
+/// do books no other, and the engine waits for the WAL alone.
+///
+/// Go v0.5.21 makes about 12 in every idle hour, read from its code and not measured: its
+/// level-0 sweep lists every five minutes for as long as it runs (`db.go:3778-3806`, the LIST
+/// at `:3826`), and its compaction monitors compare cached files (`store.go:906`, `:939`).
+#[test]
+fn a_database_that_stays_idle_is_never_listed() {
+    let (mut rig, mut actor) = caught_up();
+    write_every_second(&mut rig, &mut actor, T0 + 1000, 60);
+    let settled = rig.follow(&mut actor, T0 + 61_000, 1_000);
+    assert_eq!(
+        next_of(settled.last().unwrap()),
+        Some(Next::OnWalChange),
+        "the engine still books a wake"
+    );
+    let snapshots = Rig::files(&rig.remote, Level::SNAPSHOT).len();
+    assert_eq!(snapshots, 2, "the first start's and midnight's");
+    let quiet = rig.reached + 1000;
+    let seen = write_when(&mut rig, &mut actor, quiet, 3600, |_| false);
+    assert_lists(&seen, 0);
+}
+
+/// One commit every ten minutes, the second such hour. A whole listing that finds nothing to do
+/// ends the level-0 checks, at most 15 minutes after the one before it, and the next commit
+/// starts them again, so they run for most of the hour.
+///
+/// The 97 is measured, and the same replay predicted it: 26 for the level-1 and level-2
+/// compactions of six commits, 3 for the level-3 one, 2 for each of 24 level-0 checks, and 4
+/// whole listings of 5.
+///
+/// Go v0.5.21 makes about 31 in the same hour, read from its code and not measured: for each
+/// commit 1 for level 1, 1 for the sweep it forces (`db.go:3682-3683`), 1 for level 2, and 2
+/// sweeps five minutes apart (`db.go:3778-3806`), and 1 for level 3.
+#[test]
+fn an_hour_with_a_commit_every_ten_minutes_lists_a_known_number_of_requests() {
+    let (mut rig, mut actor) = caught_up();
+    let every_ten_minutes = |s: i64| s % 600 == 0;
+    let first = T0 + 1000;
+    write_when(&mut rig, &mut actor, first, 3600, every_ten_minutes);
+    let second = first + 3_600_000;
+    let seen = write_when(&mut rig, &mut actor, second, 3600, every_ten_minutes);
+    assert_lists(&seen, 97);
 }
 
 /// Changing the retention mode forces a whole listing: what was remembered was decided under

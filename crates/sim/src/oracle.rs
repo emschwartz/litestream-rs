@@ -1048,27 +1048,30 @@ pub(crate) fn sent_twice_of(
                 .max_by_key(|(commit, _)| *commit)
                 .and_then(|(_, digest)| recorder.body(key, digest));
             // Every level-9 snapshot the bucket ever took, whatever retention deleted since, but for
-            // one a bucket rollback took: once one ends at or past the key, a restore that far has
-            // had a chain that skips the key.
+            // one a bucket rollback took: once one ends at or past the key, a restore that far and
+            // able to use it has had a chain that skips the key.
             let id = key.range().max();
-            let snapshot = events
+            let snapshots = events
                 .iter()
                 .enumerate()
                 .filter_map(|(at, event)| match event {
-                    RecorderEvent::Put { key, .. }
-                        if key.level().is_snapshot() && at >= recorder.held_since(key) =>
-                    {
-                        Some(key.range().max())
+                    RecorderEvent::Put {
+                        key, created_at, ..
+                    } if key.level().is_snapshot() && at >= recorder.held_since(key) => {
+                        Some(Snapshot {
+                            end: key.range().max(),
+                            created: *created_at,
+                        })
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 })
-                .filter(|end| *end >= id)
-                .min();
+                .filter(|snapshot| snapshot.end >= id)
+                .collect();
             out.push(SentTwice {
                 key: *key,
                 contents,
                 newer,
-                snapshot,
+                snapshots,
             });
         }
     }
@@ -1089,10 +1092,9 @@ pub struct SentTwice {
     /// The bytes of the content that names the newest commit, the one later files were built
     /// on, when the recorder kept them.
     pub newer: Option<std::sync::Arc<Vec<u8>>>,
-    /// The end of the first level-9 snapshot the bucket took that ends at or past the key, as
-    /// the recorder saw it put: kept after retention deletes it, so the window it closed never
-    /// opens again.
-    pub snapshot: Option<Txid>,
+    /// The level-9 snapshots the bucket took that end at or past the key, as the recorder saw
+    /// them put: kept after retention deletes them, so a window one closed never opens again.
+    pub snapshots: Vec<Snapshot>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when
@@ -1326,7 +1328,7 @@ mod as_of;
 mod levels;
 pub mod lost_restore_points;
 mod paths;
-pub use paths::OlderHeld;
+pub use paths::{OlderHeld, Snapshot};
 pub(crate) use paths::{WithNewer, older_held, out_of_line, restored_with, with_newer};
 mod reread;
 mod retention;

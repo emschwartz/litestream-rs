@@ -234,7 +234,6 @@ pub fn rig_actor_config() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance,
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: secs(30),
     }
 }
 

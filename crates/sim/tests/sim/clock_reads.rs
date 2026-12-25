@@ -267,6 +267,10 @@ fn a_clock_set_back_deletes_no_level_zero_file_before_its_window() {
 fn a_file_that_lands_after_the_clock_was_set_back_is_aged_from_its_landing() {
     let mut ops = vec![FOUR_PAGES];
     ops.extend(ticks(24));
+    // The first file's merge is then older than the step back, so its window has passed on the
+    // clock set back too, and the second file's merge does not wait for it.
+    ops.push(Op::ClockJump(60_000));
+    ops.extend(ticks(3));
     ops.push(FOUR_PAGES);
     ops.extend(ticks(3));
     ops.push(Op::ClockJump(-50_000));

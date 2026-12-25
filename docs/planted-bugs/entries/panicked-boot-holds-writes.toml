@@ -1,0 +1,7 @@
+# A panicked boot attempt counts toward nothing, so a bug that panics every first boot holds
+# the application's writes under hold-start for as long as it lasts.
+name = "panicked-boot-holds-writes"
+fix = "claude/panic-holds-writes"
+package = "lsr-replica"
+test_bin = "replica"
+tests = ["a_boot_that_keeps_panicking_releases_held_writes_at_the_bound"]

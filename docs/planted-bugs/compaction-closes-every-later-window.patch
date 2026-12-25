@@ -5,7 +5,7 @@ index 1c22685ab..29b5563a4 100644
 @@ -207,7 +207,7 @@ impl MaintainState {
      /// the host's dates a snapshot before its window (`docs/decisions/D760.md`).
      #[must_use]
-     pub(crate) fn drained_since(&self, level: Level, start: Timestamp) -> bool {
+     pub(crate) fn drained_since(&self, level: Level, start: Wall) -> bool {
 -        self.drained.get(&level).is_some_and(|at| *at >= start)
 +        self.drained.get(&level).is_some_and(|at| *at >= start || true)
      }

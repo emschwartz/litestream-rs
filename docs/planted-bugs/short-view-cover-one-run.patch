@@ -5,7 +5,7 @@ index 301ac71dd..bf2882cef 100644
 @@ -663,12 +663,12 @@ pub(super) fn short_level_zero(
          return nothing;
      };
-     let anchor = now.min(newest_created_at);
+     let anchor = state.wall(now).0.min(newest_created_at);
 -    // One run per level: `merged_ranges` folds each run in one ascending pass.
 -    let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
 +    let listed_files: Vec<FileInfo> = Level::COMPACTION
