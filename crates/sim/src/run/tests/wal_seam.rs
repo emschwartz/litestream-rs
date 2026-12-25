@@ -288,7 +288,7 @@ fn maintenance(r: &Runner) -> Option<lsr_core::Degraded> {
 fn level_one_newest(r: &Runner) -> Option<u64> {
     crate::oracle::replica_files(&r.w.remote_raw)
         .iter()
-        .filter(|f| f.key.level() == Level::ONE)
+        .filter(|f| Some(f.key.level()) == Level::new(1))
         .map(|f| f.key.range().max().get())
         .max()
 }
