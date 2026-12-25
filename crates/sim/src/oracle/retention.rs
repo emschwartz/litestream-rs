@@ -32,14 +32,10 @@
 //! engine's own, earlier anchor would. A snapshot that left some other way only raises what
 //! this allows.
 //!
-//! One snapshot counts though it is gone: when a late delete took a sound copy, a request sent
-//! while the copy stood is judged with it ([`SentUnder`], `docs/decisions/D784.md`). The files the
-//! copy did not free then are refused as ever.
-//!
 //! The engine also deletes a file it put and could not trust (the store
 //! reported the commit failed or the bytes wrong); such keys are passed in and exempt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lsr_core::FileKey;
@@ -86,19 +82,6 @@ pub struct PutOver {
     pub at: Timestamp,
 }
 
-/// A key that a request landing late took, sent while a sound snapshot stood above it that another
-/// late delete has taken since (`docs/decisions/D784.md`). `World::late_delete_took` alone decides
-/// which keys these are, for the restores and for the deletes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SentUnder {
-    /// Where the delete of the key stands in the replica recorder's events.
-    pub place: usize,
-    /// The key.
-    pub key: FileKey,
-    /// The copy that stood when the request was sent.
-    pub copy: FileKey,
-}
-
 /// How many deleted keys were judged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeletesJudged {
@@ -111,8 +94,8 @@ pub struct DeletesJudged {
 /// The snapshots the replica took.
 #[derive(Default)]
 struct Snapshots {
-    /// Where each ever taken ends, with the earliest listed time of its last put.
-    taken: BTreeMap<Txid, Timestamp>,
+    /// Where each ever taken ends.
+    ends: BTreeSet<Txid>,
     /// The earliest listed time of each not deleted since: the engine ages a snapshot by its
     /// listed time.
     held: BTreeMap<Txid, Timestamp>,
@@ -122,38 +105,16 @@ impl Snapshots {
     /// The last transaction that only restores no longer promised read, if any: the end of
     /// the last snapshot before the oldest kept one.
     fn unpromised_upto(&self, kept_after: Timestamp) -> Option<Txid> {
-        self.unpromised_with(&self.held, kept_after)
-    }
-
-    /// [`Self::unpromised_upto`] as if `copy` were still held.
-    fn unpromised_under(&self, copy: &FileKey, kept_after: Timestamp) -> Option<Txid> {
-        let mut held = self.held.clone();
-        let end = copy.range().max();
-        if copy.level().is_snapshot()
-            && let Some(listed) = self.taken.get(&end)
-        {
-            held.insert(end, *listed);
-        }
-        self.unpromised_with(&held, kept_after)
-    }
-
-    fn unpromised_with(
-        &self,
-        held: &BTreeMap<Txid, Timestamp>,
-        kept_after: Timestamp,
-    ) -> Option<Txid> {
         // `held` is each snapshot's listed whole second, as the delete judge ages it.
-        let in_window = held.iter().find(|(_, listed)| **listed > kept_after);
-        let (kept, _) = in_window.or_else(|| held.last_key_value())?;
-        let (end, _) = self.taken.range(..*kept).next_back()?;
-        Some(*end)
+        let in_window = self.held.iter().find(|(_, listed)| **listed > kept_after);
+        let (kept, _) = in_window.or_else(|| self.held.last_key_value())?;
+        self.ends.range(..*kept).next_back().copied()
     }
 }
 
 /// Judges every delete the replica took. `over` is each put another hand made, in order: an
 /// engine file put over is aged by the earlier of the two puts, since the delete may have been
-/// planned from a listing on either side of the second. `under` is each key a late request took that
-/// is judged with the snapshot that stood when it was sent.
+/// planned from a listing on either side of the second.
 ///
 /// # Errors
 /// [`Violation::RetentionTooEager`] for the first key deleted inside its
@@ -165,7 +126,6 @@ pub fn deletes(
     windows: Windows,
     exempt: &[FileKey],
     over: &[PutOver],
-    under: &[SentUnder],
 ) -> Result<DeletesJudged, Violation> {
     // Each file's created-at time, and the earliest time a listing can give it.
     let mut created: BTreeMap<FileKey, (Timestamp, Timestamp)> = BTreeMap::new();
@@ -189,21 +149,13 @@ pub fn deletes(
                 let listed = listed_floor(created_at, begun, at);
                 created.insert(key, (created_at, listed));
                 if key.level().is_snapshot() {
-                    snapshots.taken.insert(key.range().max(), listed);
+                    snapshots.ends.insert(key.range().max());
                     snapshots.held.insert(key.range().max(), listed);
                 }
             }
             RecorderEvent::Delete { keys, high, .. } => {
                 // One request deletes its keys in any order: judged by the snapshots before it.
-                let snapshots_after = before(high, windows.snapshots);
-                let unpromised = snapshots.unpromised_upto(snapshots_after);
-                let under: BTreeMap<FileKey, Option<Txid>> = (under.iter())
-                    .filter(|one| one.place == place)
-                    .map(|one| {
-                        let upto = snapshots.unpromised_under(&one.copy, snapshots_after);
-                        (one.key, upto)
-                    })
-                    .collect();
+                let unpromised = snapshots.unpromised_upto(before(high, windows.snapshots));
                 for key in keys {
                     if key.level().is_snapshot() {
                         snapshots.held.remove(&key.range().max());
@@ -215,12 +167,11 @@ pub fn deletes(
                         continue;
                     }
                     let kept_after = if key.level().is_snapshot() {
-                        Some(snapshots_after)
+                        Some(before(high, windows.snapshots))
                     } else if key.level().get() == 0 {
                         windows.level_zero.map(|window| before(high, window))
                     } else {
                         judged.compacted = judged.compacted.saturating_add(1);
-                        let unpromised = under.get(&key).copied().unwrap_or(unpromised);
                         if unpromised.is_none_or(|upto| key.range().max() > upto) {
                             return Err(Violation::RetentionCutsRestores {
                                 key,
