@@ -508,12 +508,6 @@ impl Stamp {
         }
     }
 
-    /// What the time dates.
-    #[must_use]
-    pub const fn dating(self) -> Dating {
-        self.dating
-    }
-
     /// Whether the file was recorded as created strictly before `instant`:
     /// `AsOf` eligibility, the comparison Go makes. Sound for every dating,
     /// since no time precedes the commit it bounds; an unset time counts as

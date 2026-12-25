@@ -530,7 +530,6 @@ fn daemon_exit(error: &lsr_sidecar::SidecarError) -> Exit {
         SidecarError::Config(_) if error.is_missing_config() => Exit::Environment,
         SidecarError::Config(_)
         | SidecarError::Map(_)
-        | SidecarError::NotBuilt { .. }
         | SidecarError::Exec(_)
         | SidecarError::Addr(_) => Exit::Refused,
         SidecarError::Stdin(_) | SidecarError::Signals(_) => Exit::Environment,

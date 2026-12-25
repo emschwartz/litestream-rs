@@ -505,7 +505,7 @@ impl Worker {
                 return Turn::Done(StopOutcome::DeadlineReached(self.counted_high()));
             }
             if rebuilt.until > now {
-                return self.park_until(Some(rebuilt.until), false);
+                return self.wait_to_rebuild(rebuilt.until, now);
             }
         }
         if let Some(scheduled) = self.scheduled.as_mut() {
@@ -750,10 +750,6 @@ impl Worker {
         }
     }
 
-    const fn app_ran_total(&self) -> u64 {
-        self.actor.app_checkpoints_ran()
-    }
-
     const fn app_total(&self) -> AppCheckpoints {
         self.actor.app_checkpoints()
     }
@@ -805,9 +801,22 @@ impl Worker {
         self.emit(&Event::Panicked);
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
+        self.actor.note_boot_panicked(now);
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
         self.end_one_try(now);
         self.observe(now);
+        self.wait_to_rebuild(until, now)
+    }
+
+    /// The wait before a rebuild. No engine ticks in it, so it wakes at the bound on a failing
+    /// boot too, where held writes are let go (`docs/decisions/D775.md`).
+    fn wait_to_rebuild(&mut self, until: Timestamp, now: Timestamp) -> Turn {
+        let judged = self.actor.boot_judged();
+        let left = self.actor.judge_waiting_boot(now);
+        if !judged && self.actor.boot_judged() {
+            self.observe(now);
+        }
+        let until = left.map_or(until, |left| until.min(later(now, left)));
         self.park_until(Some(until), false)
     }
 
@@ -855,7 +864,7 @@ impl Worker {
             self.emit(&Event::Engine(event));
         }
         self.observe(now);
-        self.park_until(Some(until), false)
+        self.wait_to_rebuild(until, now)
     }
 
     fn observe(&mut self, now: Timestamp) {
@@ -892,7 +901,6 @@ impl Worker {
         let final_snapshot = self.actor.final_snapshot();
         let read_lock_violations = self.actor.read_lock_violations();
         let scratch_sweeps_denied = u64::from(self.actor.scratch_sweep_denied());
-        let ran = self.app_ran_total();
         let app = self.app_total();
         let verification = self
             .scheduled
@@ -920,7 +928,6 @@ impl Worker {
             health.wal_bytes = wal_bytes;
             health.db_bytes = db_bytes;
             health.resnapshot = resnapshot;
-            health.app_checkpoints_ran = ran;
             health.app_checkpoints = app;
             health.wal_synced_offset = wal_synced_offset;
             health.counters = Counters {

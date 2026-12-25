@@ -5,7 +5,7 @@ use crate::actor::{FinalSnapshot, FinalSnapshotFailure};
 
 fn drain_with_snapshot(rig: &mut Rig, actor: &mut Actor, at: i64) -> Vec<Tick> {
     actor.request_final_snapshot();
-    actor.begin_shutdown(actor.shutdown_deadline(ts(at)));
+    actor.begin_shutdown(drain_deadline(ts(at)));
     rig.follow(actor, at, 40)
 }
 
@@ -63,7 +63,7 @@ fn the_snapshot_follows_the_last_upload_and_ends_the_drain() {
 fn a_plain_drain_writes_no_snapshot() {
     let (mut rig, mut actor) = caught_up();
     rig.commit(2);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let before = snapshots(&rig);
     rig.follow(&mut actor, T0 + 10, 40);
     assert_eq!(snapshots(&rig), before);
@@ -160,7 +160,7 @@ fn the_request_survives_a_rebuild() {
     let mut rebuilt = actor.rebuilt();
     assert_eq!(rebuilt.final_snapshot(), FinalSnapshot::Asked { tries: 0 });
     rig.settle(&mut rebuilt, T0 + 10);
-    rebuilt.begin_shutdown(rebuilt.shutdown_deadline(ts(T0 + 10)));
+    rebuilt.begin_shutdown(drain_deadline(ts(T0 + 10)));
     rig.follow(&mut rebuilt, T0 + 10, 40);
     assert!(matches!(
         rebuilt.final_snapshot(),

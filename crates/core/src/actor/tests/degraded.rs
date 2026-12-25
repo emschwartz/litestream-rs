@@ -566,7 +566,7 @@ fn a_drain_whose_boot_stays_degraded_ends_at_its_deadline() {
     let (mut rig, _) = caught_up();
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert!(seen.iter().any(|t| degraded(t).is_some()), "{seen:?}");
     assert!(
@@ -734,7 +734,7 @@ fn a_rebuilt_actor_keeps_what_was_asked_and_reported_and_boots_again() {
         fresh.pending_snapshot(),
         Some(SnapshotCause::OperatorRequested)
     );
-    assert_eq!(fresh.app_checkpoints_ran(), actor.app_checkpoints_ran());
+    assert_eq!(fresh.app_checkpoints().ran(), actor.app_checkpoints().ran());
 
     let seen = rig.follow(&mut fresh, T0 + 20, 50);
     assert!(fresh.booted(), "{seen:?}");

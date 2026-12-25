@@ -25,8 +25,8 @@
 //!    newest staged file.
 //! 4. Maintenance. Its first listing after a
 //!    boot is read back first: the newest file of each level must verify.
-//!    Every listing must also show what this process watched since the last
-//!    one (`crate::regression_watch`); a watched file a read finds gone is a regression.
+//!    A listing that ends below the transaction the engine confirmed is a regression:
+//!    the replica lost its newest files.
 //!    A snapshot read from the database begins from its own sync step's proof, whatever that
 //!    step staged, and is published only once the replica holds that transaction at level 0,
 //!    so its last transaction is at most what was published (`docs/decisions/D757.md`). It goes
@@ -229,10 +229,6 @@ pub struct ActorConfig {
     /// The first retry wait; each further failure doubles it, up to
     /// [`crate::MAX_BACKOFF`] (Go's sync interval, `replica.go:440-457`).
     pub retry_interval: Duration,
-    /// How long a drain may take when the caller has no deadline of its own
-    /// ([`Actor::shutdown_deadline`]); [`Actor::begin_shutdown`] takes the
-    /// deadline itself.
-    pub shutdown_grace: Duration,
 }
 
 /// What a maintenance tick did.
@@ -640,6 +636,7 @@ impl Actor {
     /// not wait on that waker asks here, and steps again instead of waiting for the WAL. A
     /// snapshot that waits for its transaction's level-0 file waits for no part.
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub fn awaits_parts(&self) -> bool {
         self.engine.in_flight.waits()
             || (!self.engine.snapshot_held()
@@ -785,12 +782,6 @@ impl Actor {
         }
     }
 
-    /// Checkpoints someone else ran on the database since this actor began.
-    #[must_use]
-    pub const fn app_checkpoints_ran(&self) -> u64 {
-        self.kept.app.counts().ran()
-    }
-
     /// What the application's checkpoints did since this actor began.
     #[must_use]
     pub const fn app_checkpoints(&self) -> AppCheckpoints {
@@ -852,13 +843,6 @@ impl Actor {
         self.engine
             .course
             .snapshot_for(SnapshotCause::OperatorRequested, true);
-    }
-
-    /// The deadline of a drain begun at `now` by a caller with none of its
-    /// own: `now` plus the configured shutdown grace.
-    #[must_use]
-    pub fn shutdown_deadline(&self, now: Timestamp) -> Timestamp {
-        now.saturating_add(self.kept.cfg.shutdown_grace)
     }
 
     /// Starts a drain that must finish by `deadline`. A drain already begun

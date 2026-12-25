@@ -21,7 +21,7 @@ mod cases {
         Upload,
     };
     use lsr_ltx::Timestamp;
-    use lsr_store_s3::{FakeS3, Fault, FaultTransport, S3Store, Shape, WriteStats, object_key};
+    use lsr_store_s3::{FakeS3, Fault, FaultTransport, S3Store, Shape, object_key};
 
     lsr_core::conformance_suite!(FakeHarness::new);
 
@@ -1025,7 +1025,6 @@ mod cases {
         let err = write_new(&h.store, &k, b"second", 64).unwrap_err();
         assert_eq!(err, StoreError::AlreadyExists { key: k });
         assert_eq!(read_back(&h.store, &k, 5), b"first");
-        assert_eq!(h.store.write_stats(), WriteStats { refused_taken: 1 });
     }
 
     #[test]
@@ -1073,7 +1072,6 @@ mod cases {
         write_all(&h.store, &k, b"first", 64).unwrap();
         assert_eq!(write_new(&h.store, &k, b"other", 64), Err(refused));
         assert_eq!(read_back(&h.store, &k, 5), b"first", "never replaced");
-        assert_eq!(h.store.write_stats(), WriteStats { refused_taken: 0 });
     }
 
     /// The same at a complete: nothing is published, the open upload goes on

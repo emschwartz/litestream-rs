@@ -22,14 +22,6 @@ pub enum SidecarError {
     /// The config loads but cannot be started as written.
     #[error("config: {}", map_problems(.0))]
     Map(#[from] MapError),
-    /// A feature Go has that this build does not, asked for.
-    #[error("{what} is not in this build yet; {instead}")]
-    NotBuilt {
-        /// The flag or key.
-        what: &'static str,
-        /// What to do instead.
-        instead: &'static str,
-    },
     /// The `-exec` command line (or the `exec` key) cannot run as Go would read it.
     #[error("{0}")]
     Exec(#[from] ExecError),
