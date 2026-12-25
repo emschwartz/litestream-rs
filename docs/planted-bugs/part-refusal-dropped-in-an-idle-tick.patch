@@ -1,0 +1,18 @@
+diff --git a/crates/core/src/actor/upload.rs b/crates/core/src/actor/upload.rs
+index 73e54fe23..cba8ba27c 100644
+--- a/crates/core/src/actor/upload.rs
++++ b/crates/core/src/actor/upload.rs
+@@ -104,6 +104,13 @@ impl Actor {
+                     last = uploaded.did;
+                 }
+                 Err(failed) => {
++                    if last == Did::Nothing
++                        && failed.fault == Fault::StoreDenied
++                        && matches!(failed.state, UploadState::At(_))
++                    {
++                        self.set_upload(failed.state);
++                        return None;
++                    }
+                     // The store answered the files this tick already put, so what fails now is
+                     // the first failure in a row, not one more of a run that moved nothing: a
+                     // backlog under a store that fails some requests keeps its pace
