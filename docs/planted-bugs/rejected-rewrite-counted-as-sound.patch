@@ -13,3 +13,4 @@ index ab906f96e..10c9b5bef 100644
 +        self.rewritten_gone.extend(rewritten);
          took
      }
+ 
