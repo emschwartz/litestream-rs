@@ -934,6 +934,42 @@ fn a_compaction_that_finds_an_input_gone_owes_a_whole_listing() {
     );
 }
 
+/// A store that cannot make create-only writes says how uploads are made, not that the replica is
+/// in trouble: after a restart over a replica that holds files, the maintenance passes go back to
+/// short listings although the cause stands, and no restore point is kept.
+#[test]
+fn a_store_without_create_only_writes_keeps_the_short_passes_after_a_restart() {
+    let (mut rig, _) = caught_up();
+    rig.remote.inner.refuse_create_only();
+    let mut actor = Actor::new(cfg());
+    // The first minute has the boot's listing, the refused upload's and the first whole pass.
+    let mut at = T0 + 1000;
+    for _ in 0..60 {
+        assert!(!one_second(&mut rig, &mut actor, at).stopped);
+        at += 1000;
+    }
+    let cause = actor.degraded(Task::Upload).map(|degraded| degraded.cause);
+    assert_eq!(cause, Some(DegradedCause::ConditionalWritesUnsupported));
+    let before = rig.remote.lists();
+    let (mut whole, mut short) = (0, 0);
+    for _ in 0..120 {
+        let second = one_second(&mut rig, &mut actor, at);
+        at += 1000;
+        assert!(!second.stopped);
+        whole += u32::from(second.whole);
+        short += u32::from(second.short);
+    }
+    let lists = rig.remote.lists() - before;
+    // Four level-1 windows open, each one listing of level 0, and one retention check lists
+    // levels 0 and 1. With a restore point kept it was 8 whole, 0 short and 60 requests.
+    assert_eq!(
+        (actor.kept_restore_point(), whole, short, lists),
+        (None, 0, 5, 6),
+        "(kept restore point, seconds with a whole listing, seconds with a short one, LIST \
+         requests) in two minutes"
+    );
+}
+
 /// The backstop that bounds how long a foreign file can go unseen is measured on the engine's
 /// clock, which holds after a step back: a step back forces a whole listing at once instead of
 /// stretching the backstop by the size of the step.

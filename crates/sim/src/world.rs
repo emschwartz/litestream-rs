@@ -1104,7 +1104,7 @@ impl World {
     /// transaction, when it is one of `left` (what an earlier life left), no staged file stands
     /// before it, and its WAL span is in another generation than the replica's level-0 file at
     /// that transaction, or the replica has none there: a file the boot has nothing to compare
-    /// with, so it counts it as a commit (`crate::failstop::FailStopJudge::unplaced`).
+    /// with, so it counts it as a commit.
     #[must_use]
     pub fn unplaced_staged(&self, left: &[FileKey]) -> Option<Timestamp> {
         use lsr_core::Level;

@@ -1,0 +1,28 @@
+diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
+index 5f0952f21..054c460b6 100644
+--- a/crates/core/src/actor.rs
++++ b/crates/core/src/actor.rs
+@@ -1153,9 +1153,7 @@ impl Actor {
+             // Only another writer stops ([`DegradedCause::action`]).
+             return self.stop(StopCause::OtherWriter);
+         }
+-        if !state::outlasts_success(cause) {
+-            self.keep_restore_point();
+-        }
++        self.keep_restore_point();
+         let waiter = match action {
+             Action::Stop | Action::Retry => waiter,
+             Action::Relist => {
+diff --git a/crates/core/src/actor/state.rs b/crates/core/src/actor/state.rs
+index 4ccf087a7..f32760207 100644
+--- a/crates/core/src/actor/state.rs
++++ b/crates/core/src/actor/state.rs
+@@ -312,7 +312,7 @@ impl Tasks {
+     pub(super) fn hold_restore_point(&self) -> bool {
+         Task::ALL.iter().any(|task| {
+             let degraded = self.degraded(*task);
+-            degraded.is_some_and(|was| !outlasts_success(was.cause))
++            degraded.is_some()
+         })
+     }
+ 

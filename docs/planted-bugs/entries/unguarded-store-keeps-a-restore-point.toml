@@ -1,0 +1,10 @@
+# A store without create-only writes keeps a restore point for the life of the process, so every maintenance pass lists the whole replica.
+name = "unguarded-store-keeps-a-restore-point"
+fix = "claude/unguarded-store-pin"
+package = "lsr-core"
+tests = [
+    "a_store_without_create_only_writes_keeps_the_short_passes_after_a_restart",
+    "another_fault_keeps_a_restore_point_until_its_own_success",
+    "the_refused_create_only_write_publishes_nothing",
+]
+unaided_miss = "The kept restore point only keeps files longer and lists more often, and no judge of the swarm compares the listings of a store without create-only writes with those of one that has them."

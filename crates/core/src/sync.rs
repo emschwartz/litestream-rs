@@ -157,7 +157,7 @@ impl PageFrom {
 /// the lock page. An incremental lists the map's pages and the pages
 /// the database grew by that no scanned frame holds ("grown pages": those above
 /// `prev_commit` that the map lacks), which come from the
-/// database file (Go `db.go:2504-2561`).
+/// database file (Go `db.go:3010-3067`).
 /// Walks the map and a counter instead of a list of entries, so nothing it holds grows with the
 /// database (issue #64).
 #[derive(Clone, Copy)]
@@ -269,7 +269,7 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// The header Go writes (`db.go:2294-2311`): untracked, with no pre-apply checksum. `node_id`
+/// The header Go writes (`db.go:2781-2803`): untracked, with no pre-apply checksum. `node_id`
 /// is the WAL chain checksum at the file's end (`crate::chain_tip`), where Go writes 0.
 #[must_use]
 pub(crate) const fn header_fields(
@@ -293,7 +293,7 @@ pub(crate) const fn header_fields(
 }
 
 /// The timestamp to record as created: `now`, but never before `prev`. Go uses `time.Now()`
-/// unclamped (`db.go:2294`).
+/// unclamped (`db.go:2781`).
 #[must_use]
 pub fn clamp(prev: Option<Timestamp>, now: Timestamp) -> (Timestamp, Option<Clamped>) {
     match prev {
