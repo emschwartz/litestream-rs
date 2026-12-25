@@ -128,7 +128,7 @@ impl Runner {
                     None => self.w.remote_raw.deny_deletes(),
                 }
                 if refuses(fault) {
-                    self.expect(StopCause::StoreDenied);
+                    self.expect(DegradedCause::StoreDenied);
                 }
                 true
             }
@@ -271,6 +271,33 @@ impl Runner {
         self.fault_hits_seen = [self.w.remote_faults.hits(), self.w.staging_faults.hits()];
     }
 
+    /// Adds the tick to the trace of a run that keeps one: how it ended and, when requests of
+    /// it met provider faults, which ones, among all the requests it sent.
+    pub(super) fn trace_tick(&mut self, ended: &TickEnd<Tick>) {
+        if !self.trace {
+            return;
+        }
+        self.report.trace.push(format!("    tick: {ended:?}"));
+        let Some(wire) = self.w.remote_raw.wire() else {
+            return;
+        };
+        let met: Vec<(Fault, String)> = (wire.fired().into_iter())
+            .zip(wire.fired_paths())
+            .skip(self.denials_seen.0)
+            .collect();
+        if met.is_empty() {
+            return;
+        }
+        let sent: Vec<(Option<Shape>, String)> = wire
+            .requests_from(self.requests_seen)
+            .into_iter()
+            .map(|request| (request.shape, request.path))
+            .collect();
+        self.report
+            .trace
+            .push(format!("    faults met: {met:?}, of requests: {sent:?}"));
+    }
+
     fn denial_counts(&self, wire: &crate::remote::Wire) -> (Vec<Fault>, u64, u64) {
         let others = crate::failstop::fired(&self.w.remote_faults)
             .all
@@ -314,7 +341,8 @@ impl Runner {
             .filter_map(|task| self.actor.degraded(*task).map(|degraded| degraded.cause))
             .collect();
         if let TickEnd::Done(Tick::Stopped(cause)) = ended {
-            reported.extend(DegradedCause::of(*cause));
+            reported
+                .extend((*cause == StopCause::OtherWriter).then_some(DegradedCause::OtherWriter));
         }
         // A task standing degraded on the WAL or the database says nothing of a request the
         // store refused in this tick.
@@ -341,16 +369,23 @@ impl Runner {
             );
         // A part's request is sent while the upload goes on: its refusal reaches the engine when
         // the upload is next polled, which this tick has not done when it ended with the upload
-        // still sending or in another task's step. The refusal stays owed.
+        // still sending or in another task's step, or idle with the part answered after the
+        // upload's last poll (docs/decisions/D780.md). The refusal stays owed.
         if owed.parts_only
             && !failed
             && let TickEnd::Done(Tick::Ran { event, .. }) = ended
-            && polls_no_send(event, owed.part_paths.iter().all(|path| level_zero(path)))
+            && polls_no_send(
+                event,
+                owed.part_paths.iter().all(|path| level_zero(path)),
+                owed.unpolled,
+            )
         {
             self.report
                 .reach
                 .bump(if matches!(event, Event::Sending { .. }) {
                     "http_fault.denial_in_flight"
+                } else if matches!(event, Event::Idle) {
+                    "http_fault.denial_in_flight.idle"
                 } else {
                     "http_fault.denial_in_flight.other_step"
                 });
@@ -555,12 +590,20 @@ impl Runner {
             .collect();
         // Each refused part with the file its upload was writing: the transport logs the path of
         // the request each fault met.
-        let refused_parts: Vec<CarriedPart> = new
-            .iter()
-            .zip(new_paths)
-            .filter(|(fault, _)| fault.on() == Shape::UploadPart && crate::remote::refuses(fault))
-            .map(|(_, path)| CarriedPart { path: path.clone() })
+        // With it, whether that upload told the engine of its answers since.
+        let landing = self.w.remote_s3.as_ref().and_then(|s3| s3.landing());
+        let parts_told: Vec<(CarriedPart, bool)> = (new.iter().zip(new_paths).enumerate())
+            .filter(|(_, (fault, _))| {
+                fault.on() == Shape::UploadPart && crate::remote::refuses(fault)
+            })
+            .map(|(at, (_, path))| {
+                let at = self.denials_seen.0.saturating_add(at);
+                let told = landing.is_some_and(|landing| landing.asked_since(path, at));
+                (CarriedPart { path: path.clone() }, told)
+            })
             .collect();
+        let unpolled = unseen_by_an_idle_tick(&parts_told);
+        let refused_parts = parts_told.into_iter().map(|(part, _)| part).collect();
         let refusals = denials.len().saturating_add(usize::from(deletes_refused));
         // Another fault met in the same tick may be the one the engine reports: it reports the
         // first failure a step meets, and which request fails first is not the judge's to pin.
@@ -592,6 +635,7 @@ impl Runner {
             parts_only,
             part_paths,
             refused_parts,
+            unpolled,
             sweep: swept,
             refusals,
             masked,
@@ -651,10 +695,12 @@ const fn says_nothing_of_requests(cause: DegradedCause) -> bool {
 /// that the refusal has not yet reached the engine (docs/decisions/D340.md,
 /// docs/decisions/D457.md): the send is still going, or the tick's step was a sync, a checkpoint
 /// or a prune, which poll no upload, or maintenance while every part request of the tick was a
-/// level-0 file's (`level_zero_parts`), which only the upload step polls. A maintenance step
+/// level-0 file's (`level_zero_parts`), which only the upload step polls. An idle tick may have
+/// polled every upload, so it is excused only for refusals a correct engine cannot have seen
+/// (`unpolled`, [`unseen_by_an_idle_tick`]). A maintenance step
 /// polls its own job's parts, and the upload step its own: neither is excused here. What an
 /// upload step leaves of a job's parts is [`owed_past_upload_step`]'s to say.
-const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
+const fn polls_no_send(event: &Event, level_zero_parts: bool, unpolled: bool) -> bool {
     match event {
         Event::Sending { .. }
         | Event::Synced { .. }
@@ -663,6 +709,7 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         | Event::CheckpointHeldBack { .. }
         | Event::WritesHeld { .. } => true,
         Event::Maintained { .. } => level_zero_parts,
+        Event::Idle => unpolled,
         Event::Degraded { task, .. } => match task {
             Task::Sync | Task::Checkpoint | Task::Prune => true,
             Task::Maintenance => level_zero_parts,
@@ -671,7 +718,6 @@ const fn polls_no_send(event: &Event, level_zero_parts: bool) -> bool {
         Event::Booted { .. }
         | Event::CounterUncompared { .. }
         | Event::Uploaded(_)
-        | Event::Idle
         | Event::Retrying { .. }
         | Event::Resnapshot(_)
         | Event::Clamped(_)
@@ -701,6 +747,18 @@ fn owed_past_upload_step(did: &Did, refused: &[CarriedPart]) -> Option<Vec<Carri
         .iter()
         .filter(|part| part.owner() == Task::Maintenance);
     Some(jobs.cloned().collect())
+}
+
+/// Whether a correct engine that ended a tick idle has seen none of the parts refused in it, each
+/// given with whether its upload told the engine of its answers since (docs/decisions/D780.md).
+/// The tick asks the level-0 upload before the job part-way, whose question can land the
+/// level-0 part, and does not ask a finished snapshot that waits for its level-0 file. A merge
+/// (levels 1 to 8) it always asks last, so an idle tick that did not has skipped it.
+fn unseen_by_an_idle_tick(refused: &[(CarriedPart, bool)]) -> bool {
+    refused.iter().all(|(part, told)| {
+        let level = part.path.rsplit('/').nth(1);
+        !told && (level == Some("0000") || level == Some("0009"))
+    })
 }
 
 /// Whether a request path names a level-0 file (`<db>/0000/<range>.ltx`): the upload task's,
@@ -1009,14 +1067,10 @@ fn published_over(event: &Event, part: &CarriedPart) -> bool {
 }
 
 /// Whether a tick ended in a stop that tells an operator what to fix: the stop is itself the
-/// report that overtakes a refusal still in flight. The shutdown deadline and a bug tell an
-/// operator nothing of a refused part, and a finished drain is no stop at all.
+/// report that overtakes a refusal still in flight. The shutdown deadline tells an operator
+/// nothing of a refused part, and a finished drain is no stop at all.
 fn stops_for_an_operator(ended: &TickEnd<Tick>) -> bool {
-    matches!(
-        ended,
-        TickEnd::Done(Tick::Stopped(cause))
-            if !matches!(cause, lsr_core::StopCause::Shutdown | lsr_core::StopCause::Bug)
-    )
+    matches!(ended, TickEnd::Done(Tick::Stopped(StopCause::OtherWriter)))
 }
 
 /// The refusals one tick met, as [`Runner::judge_denials`] weighs them.
@@ -1032,6 +1086,9 @@ struct Owed {
     part_paths: Vec<String>,
     /// The refused part requests, each with the file it belonged to.
     refused_parts: Vec<CarriedPart>,
+    /// A correct engine that ended the tick idle has seen none of the refusals
+    /// ([`unseen_by_an_idle_tick`]).
+    unpolled: bool,
 }
 
 /// A part refusal carried to a later tick: what it refused, and the request path of the file
@@ -1361,7 +1418,32 @@ mod tests {
             );
         }
         // `polls_no_send` still excuses no upload step by itself.
-        assert!(!polls_no_send(&Event::Uploaded(listed), false));
+        assert!(!polls_no_send(&Event::Uploaded(listed), false, true));
+    }
+
+    /// An idle tick is excused for a level-0 part and a snapshot's that no upload told the engine
+    /// of. The checker can fail: a merge's part is owed in the tick, since every idle tick asks a
+    /// merge last, and so is any part the engine was told of, also beside one it was not
+    /// (docs/decisions/D780.md).
+    #[test]
+    fn an_idle_tick_owes_a_merges_part_and_any_part_it_was_told_of() {
+        let staged = part("/sim/db/0000/0000000000000009-0000000000000009.ltx");
+        let merged = part("/sim/db/0001/0000000000000002-0000000000000008.ltx");
+        let snapshot = part("/sim/db/0009/0000000000000001-0000000000000009.ltx");
+        let unseen = [(staged.clone(), false), (snapshot, false)];
+        assert!(unseen_by_an_idle_tick(&unseen));
+        assert!(!unseen_by_an_idle_tick(&[(merged.clone(), false)]));
+        assert!(!unseen_by_an_idle_tick(&[
+            (staged.clone(), false),
+            (merged, false)
+        ]));
+        assert!(!unseen_by_an_idle_tick(&[(staged.clone(), true)]));
+        assert!(!unseen_by_an_idle_tick(&[
+            (staged.clone(), false),
+            (staged, true)
+        ]));
+        assert!(polls_no_send(&Event::Idle, true, true));
+        assert!(!polls_no_send(&Event::Idle, true, false));
     }
 
     fn degraded(cause: DegradedCause, retries: u32) -> Degraded {

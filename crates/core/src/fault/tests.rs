@@ -312,14 +312,6 @@ fn only_another_writer_stops_and_each_cause_has_its_action() {
     }
 }
 
-#[test]
-fn a_persistent_cause_and_its_stop_cause_round_trip() {
-    for cause in every_persistent_cause() {
-        assert_eq!(cause.stop().and_then(DegradedCause::of), Some(cause));
-    }
-    assert_eq!(DegradedCause::of(StopCause::Shutdown), None);
-}
-
 /// Every fault, pinned by the match in [`every_fault_has_a_named_policy_test`]'s spirit: the
 /// array's length breaks when a variant is added.
 pub(crate) fn every_fault() -> [Fault; 31] {
@@ -381,7 +373,6 @@ fn every_retried_fault_stalls_and_no_stall_stops() {
             let cause = DegradedCause::Stalled(stall);
             assert!(!cause.stops(), "{fault:?}");
             assert_eq!(cause.action(), Action::Retry);
-            assert_eq!(cause.stop(), None);
         }
     }
 }

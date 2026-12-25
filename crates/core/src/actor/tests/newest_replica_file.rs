@@ -480,7 +480,7 @@ fn pending_above_a_missing_copy() -> Rig {
 }
 
 /// Changes one bit of the replica's `key` halfway from its header to its end.
-fn damage_halfway(rig: &Rig, key: &FileKey) {
+pub(super) fn damage_halfway(rig: &Rig, key: &FileKey) {
     let mut bytes = Vec::new();
     loop {
         let at = u64::try_from(bytes.len()).unwrap();

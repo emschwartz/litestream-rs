@@ -208,7 +208,6 @@ fn create_only_put_refuses_an_existing_key_as_already_there() {
     });
     assert_eq!(err, StoreError::AlreadyExists { key });
     assert_eq!(class_of(&err), Class::Permanent, "never retried");
-    assert_eq!(h.store.write_stats().refused_taken, 1);
     assert_eq!(
         h.read_back(&key, 5),
         b"first",

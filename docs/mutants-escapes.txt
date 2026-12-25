@@ -40,8 +40,8 @@ wal/src/testing\.rs:.* in page$
 # store-fs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash tests in docs/planted-bugs.toml check the store makes these calls, and the LazyFS rig checks the real syscalls.
 filesystem\.rs:.*for RealFs>::sync_dir -> .* with Ok\(\(\)\)
 filesystem\.rs:.*for File>::sync_all -> .* with Ok\(\(\)\)
-# replica local.rs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash-consistency tests of the publish and replace orders check the calls are made in order.
-local\.rs:.*<impl (ReplaceFs|PublishFs) for FileSink>::sync_(scratch|dir) -> .* with Ok\(\(\)\)
+# replica local.rs fsync wrappers: replacing an fsync with Ok(()) shows only after a power loss; the crash-consistency tests of the publish order check the calls are made in order.
+local\.rs:.*<impl PublishFs for FileSink>::sync_(scratch|dir) -> .* with Ok\(\(\)\)
 local\.rs:.* replace sync_dir -> io::Result<\(\)> with Ok\(\(\)\)
 # replica thread.rs connection: the path naming another file between the open and the check needs a rename inside one call; the swap before the open is tested.
 replace match guard opened == self.shared.database with true in Worker::connection

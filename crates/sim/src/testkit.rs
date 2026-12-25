@@ -96,11 +96,16 @@ pub(crate) fn ltx_pages(
 }
 
 pub(crate) fn put<S: ObjectStore>(store: &S, level: u8, min: u64, max: u64, bytes: &[u8]) {
+    let created = 1_000_i64.saturating_add(i64::try_from(max).unwrap());
+    put_at(store, fkey(level, min, max), created, bytes);
+}
+
+/// [`put`] of `key` with its created-at time, in milliseconds.
+pub(crate) fn put_at<S: ObjectStore>(store: &S, key: FileKey, created: i64, bytes: &[u8]) {
+    let created = Timestamp::from_unix_millis(created);
     block_on(async {
-        let created =
-            Timestamp::from_unix_millis(1_000_i64.saturating_add(i64::try_from(max).unwrap()));
         let mut up = store
-            .begin_upload(&fkey(level, min, max), created, WriteMode::Replace)
+            .begin_upload(&key, created, WriteMode::Replace)
             .await
             .unwrap();
         up.write(bytes).await.unwrap();

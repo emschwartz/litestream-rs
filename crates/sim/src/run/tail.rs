@@ -21,10 +21,9 @@
 //! time that passed only because the code read its clock, which one reading per tick never shows.
 //! And the tail may hand no more bytes to uploads the store never takes than one file in
 //! flight: a job that restarts from scratch with nothing failing wastes a slice each time. The
-//! one upload a store without conditional writes refuses for the tail's process, its first
-//! create-only write, is how the process finds out (D79) and is not counted
-//! (docs/decisions/D440.md), nor are the bytes sent before that answer to an upload then in
-//! flight that the engine aborts to begin again as a replace (docs/decisions/D479.md).
+//! first upload a store without conditional writes refuses for the tail's process is how the
+//! process finds out (D79) and is not counted (docs/decisions/D440.md), nor is one refused later
+//! that was begun before that answer: the engine lets it go on (docs/decisions/D769.md).
 //!
 //! The WAL stays small through the tail ([`wal_bound`]): with no reader holding a snapshot, Go
 //! checkpoints PASSIVE after a sync that leaves the minimum of synced frames, so the next commit
@@ -48,14 +47,16 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Task, Tick};
+use lsr_core::{DegradedCause, Did, Entropy, Event, FileKey, Level, Task, Tick};
 use lsr_ltx::{Timestamp, Txid};
 
 use super::{Runner, Step};
 use crate::cost::{Allowance, Link, Profile, Spare};
 use crate::oracle::{Bound, Violation, within};
 use crate::resources::{SLICES_AHEAD, TickStats};
-use crate::store::{RecorderCounts, RecorderEvent};
+use crate::store::{
+    CreateOnlyRefusal, RecorderCounts, RecorderEvent, is_uploaded_tx, staged_key_of,
+};
 use crate::world::TickEnd;
 
 /// What ends a tail step, and how it is judged: the healthy tail's, or the permanent-fault
@@ -769,10 +770,11 @@ impl Runner {
                         } else {
                             sending
                         };
-                        let first_refusal = stats.remote.create_only_refused == 1
-                            && self.refusals_this_process() == 1;
+                        let unforeseen = (stats.remote.create_only_refused == 1)
+                            .then(|| self.newest_refusal_unforeseen())
+                            .flatten();
                         sending =
-                            self.judge_clean_attempt(stats.event.as_ref(), own, first_refusal)?;
+                            self.judge_clean_attempt(stats.event.as_ref(), own, unforeseen)?;
                     }
                 }
                 if self.faults_fired_under(rule) != faults0 {
@@ -899,16 +901,17 @@ impl Runner {
     /// parts, `docs/decisions/D233.md`): the attempt goes on into the ticks that wait for them
     /// and is judged where the upload ends (`docs/decisions/D361.md`). A store without
     /// conditional writes refuses each process's first create-only put, which the engine reports
-    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`): an attempt
-    /// that met that refusal (`first_refusal`, from the recorder: the tick's one refusal and its
-    /// process's first) and ended on the cause it raises leaves the publish to the next attempt,
-    /// which is judged as any (`docs/decisions/D450.md`). Returns the upload when it is still
-    /// open.
+    /// and puts again as a replace on the next tick (D79, `docs/decisions/D394.md`), and a put
+    /// begun before that answer all the same (`docs/decisions/D769.md`): an attempt that met such
+    /// a refusal (`unforeseen`, from the recorder: the tick's one refusal is one of
+    /// [`unforeseen`]'s, and whether it is the process's first) and ended on the cause it raises
+    /// leaves the publish to the next attempt, which is judged as any
+    /// (`docs/decisions/D450.md`). Returns the upload when it is still open.
     fn judge_clean_attempt(
         &mut self,
         event: Option<&Event>,
         own: Option<u64>,
-        first_refusal: bool,
+        unforeseen: Option<bool>,
     ) -> Result<Option<u64>, Violation> {
         let published = matches!(
             event,
@@ -928,10 +931,12 @@ impl Runner {
                 ..
             })
         );
-        if first_refusal && refused {
-            self.report
-                .reach
-                .bump("liveness.clean_attempt_create_only_refused");
+        if let Some(first) = unforeseen.filter(|_| refused) {
+            self.report.reach.bump(if first {
+                "liveness.clean_attempt_create_only_refused"
+            } else {
+                "liveness.clean_attempt_create_only_refused_in_flight"
+            });
             return Ok(None);
         }
         let open = own.filter(|id| self.w.remote_recorder.is_open(*id));
@@ -952,48 +957,38 @@ impl Runner {
         Ok(None)
     }
 
-    /// The bytes the tail sent that no engine could have kept from uploads the store never
-    /// took, given the refusals counted before the tail (`tail_from`) and the bytes each upload
-    /// open then held (`written0`). A store without conditional writes refuses each process's
-    /// first create-only upload once it is sent whole, which is how the process finds out (D79),
-    /// so those bytes are excused. An upload in flight when that answer came (a merge's output
-    /// beside a level-0 file) was begun create-only too; the engine aborts it and begins it
-    /// again as a replace, so the bytes sent to it before the answer are excused when it was
-    /// aborted, and none sent after. A replacing upload in flight then (a snapshot) would not
-    /// have been refused, so its abort is no part of the excuse. Any other refused upload is waste
-    /// (docs/decisions/D440.md, docs/decisions/D472.md, docs/decisions/D479.md).
+    /// The bytes the tail sent to uploads the store refused that no engine could have begun
+    /// otherwise ([`unforeseen`]), given the refusals counted before the tail (`tail_from`) and
+    /// the bytes each upload open then held (`written0`). Any other refused upload is waste, and
+    /// so is an aborted one, whatever its mode.
     fn refusals_excused(&mut self, tail_from: u64, written0: &BTreeMap<u64, u64>) -> u64 {
         let refusals = self.w.remote_recorder.create_only_refusals();
-        let process = self.create_only_refused_at_boot;
-        let first = usize::try_from(process)
-            .ok()
-            .and_then(|at| refusals.get(at));
-        let Some(first) = first.filter(|_| process >= tail_from) else {
-            return 0;
-        };
-        let before = |id: &u64| written0.get(id).copied().unwrap_or(0);
-        self.report.reach.bump("tail.create_only_refusal_excused");
-        let mut excused = first.bytes.saturating_sub(before(&first.open));
-        for (id, sent) in &first.open_then {
-            // Still open, its bytes are not counted as waste yet (`open_in_tail`).
-            if !self.w.remote_recorder.aborted(*id) || self.w.remote_recorder.is_open(*id) {
-                continue;
-            }
-            self.report
-                .reach
-                .bump("tail.create_only_in_flight_abort_excused");
-            excused = excused.saturating_add(sent.saturating_sub(before(id)));
+        let mut excused = 0_u64;
+        for (first, refusal) in unforeseen(&refusals, self.create_only_refused_at_boot, tail_from) {
+            self.report.reach.bump(if first {
+                "tail.create_only_refusal_excused"
+            } else {
+                "tail.create_only_refusal_in_flight_excused"
+            });
+            let before = written0.get(&refusal.open).copied().unwrap_or(0);
+            excused = excused.saturating_add(refusal.bytes.saturating_sub(before));
         }
         excused
     }
 
-    /// Create-only puts the store refused since the current process started.
-    fn refusals_this_process(&self) -> u64 {
-        self.w
+    /// When the newest create-only put the store refused is one of [`unforeseen`]'s, whether it is
+    /// the process's first.
+    fn newest_refusal_unforeseen(&self) -> Option<bool> {
+        let refusals = self.w.remote_recorder.create_only_refusals();
+        let before = self
+            .w
             .remote_recorder
             .counts()
             .create_only_refused
-            .saturating_sub(self.create_only_refused_at_boot)
+            .saturating_sub(1);
+        unforeseen(&refusals, self.create_only_refused_at_boot, before)
+            .next()
+            .map(|(first, _)| first)
     }
 
     /// [`Self::faults_fired`] for the faults that can delay a commit under `rule`: with
@@ -1009,6 +1004,51 @@ impl Runner {
             Rule::Permanent(_) | Rule::Healthy => (staging, remote, wire, source),
         }
     }
+}
+
+/// The `refusals` from the `from`th on that no engine could have foreseen when it began the upload,
+/// for the process that started when `process` of them were counted, each with whether it is that
+/// process's first. A store without conditional writes refuses a create-only upload once it is
+/// sent whole, and the first such answer is how a process finds out (D79). So the first refusal
+/// is unforeseen, and so is one of an upload begun before the first was answered: a merge's output
+/// beside a level-0 file (docs/decisions/D440.md, docs/decisions/D769.md). The engine has one
+/// place for each of the two, so one more upload can be in flight at that answer and no third
+/// ([`in_flight_together`]). An upload begun create-only after the answer, or beyond those two, is
+/// the engine's mistake.
+fn unforeseen(
+    refusals: &[CreateOnlyRefusal],
+    process: u64,
+    from: u64,
+) -> impl Iterator<Item = (bool, &CreateOnlyRefusal)> {
+    let at = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+    let (process, from) = (at(process), at(from));
+    let mut own = refusals.iter().enumerate().skip(process);
+    let first = own.next();
+    let beside = first.and_then(|(_, first)| {
+        own.find(|(_, other)| {
+            other.begun_seq <= first.answered_seq && in_flight_together(first.key, other.key)
+        })
+    });
+    let first = first.map(|(place, refusal)| (place, true, refusal));
+    let beside = beside.map(|(place, refusal)| (place, false, refusal));
+    first
+        .into_iter()
+        .chain(beside)
+        .filter(move |(place, ..)| *place >= from)
+        .map(|(_, is_first, refusal)| (is_first, refusal))
+}
+
+/// Whether the engine can have create-only uploads of both keys in flight at once: the upload task
+/// sends one staged file at a time, and maintenance runs one merge at a time. The key of the
+/// initial `[1, 1]` base may be either's, since a first snapshot is merged into the same level, but
+/// never both's: a first snapshot is merged from files the replica holds, so the upload task is
+/// past the base by then. The base beside a later staged file still passes for a merge's output
+/// beside it, which the keys alone cannot tell apart.
+fn in_flight_together(one: FileKey, other: FileKey) -> bool {
+    let sent = is_uploaded_tx;
+    let merged = |key: FileKey| key.level() != Level::ZERO;
+    staged_key_of(one) != staged_key_of(other)
+        && ((sent(one) && merged(other)) || (merged(one) && sent(other)))
 }
 
 /// Where the commit's window starts again after a tick in which a fault fired: at the later of the
@@ -1054,10 +1094,148 @@ fn lag_bound(slice: u64, pending: u64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use lsr_core::conformance::block_on;
+    use lsr_core::{ObjectStore, StoreError, Upload, WriteMode};
+
     use super::*;
+    use crate::testkit::fkey;
 
     fn staged(txid: u64) -> FileKey {
         FileKey::staged(Txid::new(txid).unwrap())
+    }
+
+    /// A refused upload of `key`, begun and answered at these places.
+    fn refusal(key: FileKey, open: u64, begun_seq: u64, answered_seq: u64) -> CreateOnlyRefusal {
+        CreateOnlyRefusal {
+            key,
+            open,
+            begun_seq,
+            answered_seq,
+            bytes: 100,
+        }
+    }
+
+    /// Commits `upload`, which the store must refuse for its create-only condition.
+    fn assert_refused(upload: impl Upload) {
+        let refused = block_on(upload.commit()).unwrap_err();
+        assert!(
+            matches!(refused, StoreError::CreateOnlyUnsupported { .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// The ids [`unforeseen`] gives, each with whether it is the process's first.
+    fn excused(refusals: &[CreateOnlyRefusal], process: u64, from: u64) -> Vec<(bool, u64)> {
+        unforeseen(refusals, process, from)
+            .map(|(first, refusal)| (first, refusal.open))
+            .collect()
+    }
+
+    /// The waste judge and the clean-attempt judge excuse the process's first refused upload and
+    /// one begun before its answer, and nothing after: an upload begun create-only once the
+    /// answer was in is refused for the engine's own mistake (docs/decisions/D769.md).
+    #[test]
+    fn only_a_refusal_no_engine_could_foresee_is_excused() {
+        let (sent, merged) = (staged(3), fkey(1, 1, 2));
+        // Uploads 1 and 2 were in flight when 1 was refused; 3 was begun after that answer.
+        let refusals = [
+            refusal(sent, 1, 10, 12),
+            refusal(merged, 2, 11, 14),
+            refusal(merged, 3, 13, 15),
+        ];
+        assert_eq!(excused(&refusals, 0, 0), [(true, 1), (false, 2)]);
+        // The first refusal came before the tail: the one in flight then is still excused.
+        assert_eq!(excused(&refusals, 0, 1), [(false, 2)]);
+        assert!(excused(&refusals, 0, 2).is_empty());
+        // An upload begun right after the answer, with nothing between them, is not excused.
+        let next = [refusal(sent, 1, 10, 12), refusal(merged, 2, 13, 14)];
+        assert_eq!(excused(&next, 0, 0), [(true, 1)]);
+        // Each process asks again: a new one's first refusal is its own, and says nothing of
+        // the refusals before it.
+        assert_eq!(excused(&refusals, 2, 0), [(true, 3)]);
+        assert!(excused(&refusals, 3, 0).is_empty());
+    }
+
+    /// The engine sends one staged file and one merge's output at a time, so of the uploads begun
+    /// before the first answer one besides the first is excused, and only the other kind's: an
+    /// engine that opened more than it may is failed for their bytes.
+    #[test]
+    fn a_third_upload_in_flight_at_the_first_refusal_is_not_excused() {
+        let (sent, merged) = (staged(3), fkey(1, 1, 2));
+        let three = |keys: [FileKey; 3]| {
+            let [one, two, three] = keys;
+            [
+                refusal(one, 1, 10, 13),
+                refusal(two, 2, 11, 14),
+                refusal(three, 3, 12, 15),
+            ]
+        };
+        let third_merged = three([sent, merged, fkey(2, 1, 2)]);
+        assert_eq!(excused(&third_merged, 0, 0), [(true, 1), (false, 2)]);
+        // The one place beside the first was taken before the tail, so the tail has none left.
+        assert!(excused(&third_merged, 0, 2).is_empty());
+        let third_sent = three([merged, sent, staged(4)]);
+        assert_eq!(excused(&third_sent, 0, 0), [(true, 1), (false, 2)]);
+        // Two of one kind are never both in flight, whichever was refused first.
+        let two_sent = three([sent, staged(4), merged]);
+        assert_eq!(excused(&two_sent, 0, 0), [(true, 1), (false, 3)]);
+        let two_merged = three([merged, fkey(2, 1, 2), sent]);
+        assert_eq!(excused(&two_merged, 0, 0), [(true, 1), (false, 3)]);
+        // The initial base is a staged file sent to the snapshot level.
+        let base = fkey(9, 1, 1);
+        let beside_base = |key| [refusal(base, 1, 10, 12), refusal(key, 2, 11, 13)];
+        assert_eq!(excused(&beside_base(merged), 0, 0), [(true, 1), (false, 2)]);
+        // The same transaction's file twice is two sends of the upload task, at either level.
+        for again in [base, staged(1)] {
+            assert_eq!(excused(&beside_base(again), 0, 0), [(true, 1)], "{again:?}");
+        }
+    }
+
+    /// On a store without conditional writes a level-0 file begun before a merge's output was
+    /// refused is refused too, and the answered attempt that ends on it is excused, counted apart
+    /// from the process's first. An upload begun after the first answer is not
+    /// (docs/decisions/D769.md), nor is an attempt that ends on anything but the cause.
+    #[test]
+    fn a_clean_attempt_may_end_on_a_refusal_in_flight_at_the_first() {
+        let opts = crate::Opts {
+            no_create_only: true,
+            ..crate::Opts::default()
+        };
+        let mut runner = Runner::configured(crate::Seed::new(1), &opts);
+        let begin = |runner: &Runner, key: FileKey| {
+            let at = Timestamp::from_unix_millis(5);
+            block_on(runner.w.remote.begin_upload(&key, at, WriteMode::New)).unwrap()
+        };
+        let merged = begin(&runner, fkey(1, 1, 2));
+        let sent = begin(&runner, staged(3));
+        assert_refused(merged);
+        assert_eq!(runner.newest_refusal_unforeseen(), Some(true));
+        let after = begin(&runner, staged(4));
+        assert_refused(sent);
+        let in_flight = runner.newest_refusal_unforeseen();
+        assert_eq!(in_flight, Some(false));
+        assert_refused(after);
+        let foreseen = runner.newest_refusal_unforeseen();
+        assert_eq!(foreseen, None, "begun after the first answer");
+
+        let at = runner.now();
+        let ended = Event::Degraded {
+            task: Task::Upload,
+            cause: DegradedCause::ConditionalWritesUnsupported,
+            since: at,
+            until: at,
+        };
+        let counted = "liveness.clean_attempt_create_only_refused_in_flight";
+        let judged = runner.judge_clean_attempt(Some(&ended), None, in_flight);
+        assert!(matches!(judged, Ok(None)));
+        assert_eq!(runner.report.reach.get(counted), 1);
+        let first = "liveness.clean_attempt_create_only_refused";
+        assert_eq!(runner.report.reach.get(first), 0);
+        for (event, unforeseen) in [(&ended, foreseen), (&Event::Idle, in_flight)] {
+            let judged = runner.judge_clean_attempt(Some(event), None, unforeseen);
+            assert!(judged.is_err(), "{event:?}, {unforeseen:?}");
+        }
+        assert_eq!(runner.report.reach.get(counted), 1);
     }
 
     /// Six commits of two frames under one snapshot may add twelve frames to the WAL and no more.

@@ -7,7 +7,6 @@ use crate::waiting;
 
 use std::cell::Cell;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -30,6 +29,10 @@ use lsr_store_fs::FsStore;
 
 const POLL: Duration = Duration::from_secs(1);
 const EVERY: Duration = Duration::from_secs(60);
+
+/// How long a wait that no clock step ends may take in real time: under the 180 s at which
+/// nextest kills a test without a word, so a wait that never ends says which one it was.
+const REAL_PATIENCE: Duration = Duration::from_secs(60);
 
 fn verifying() -> Config {
     Config {
@@ -618,17 +621,23 @@ fn a_wrong_page_in_the_replica_is_degraded_with_the_page_and_txid_and_pins_the_l
 /// the gate: a scheduled verify stuck in a slow store call.
 struct Gated {
     inner: FsStore,
-    open: Mutex<bool>,
-    entered: AtomicBool,
+    gate: Mutex<Gate>,
     changed: Condvar,
+}
+
+/// Both facts sit under the one lock the condition variable waits with: a change made without
+/// it can fall between a waiter's look and its wait, and its wake is lost.
+#[derive(Default)]
+struct Gate {
+    entered: bool,
+    open: bool,
 }
 
 impl Gated {
     fn new(site: &Site) -> Self {
         Self {
             inner: FsStore::new(&site.replica),
-            open: Mutex::new(false),
-            entered: AtomicBool::new(false),
+            gate: Mutex::new(Gate::default()),
             changed: Condvar::new(),
         }
     }
@@ -637,27 +646,27 @@ impl Gated {
         if std::thread::current().name() != Some("lsr-verify") {
             return;
         }
-        self.entered.store(true, Ordering::SeqCst);
+        let mut gate = self.gate.lock().unwrap();
+        gate.entered = true;
         self.changed.notify_all();
-        let open = self.open.lock().unwrap();
-        let (_open, timeout) = self
+        let (_gate, timeout) = self
             .changed
-            .wait_timeout_while(open, PATIENCE, |open| !*open)
+            .wait_timeout_while(gate, PATIENCE, |gate| !gate.open)
             .unwrap();
         assert!(!timeout.timed_out(), "the test never opened the gate");
     }
 
     fn wait_entered(&self) {
-        let open = self.open.lock().unwrap();
-        let (_open, timeout) = self
+        let gate = self.gate.lock().unwrap();
+        let (_gate, timeout) = self
             .changed
-            .wait_timeout_while(open, PATIENCE, |_| !self.entered.load(Ordering::SeqCst))
+            .wait_timeout_while(gate, REAL_PATIENCE, |gate| !gate.entered)
             .unwrap();
         assert!(!timeout.timed_out(), "the verify never listed");
     }
 
     fn release(&self) {
-        *self.open.lock().unwrap() = true;
+        self.gate.lock().unwrap().open = true;
         self.changed.notify_all();
     }
 }
@@ -896,13 +905,20 @@ fn a_stop_during_a_paced_read_does_not_wait_for_the_next_poll() {
     assert!(parked.is_none());
     let (reading, go) = park.hold_next();
     clock.advance(EVERY);
-    reading
-        .recv_timeout(PATIENCE)
-        .expect("the verify's read never waited");
+    reading.recv_timeout(REAL_PATIENCE).unwrap_or_else(|err| {
+        panic!(
+            "the verify's read never waited ({err}): {:?}",
+            replicator.health()
+        )
+    });
+    // The thread is held inside the tick that reads, so the next tick counted is that one.
+    let before = replicator.health().counters.ticks;
     let stop = replicator.stop(PATIENCE);
     go.send(()).unwrap();
-    // The verify is in the store: the read is over, and the run's end will wake nothing.
-    gated.wait_entered();
+    // The read is over once its tick is. Not once the verify is in the store: a stop that ends
+    // before the verify's new thread first runs closes the hand-off, and that run never starts.
+    // One that does start stays behind the gate, so its end wakes nothing.
+    wait(&replicator, |h| h.counters.ticks > before);
     // Half a poll interval: a stop that waits for the poll is not there by then.
     moved_until(&replicator, &clock, (POLL, 30), |h| {
         matches!(h.phase, Phase::Stopped(_))

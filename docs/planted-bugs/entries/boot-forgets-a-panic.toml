@@ -1,0 +1,7 @@
+# A successful boot clears the thread's count of panics, so a panic that comes back after each
+# boot rebuilds at the first wait for ever.
+name = "boot-forgets-a-panic"
+fix = "claude/bug-rebuild-wait"
+package = "lsr-replica"
+test_bin = "replica"
+tests = ["a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run"]

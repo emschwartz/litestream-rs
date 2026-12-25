@@ -108,7 +108,7 @@ impl Actor {
                 }
                 Err(self.ran(Event::Resnapshot(cause), now))
             }
-            Ok(Stepped::Stop(cause)) => Err(self.verdict(Task::Sync, cause, now)),
+            Ok(Stepped::Fail(cause)) => Err(self.verdict(Task::Sync, cause, now)),
             Err(fault) => Err(self.fault(Task::Sync, fault, now)),
         }
     }

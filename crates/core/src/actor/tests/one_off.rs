@@ -86,7 +86,7 @@ fn a_one_off_drain_still_ends_with_the_retention_pass() {
     let before = Rig::files(&rig.remote, Level::SNAPSHOT);
     rig.follow(&mut actor, T0 + 3 * DAY, 40);
     actor.request_final_retention();
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 3 * DAY)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 3 * DAY)));
     let seen = rig.follow(&mut actor, T0 + 3 * DAY, 40);
     assert!(
         matches!(seen.last(), Some(Tick::Drained { .. })),

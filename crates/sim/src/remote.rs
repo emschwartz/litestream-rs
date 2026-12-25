@@ -35,6 +35,7 @@
 //!   reached the bucket or was never sent, by the seed; and what the store remembered of
 //!   uploads to abort is gone, so the next boot has only the bucket's listing.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -140,6 +141,9 @@ struct Lands {
     /// The last question landed nothing with a part started.
     landed_none: AtomicBool,
     counts: Mutex<PartCounts>,
+    /// By the file an upload writes, how many provider faults had been met when that upload last
+    /// told the engine of its parts' answers ([`Landing::note_asked`]).
+    asked: Mutex<BTreeMap<String, usize>>,
 }
 
 impl Lands {
@@ -176,6 +180,7 @@ impl Landing {
             by_hand: AtomicBool::new(false),
             landed_none: AtomicBool::new(false),
             counts: Mutex::new(PartCounts::default()),
+            asked: Mutex::new(BTreeMap::new()),
         });
         let pick = Arc::clone(&lands);
         // A store that waits for a part lands them one at a time, in the order the seed
@@ -257,6 +262,23 @@ impl Landing {
                 break;
             }
         }
+    }
+
+    /// Notes that the engine learns, from the upload of `key`, the answer of every part of it that
+    /// has landed so far: it asks about the parts, or a write or the commit fails.
+    pub(crate) fn note_asked(&self, key: &FileKey) {
+        let met = self.wire.fired().len();
+        let mut asked = (self.lands.asked.lock()).unwrap_or_else(PoisonError::into_inner);
+        asked.insert(key.to_string(), met);
+    }
+
+    /// Whether the upload of the file at `path` told the engine of its parts' answers after the
+    /// provider fault at `fault`, counted from zero in the order they were met.
+    pub(crate) fn asked_since(&self, path: &str, fault: usize) -> bool {
+        (self.lands.asked.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(key, met)| path.ends_with(key.as_str()) && *met > fault)
     }
 
     fn answered(&self, flight: Result<Flight, &StoreError>) {
@@ -401,14 +423,38 @@ pub enum RemoteBackend {
     S3(Arc<S3Remote>),
 }
 
+/// The lanes an upload sends its parts in, and the file it writes.
+#[derive(Debug)]
+pub struct UploadLanes {
+    landing: Landing,
+    key: FileKey,
+}
+
+impl UploadLanes {
+    /// The engine asks the upload about its parts.
+    fn at_question(&self) {
+        self.landing.at_question();
+        self.landing.note_asked(&self.key);
+    }
+
+    /// A write or a commit that failed told the engine of a part's refusal, if one had been met,
+    /// as an answer to a question about the parts does ([`Landing::note_asked`]). One that
+    /// succeeded may have collected no answer, so it says nothing.
+    fn note_failed<T>(&self, answer: &Result<T, StoreError>) {
+        if answer.is_err() {
+            self.landing.note_asked(&self.key);
+        }
+    }
+}
+
 /// An upload through [`RemoteBackend`].
 #[derive(Debug)]
 pub enum RemoteUpload {
     /// Through `MemStore`.
     Mem(<MemStore as ObjectStore>::Upload),
-    /// Through the S3 store, with its parts' lanes when the run sends in parts. Boxed: the
-    /// S3 upload is several times the size of the other.
-    S3(Box<(S3Upload<WireTransport>, Option<Landing>)>),
+    /// Through the S3 store, with its parts' lanes and the file it writes when the run sends in
+    /// parts. Boxed: the S3 upload is several times the size of the other.
+    S3(Box<(S3Upload<WireTransport>, Option<UploadLanes>)>),
 }
 
 /// The replica as the harness reads and edits it (module doc).
@@ -1212,7 +1258,11 @@ impl ObjectStore for RemoteBackend {
                 .store
                 .begin_sized_upload(key, created_at, mode, len)
                 .await
-                .map(|upload| RemoteUpload::S3(Box::new((upload, s.landing.clone())))),
+                .map(|upload| {
+                    let landing = s.landing.clone();
+                    let lanes = landing.map(|landing| UploadLanes { landing, key: *key });
+                    RemoteUpload::S3(Box::new((upload, lanes)))
+                }),
         }
     }
 
@@ -1260,21 +1310,42 @@ impl Upload for RemoteUpload {
     async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
         match self {
             Self::Mem(u) => u.write(chunk).await,
-            Self::S3(u) => u.0.write(chunk).await,
+            Self::S3(u) => {
+                let (upload, lanes) = &mut **u;
+                let wrote = upload.write(chunk).await;
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&wrote);
+                }
+                wrote
+            }
         }
     }
 
     async fn write_from(&mut self, chunk: &[u8], again: &dyn Reread) -> Result<(), StoreError> {
         match self {
             Self::Mem(u) => u.write_from(chunk, again).await,
-            Self::S3(u) => u.0.write_from(chunk, again).await,
+            Self::S3(u) => {
+                let (upload, lanes) = &mut **u;
+                let wrote = upload.write_from(chunk, again).await;
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&wrote);
+                }
+                wrote
+            }
         }
     }
 
     async fn commit(self) -> Result<FileInfo, StoreError> {
         match self {
             Self::Mem(u) => u.commit().await,
-            Self::S3(u) => u.0.commit().await,
+            Self::S3(u) => {
+                let (upload, lanes) = *u;
+                let committed = upload.commit().await;
+                if let Some(lanes) = lanes {
+                    lanes.note_failed(&committed);
+                }
+                committed
+            }
         }
     }
 
@@ -1282,13 +1353,13 @@ impl Upload for RemoteUpload {
         match self {
             Self::Mem(u) => u.flight(rest).await,
             Self::S3(u) => {
-                let (upload, landing) = &mut **u;
-                if let Some(landing) = landing {
-                    landing.at_question();
+                let (upload, lanes) = &mut **u;
+                if let Some(lanes) = lanes {
+                    lanes.at_question();
                 }
                 let flight = upload.flight(rest).await;
-                if let Some(landing) = landing {
-                    landing.answered(flight.as_ref().copied());
+                if let Some(lanes) = lanes {
+                    lanes.landing.answered(flight.as_ref().copied());
                 }
                 flight
             }

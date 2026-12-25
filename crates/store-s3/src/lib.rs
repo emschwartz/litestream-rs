@@ -79,7 +79,7 @@ pub use request::{HttpRequest, Method, Precondition, UploadId, level_prefix, obj
 pub use request::{OpenUpload, abandon_upload, abort_upload, open_uploads};
 pub use reqwest_transport::ReqwestTransport;
 pub use source::{CredentialSource, Expiring, REFRESH_BEFORE};
-pub use store::{S3Store, SystemClock, WriteStats};
+pub use store::{S3Store, SystemClock};
 #[cfg(feature = "testing")]
 pub use transport::Manual;
 pub use transport::{

@@ -4,7 +4,7 @@
 //! of the wal-index and the WAL header saw it, and at the replica's newest
 //! transaction, and says whether to continue where the newest staged file ended, continue in a
 //! restarted WAL, snapshot, or stop. It reads nothing: the reads are done by
-//! [`NewestStagedFile::load`] (or, with nothing staged, [`NewestStagedFile::load_remote`], which
+//! [`NewestStagedFile::load`] (or, with nothing staged, `NewestStagedFile::load_remote_in`, which
 //! reads the same newest staged file back from the replica) and [`Probes::read`], so every rule
 //! below can be driven from a table of inputs. Go answers the same question in
 //! `verifyWithExecutor` (`db.go:1782-1925`) with a heuristic per branch; the rules here replace two
@@ -47,7 +47,7 @@ use lsr_wal::{
 use lsr_wal::{ScanLimit, TxOutcome};
 
 use crate::fault::role::{Role, Staging};
-use crate::fault::{Fault, SnapshotCause, StopCause};
+use crate::fault::{DegradedCause, Fault, SnapshotCause};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::position::{Continuity, LastPage, Position, ReadLockHold, WalFileLen};
 use crate::source::CommittedRead;
@@ -586,8 +586,8 @@ pub enum Recovered {
         /// Why.
         cause: SnapshotCause,
     },
-    /// Stop.
-    Stop(StopCause),
+    /// The engine cannot go on from here as it stands; the cause says what it does about it.
+    Fail(DegradedCause),
 }
 
 /// Something a person should hear about, beside the decision.
@@ -639,7 +639,7 @@ pub fn recover_traced(
                 after: Some(ahead),
                 cause: SnapshotCause::BehindRemote { local: txid },
             },
-            PositionSource::Running(..) => Recovered::Stop(StopCause::OtherWriter),
+            PositionSource::Running(..) => Recovered::Fail(DegradedCause::OtherWriter),
         });
     }
     let after = Some(remote.map_or(txid, |remote| remote.max(txid)));
@@ -652,7 +652,7 @@ pub fn recover_traced(
         });
     };
     if seen.page_size != header.page_size() {
-        return plain(Recovered::Stop(StopCause::PageSizeChanged {
+        return plain(Recovered::Fail(DegradedCause::PageSizeChanged {
             was: seen.page_size,
             now: header.page_size(),
         }));

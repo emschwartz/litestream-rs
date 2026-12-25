@@ -486,23 +486,16 @@ impl Runner {
             return Ok(());
         };
         let fired0 = self.faults_fired();
-        let mut stopped = false;
-        'commits: for _ in 0..TAIL_COMMITS {
+        for _ in 0..TAIL_COMMITS {
             self.commit(2, false);
             for _ in 0..2 {
                 let (step, _) = self.step(None)?;
                 self.note_permanent();
                 match step {
                     Step::Stopped(cause) => {
-                        if !(reported == Reported::CredentialsDenied
-                            && cause == StopCause::StoreDenied)
-                        {
-                            return Err(Violation::PermanentTail {
-                                missed: Missed::Stopped(cause),
-                            });
-                        }
-                        stopped = true;
-                        break 'commits;
+                        return Err(Violation::PermanentTail {
+                            missed: Missed::Stopped(cause),
+                        });
                     }
                     Step::Degraded(cause)
                         if !reported.matches(cause) && !self.reports_damage(cause) =>
@@ -521,13 +514,13 @@ impl Runner {
         let owed = reported
             .stall_failures(fired0, self.faults_fired())
             .is_none_or(|fired| fired >= u64::from(lsr_core::STALLED_AFTER.get()));
-        if !said && !stopped && !owed {
+        if !said && !owed {
             self.report
                 .reach
                 .bump(format!("permanent.{}.too_few_failures", condition.name()));
             return self.restore_all();
         }
-        if !said && !stopped {
+        if !said {
             return Err(Violation::PermanentTail {
                 missed: Missed::NotReported(condition),
             });

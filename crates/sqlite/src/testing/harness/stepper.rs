@@ -337,7 +337,7 @@ impl<B: Backend> Stepper<B> {
 pub fn step_after_recovery(
     recovered: lsr_core::Recovered,
     position: Option<&lsr_core::Position>,
-) -> Result<Step, lsr_core::StopCause> {
+) -> Result<Step, lsr_core::DegradedCause> {
     match recovered {
         lsr_core::Recovered::Continue(position) => Ok(Step::Incremental(position)),
         lsr_core::Recovered::WalRestarted(position) => Ok(Step::NewGeneration(position)),
@@ -346,6 +346,6 @@ pub fn step_after_recovery(
             prev_timestamp: position.map(lsr_core::Position::timestamp),
             cause,
         }),
-        lsr_core::Recovered::Stop(cause) => Err(cause),
+        lsr_core::Recovered::Fail(cause) => Err(cause),
     }
 }

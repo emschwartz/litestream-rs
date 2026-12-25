@@ -61,18 +61,14 @@ pub enum Expect {
     Event(EventMatch),
     /// The engine met this cause: it stopped for it where the cause stops the engine, and a
     /// task is degraded by it otherwise.
-    Stopped(StopCause),
+    Stopped(DegradedCause),
+    /// A drain's deadline stopped the engine.
+    DrainStopped,
     /// A task that a kept-trying cause degraded recovered on the same
     /// engine. Skipped where the cause stops the engine.
     Recovered,
     /// The oracle restored and judged the replica and found nothing wrong.
     Oracle,
-}
-
-/// Whether `cause` stops the engine; the end of a drain always does.
-#[must_use]
-pub fn stops(cause: StopCause) -> bool {
-    DegradedCause::of(cause).is_none_or(DegradedCause::stops)
 }
 
 impl Expect {
@@ -102,12 +98,23 @@ impl Expect {
                 Self::Event(EventMatch::CheckpointDeferred),
                 Seen::Event(Event::CheckpointDeferred { .. }),
             ) => true,
-            (Self::Stopped(want), Seen::Stop(got)) => stops(*want) && want == got,
-            (Self::Stopped(want), Seen::Event(Event::Degraded { cause, .. })) => {
-                !stops(*want) && Some(*want) == cause.stop()
+            // Only another writer stops the engine for a cause.
+            (Self::Stopped(want), Seen::Stop(got)) => {
+                want.stops() && *got == StopCause::OtherWriter
             }
+            (Self::Stopped(want), Seen::Event(Event::Degraded { cause, .. })) => {
+                !want.stops() && want == cause
+            }
+            (Self::DrainStopped, Seen::Stop(StopCause::Shutdown)) => true,
             (Self::Recovered, Seen::Recovered(_)) | (Self::Oracle, Seen::Oracle) => true,
-            (Self::Event(_) | Self::Stopped(_) | Self::Recovered | Self::Oracle, _) => false,
+            (
+                Self::Event(_)
+                | Self::Stopped(_)
+                | Self::DrainStopped
+                | Self::Recovered
+                | Self::Oracle,
+                _,
+            ) => false,
         }
     }
 }
@@ -137,7 +144,7 @@ impl Scenario {
     pub fn keeps_trying(&self) -> bool {
         self.expect
             .iter()
-            .any(|want| matches!(want, Expect::Stopped(cause) if !stops(*cause)))
+            .any(|want| matches!(want, Expect::Stopped(cause) if !cause.stops()))
     }
 }
 
@@ -152,7 +159,7 @@ pub fn run_scenario(scenario: &Scenario) -> Result<RunReport, String> {
         allow_stop: scenario
             .expect
             .iter()
-            .any(|e| matches!(e, Expect::Stopped(_))),
+            .any(|e| matches!(e, Expect::Stopped(_) | Expect::DrainStopped)),
         write_gate: scenario.write_gate,
         ..Opts::default()
     };
@@ -693,7 +700,7 @@ pub fn vm_restore_stops_until_trust_local() -> Scenario {
             vec![Op::Restore],
         ],
         vec![
-            Expect::Stopped(StopCause::OtherWriter),
+            Expect::Stopped(DegradedCause::OtherWriter),
             Expect::Event(EventMatch::Booted(Some(CauseKind::BehindRemote))),
             Expect::Oracle,
         ],
@@ -747,7 +754,7 @@ pub fn foreign_file_while_down_stops() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+        vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle],
     );
     s.check = Some(refused_until_removed);
     s
@@ -1040,7 +1047,7 @@ pub fn wal_header_torn() -> Scenario {
 /// restores.
 #[must_use]
 pub fn vacuum_page_size_change() -> Scenario {
-    let changed = StopCause::PageSizeChanged {
+    let changed = DegradedCause::PageSizeChanged {
         was: PageSize::MIN,
         now: PageSize::new(2048).unwrap_or(PageSize::MIN),
     };
@@ -1065,7 +1072,7 @@ pub fn vacuum_page_size_change() -> Scenario {
 /// replica's page size: the restart that takes boots and replicates again.
 #[must_use]
 pub fn vacuum_page_size_change_and_back() -> Scenario {
-    let changed = StopCause::PageSizeChanged {
+    let changed = DegradedCause::PageSizeChanged {
         was: PageSize::MIN,
         now: PageSize::new(2048).unwrap_or(PageSize::MIN),
     };

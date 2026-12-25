@@ -206,8 +206,6 @@ pub struct Health {
     pub db_bytes: u64,
     /// Why the next sync is a snapshot, when it is one.
     pub resnapshot: Option<SnapshotCause>,
-    /// Checkpoints someone else ran: the application promised not to (PLAN section 6).
-    pub app_checkpoints_ran: u64,
     /// What the application's checkpoints did, those that cannot run included; read it as text
     /// through [`Health::app_notice`].
     pub app_checkpoints: AppCheckpoints,
@@ -400,7 +398,6 @@ impl Health {
             wal_synced_offset: 0,
             db_bytes: 0,
             resnapshot: None,
-            app_checkpoints_ran: 0,
             app_checkpoints: AppCheckpoints::NONE,
             counters: Counters::default(),
             fail_stop: FailStop::Pending,
