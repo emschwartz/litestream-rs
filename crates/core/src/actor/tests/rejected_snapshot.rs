@@ -149,7 +149,9 @@ fn a_rejected_snapshot_whose_delete_failed_is_written_again() {
     let [bad] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
         panic!("the rejected snapshot is still listed");
     };
-    let seen = rig.follow(&mut actor, T0, 200);
+    // The clock stops at the end of the wait: an engine that counts the bad object as its
+    // window's snapshot has nothing to do before the next window.
+    let seen: Vec<_> = (0..50).map(|_| rig.tick(&mut actor, T0 + 10_000)).collect();
     no_stop(&seen);
     let written = |tick: &&Tick| {
         matches!(

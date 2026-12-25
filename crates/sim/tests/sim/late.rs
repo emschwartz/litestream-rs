@@ -177,17 +177,22 @@ fn a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before() {
         Op::ClockJump(90_000_000),
         commit(),
     ];
-    // The same history with no fault says which upload from here is the snapshot.
+    // The same history with no fault says which upload from here is the snapshot, and which tick
+    // ends it.
     let armed = ops.len();
-    let plain = run(&[ops.as_slice(), &[Op::Settle]].concat());
-    let before = usize::try_from(plain.remote_counts[armed.saturating_sub(1)].commits).unwrap();
-    let settled = usize::try_from(plain.remote_counts[armed].commits).unwrap();
+    let ticks = |count: usize| vec![Op::Tick; count];
+    let plain = run(&[ops.as_slice(), &ticks(60)].concat());
+    let commits = |op: usize| usize::try_from(plain.remote_counts[op].commits).unwrap();
+    let before = commits(armed - 1);
     let saw = took(&plain.remote_events);
     let puts: Vec<_> = saw.iter().filter(|(what, _)| *what == "put").collect();
-    let ahead = puts[before..settled]
+    let ahead = puts[before..]
         .iter()
         .position(|put| snapshot(put))
-        .unwrap_or_else(|| panic!("no snapshot in puts {before} to {settled}: {saw:?}"));
+        .unwrap_or_else(|| panic!("no snapshot after put {before}: {saw:?}"));
+    let ends = (armed..armed + 60)
+        .find(|op| commits(*op) > before + ahead)
+        .expect("a tick puts the snapshot");
 
     ops.extend([
         Op::StoreFault {
@@ -197,12 +202,12 @@ fn a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before() {
             shape: FaultShape::SizeMismatch,
         },
         Op::HttpFault(HttpFault::LandsLate(HttpShape::DeleteObjects)),
-        Op::Settle,
     ]);
-    // Past the snapshot's wait, inside the same day.
-    for _ in 0..2 {
-        ops.extend([Op::ClockJump(60_000), commit(), Op::Settle]);
-    }
+    ops.extend(ticks(ends - armed + 1));
+    // Committed in the snapshot's wait, so the retry writes a later key and the late delete
+    // cannot take it.
+    ops.push(commit());
+    ops.extend(ticks(40));
     ops.extend([Op::LandLate(0), Op::Restore]);
     let report = run(&ops);
     let saw = took(&report.remote_events);
@@ -218,8 +223,20 @@ fn a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before() {
         .unwrap_or_else(|| panic!("the delete of {short} never landed: {saw:?}"));
     let again = saw[..landed]
         .iter()
-        .any(|put| snapshot(put) && put.1[0].range().max() > short.range().max());
-    assert!(again, "no snapshot after {short}: {saw:?}");
+        .find(|put| snapshot(put) && put.1[0].range().max() > short.range().max())
+        .unwrap_or_else(|| panic!("no snapshot after {short}: {saw:?}"))
+        .1[0];
+    // In the same snapshot window, a day by default: an engine that takes the short object for
+    // the window's snapshot writes one too, in the next.
+    let day = |wanted: lsr_core::FileKey| {
+        let put_at = |event: &RecorderEvent| match event {
+            RecorderEvent::Put { key, at, .. } if *key == wanted => Some(at.unix_millis()),
+            RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
+        };
+        let at = report.remote_events.iter().find_map(put_at);
+        at.unwrap_or_else(|| panic!("no put of {wanted}: {saw:?}")) / 86_400_000
+    };
+    assert_eq!(day(again), day(short), "{again} after {short}: {saw:?}");
 }
 
 /// A snapshot is stamped when its upload begins and sent over several ticks. Here its put times
