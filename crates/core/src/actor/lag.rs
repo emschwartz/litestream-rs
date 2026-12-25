@@ -37,7 +37,7 @@ impl Actor {
         }
         if !self.kept.listed {
             self.kept.refused_at_boot = matches!(fault, Some(Fault::StoreDenied));
-            // A refusal ends the run: it holds until healed, and what follows starts afresh.
+            // A refusal ends the run: it holds while it lasts, and what follows starts afresh.
             self.kept.boot_failing_since = if self.kept.refused_at_boot {
                 None
             } else {

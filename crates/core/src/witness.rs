@@ -89,9 +89,8 @@ pub(crate) enum Base<'a, S> {
 
 /// The boot's one pass over the staged level-0 files the replica may still need: from the
 /// replica's newest transaction on (every one when the replica is empty, or was not asked),
-/// oldest first. Each file is read whole once, and that read verifies it, mints the token of
-/// a pending file (one above `confirmed`), compares its pages with what `wal` holds in its
-/// range. The first pending file must
+/// oldest first. Each file is read whole once, and that read verifies it and compares its
+/// pages with what `wal` holds in its range. The first pending file (one above `confirmed`) must
 /// start at the first frame or follow the replica's newest file. Where that file ended is read
 /// from staging when it is still there, else from the replica as `base` says
 /// (`docs/decisions/D766.md`). The pass ends at the first file that cannot stay, or that the

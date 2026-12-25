@@ -17,8 +17,9 @@
 //! or none at all, is an empty replica to a restore, as Go's file replica lists it
 //! (it ends as [`Skip::NoLtxFolder`] or [`CliError::NoLtxFolder`], so the reason is
 //! named); `verify` still refuses it as a wrong path. `--dry-run` runs
-//! the restore's own checks of the output read-only (`preflight`), lists and plans
-//! exactly as the restore does, and stops before the first write; as in Go
+//! the restore's own checks of the output read-only (`preflight`), plans with the restore's
+//! planner over a whole listing (the restore lists only as far as a timestamp's chain needs),
+//! and stops before the first write; as in Go
 //! (`cmd/litestream/restore.go:119-122`) it ignores `--if-replica-exists`, so an
 //! empty replica is refused there. With a replica URL and `--timestamp`, an empty replica is
 //! a skip too, as in Go v0.5.21 ([`CliError::NoBackupsFound`] before). Every way a restore ends

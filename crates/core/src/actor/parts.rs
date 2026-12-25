@@ -510,8 +510,8 @@ pub(super) struct Engine {
     /// What the last snapshot step read, when the wal-index was reset ahead of the WAL header
     /// then; `None` after a snapshot under any other read.
     pub(super) snapshot_read: Option<ResetRead>,
-    /// The created-at times of the files this engine put, as the store answered: what
-    /// retention ages them by without asking again.
+    /// The files this engine put, each at the length the store acknowledged: what shows
+    /// another writer's put over one of them.
     pub(super) known: Known,
     /// When the last sync step began, for [`super::ActorConfig::sync_interval`].
     pub(super) synced_at: Option<Timestamp>,

@@ -34,8 +34,8 @@ pub enum SourceError {
     /// The disk has no room.
     #[error("the disk is full")]
     DiskFull,
-    /// An fsync failed: the bytes it covered may not be durable, so a caller
-    /// writes them again from scratch and never fsyncs the old file twice.
+    /// An fsync failed: the bytes it covered may not be durable, and a later
+    /// fsync that succeeds proves nothing about them ([`WalSource::sync`]).
     #[error("fsync failed")]
     FsyncFailed,
     /// SQLite reported busy, or the wal-index header is mid-update (its two copies differ).
@@ -204,13 +204,13 @@ pub trait PageSource {
     ///
     /// # Errors
     /// [`SourceError::Short`] when the file ends inside the page (Go ignores
-    /// short reads, `db.go:2493`); others when the read fails.
+    /// short reads, `db.go:2999`); others when the read fails.
     fn read_page(&mut self, pgno: PageNo, buf: &mut [u8]) -> Result<(), SourceError>;
 }
 
 /// How hard a checkpoint tries. Go's own policy uses only PASSIVE and TRUNCATE
-/// (`db.go:1524`, `1546`, `1555`, `1580`); its RESTART and FULL path
-/// (`db.go:2743-2751`) is dropped. The other two here are the protocol's own PASSIVEs.
+/// (`db.go:1986`, `2008`, `2017`, `2042`); its RESTART and FULL path
+/// (`db.go:3262-3270`) is dropped. The other two here are the protocol's own PASSIVEs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointMode {
     /// Copy what no reader needs and return.
@@ -236,7 +236,7 @@ pub enum CheckpointMode {
 
 /// What a checkpoint reported: SQLite's three result columns, plus the epoch
 /// of the read transaction retaken afterwards. Go discards `busy`
-/// (`db.go:2838-2848`); here the caller decides.
+/// (`db.go:3365-3375`); here the caller decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointRun {
     /// The checkpoint could not finish.
@@ -248,7 +248,7 @@ pub struct CheckpointRun {
     /// The epoch of the read transaction retaken after the checkpoint.
     pub epoch: ReadLockHold,
     /// For a TRUNCATE: no other copy of SQLite in this process had the database's wal-index
-    /// open, before the call or after it. Another copy keeps locks of its own, which the
+    /// open when the call returned. Another copy keeps locks of its own, which the
     /// engine's read cannot hold back, so without this a TRUNCATE proves nothing. Always true
     /// for the other modes.
     pub one_sqlite: bool,
@@ -274,7 +274,7 @@ impl Barrier {
 
 /// Everything the checkpoint protocol does to SQLite besides reading.
 pub trait Checkpointer {
-    /// `BEGIN; INSERT INTO _litestream_lock (id) VALUES (1)` (Go `db.go:2660-2674`).
+    /// `BEGIN; INSERT INTO _litestream_lock (id) VALUES (1)` (Go `db.go:3164-3178`).
     ///
     /// # Errors
     /// [`SourceError::Busy`] when a writer holds the lock; [`SourceError::WritesHeld`] while
@@ -288,7 +288,7 @@ pub trait Checkpointer {
     fn end_barrier(&mut self, barrier: Barrier) -> Result<(), SourceError>;
 
     /// Releases the read transaction, runs `PRAGMA wal_checkpoint(mode)`, then
-    /// takes the read transaction again (Go `db.go:2805-2849`). A TRUNCATE instead runs on the
+    /// takes the read transaction again (Go `db.go:3328-3376`). A TRUNCATE instead runs on the
     /// writer connection and keeps the read transaction: the epoch does not move, and the
     /// engine's read makes it busy when anything was committed since that read began.
     ///
@@ -306,7 +306,7 @@ pub trait Checkpointer {
     /// [`SourceError::ReadTxLost`] when the retake fails; others on failure.
     fn renew_read(&mut self) -> Result<ReadLockHold, SourceError>;
 
-    /// Writes the frame that moves the WAL past the checkpoint (Go `db.go:1667`).
+    /// Writes the frame that moves the WAL past the checkpoint (Go `db.go:2129`).
     ///
     /// # Errors
     /// [`SourceError::WritesHeld`] while the replicator holds the application's writes;

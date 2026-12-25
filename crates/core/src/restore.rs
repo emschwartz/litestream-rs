@@ -1129,8 +1129,9 @@ async fn start<S: ObjectStore, K: DatabaseSink>(
 
 /// Reads `info` as the start of the database. It is kept (`Some`) only when its pages are
 /// every page from 1 to its commit, so that no earlier file can add to it. The first page out
-/// of that sequence ends the read (`None`), at the cost of the bytes up to it and one read more
-/// than Go makes; the size gate in [`ContiguousChain::whole_candidate`] keeps that rare.
+/// of that sequence ends the read (`None`), at the cost of the bytes up to it and the reads
+/// that fetched them, a window of spans for a large file, none of which Go makes; the size
+/// gate in [`ContiguousChain::whole_candidate`] keeps that rare.
 async fn apply_whole<S: ObjectStore, K: DatabaseSink>(
     store: &S,
     info: &FileInfo,
