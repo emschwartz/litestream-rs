@@ -102,10 +102,10 @@ impl FrameCheck {
 
 /// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:2441-2485`).
 ///
-/// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, so
-/// after a snapshot the size of the database each sync decodes the snapshot again
-/// (benbjohnson/litestream#1508); here each sync after the boot resumes from the
-/// [`FrameCursor`] the match yields and reads no staged file (pinned by the actor test
+/// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, from
+/// the page it kept (`lastLTXPage`), and decodes the file only when it kept none; here each
+/// sync after the boot resumes from the [`FrameCursor`] the match yields and reads no staged
+/// file (pinned by the actor test
 /// `a_boot_reads_the_newest_staged_file_once_and_syncs_after_it_read_none_of_it`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastPageCheck {
@@ -594,8 +594,8 @@ pub enum Recovered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoverEvent {
     /// Frames already replicated are gone from the local WAL: a power loss
-    /// under `synchronous=NORMAL`. Loud, because the replica keeps transactions
-    /// the database lost.
+    /// under `synchronous=NORMAL`. The replica keeps transactions the database
+    /// lost; only the snapshot's cause reports it.
     LocalRewound {
         /// The newest staged file's end.
         synced: WalOffset,
@@ -717,13 +717,15 @@ impl Seen {
 ///
 /// A running position pinned in this read-lock hold follows the new
 /// generation from its first frame when no commit can have gone with the old
-/// one. While the hold lasts SQLite changes generation in two ways only. A
+/// one. While the hold lasts SQLite changes generation in three ways. A
 /// restart (`walRestartLog`) needs every frame backfilled: a read mark above 0
 /// blocks it, and read mark 0 blocks every backfill (a checkpoint needs that
 /// mark exclusively), so under either it happens at most once, from the
-/// generation the position was pinned in, and gives `salt1 + 1`. The first
-/// frame written to a generation with no frames writes a new header
-/// (`sqlite3WalFrames`), with fresh random salts when the checkpoint sequence
+/// generation the position was pinned in, and gives `salt1 + 1`. A TRUNCATE
+/// checkpoint restarts the same way (`walRestartHdr`) and, over a generation
+/// with no frame, again on every call: nothing is lost there, and `salt1`
+/// skips. The first frame written to a generation with no frames writes a new
+/// header (`sqlite3WalFrames`), with fresh random salts when the checkpoint sequence
 /// is 0 (a WAL that never restarted, as after a crash): nothing committed is
 /// lost when the pinned generation held no frame, and the new generation is
 /// then itself either empty (another such header can follow, losing nothing)

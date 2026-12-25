@@ -18,8 +18,7 @@
 //!   ([`Course::booted`]), and the upload state stays unknown.
 //! - Boot attempts go on, paced by the upload task, whose state reports the store's fault;
 //!   the sync task is the local steps'. The boot that lists the replica judges it exactly as
-//!   a boot from nothing does and assigns a whole new engine with its own witness tokens, so
-//!   no token of this course outlives it.
+//!   a boot from nothing does and assigns a whole new engine.
 //! - A step that says the WAL no longer continues staging ends the course: only a boot
 //!   numbers a snapshot. So does a boot attempt that deleted staged files before it failed, or
 //!   whose listing shows the replica above staging.

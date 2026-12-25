@@ -34,8 +34,8 @@ pub enum SourceError {
     /// The disk has no room.
     #[error("the disk is full")]
     DiskFull,
-    /// An fsync failed: the bytes it covered may not be durable, so a caller
-    /// writes them again from scratch and never fsyncs the old file twice.
+    /// An fsync failed: the bytes it covered may not be durable, and a later
+    /// fsync that succeeds proves nothing about them ([`WalSource::sync`]).
     #[error("fsync failed")]
     FsyncFailed,
     /// SQLite reported busy, or the wal-index header is mid-update (its two copies differ).
@@ -248,7 +248,7 @@ pub struct CheckpointRun {
     /// The epoch of the read transaction retaken after the checkpoint.
     pub epoch: ReadLockHold,
     /// For a TRUNCATE: no other copy of SQLite in this process had the database's wal-index
-    /// open, before the call or after it. Another copy keeps locks of its own, which the
+    /// open when the call returned. Another copy keeps locks of its own, which the
     /// engine's read cannot hold back, so without this a TRUNCATE proves nothing. Always true
     /// for the other modes.
     pub one_sqlite: bool,
