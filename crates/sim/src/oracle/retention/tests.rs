@@ -54,7 +54,7 @@ fn three_days() -> Vec<RecorderEvent> {
 fn after(deleted: RecorderEvent, exempt: &[FileKey]) -> Result<DeletesJudged, Violation> {
     let mut events = three_days();
     events.push(deleted);
-    deletes(events, WINDOWS, exempt, &[])
+    deletes(events, WINDOWS, exempt, &[], &[])
 }
 
 /// The checker can fail. At hour 60 the oldest kept snapshot ends at 30 and the one before it at
@@ -94,7 +94,7 @@ fn inside_the_window_of_the_first_snapshot_no_file_may_go() {
     let mut events = vec![put(9, 1, 10, 0), put(1, 2, 5, 0)];
     events.push(delete(&[fkey(1, 2, 5)], 20));
     assert_eq!(
-        deletes(events, WINDOWS, &[], &[]),
+        deletes(events, WINDOWS, &[], &[], &[]),
         Err(Violation::RetentionCutsRestores {
             key: fkey(1, 2, 5),
             unpromised: None,
@@ -110,9 +110,9 @@ fn a_deleted_snapshot_frees_only_what_lies_below_its_end() {
     let mut events = three_days();
     events.push(delete(&gone, 60));
     events.push(delete(&[fkey(1, 16, 20)], 60));
-    deletes(events.clone(), WINDOWS, &[], &[]).unwrap();
+    deletes(events.clone(), WINDOWS, &[], &[], &[]).unwrap();
     events.push(delete(&[fkey(1, 21, 25)], 60));
-    deletes(events, WINDOWS, &[], &[]).unwrap_err();
+    deletes(events, WINDOWS, &[], &[], &[]).unwrap_err();
     let together = [gone[0], gone[1], fkey(1, 21, 25)];
     after(delete(&together, 60), &[]).unwrap_err();
 }
@@ -154,14 +154,14 @@ fn a_file_created_in_the_second_the_window_ends_may_go() {
             at: Timestamp::from_unix_millis(high),
             high: Timestamp::from_unix_millis(high),
         };
-        deletes(vec![snapshot(created_at), delete], WINDOWS, &[], &[])
+        deletes(vec![snapshot(created_at), delete], WINDOWS, &[], &[], &[])
     };
     let boundary = high - window;
     assert_eq!(
         judged(boundary + 900),
         Ok(DeletesJudged {
             aged: 1,
-            compacted: 0
+            ..DeletesJudged::default()
         })
     );
     assert!(matches!(
@@ -204,7 +204,7 @@ fn judged_at(put: RecorderEvent, high: i64, windows: Windows) -> Result<DeletesJ
         at: Timestamp::from_unix_millis(high),
         high: Timestamp::from_unix_millis(high),
     };
-    deletes(vec![put, delete], windows, &[], &[])
+    deletes(vec![put, delete], windows, &[], &[], &[])
 }
 
 /// An engine whose clock stepped back stamps its files with the newest time it read, ahead of
@@ -276,7 +276,7 @@ fn a_file_put_over_by_another_writer_is_aged_by_that_put() {
             key,
             at: Timestamp::from_unix_millis(at),
         };
-        deletes(events.clone(), windows, &[], &[over])
+        deletes(events.clone(), windows, &[], &[over], &[])
     };
     assert_eq!(judged(1, key, 349_000).unwrap().aged, 1);
     for (place, key, at) in [
@@ -345,6 +345,6 @@ fn a_snapshot_deleted_in_the_second_the_window_ends_frees_the_files_below_it() {
             high: Timestamp::from_unix_millis(high),
         },
     ];
-    let judged = deletes(events, WINDOWS, &[], &[]).unwrap();
+    let judged = deletes(events, WINDOWS, &[], &[], &[]).unwrap();
     assert_eq!((judged.aged, judged.compacted), (1, 1));
 }

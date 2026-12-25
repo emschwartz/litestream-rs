@@ -320,7 +320,19 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     ),
     (
         "check.lost",
-        "acknowledged transactions the replica legitimately lost: only a lying disk or a bucket rollback loses one, and the boot no longer deletes staged files the WAL cannot vouch for",
+        "acknowledged transactions the replica legitimately lost: only a lying disk, a bucket rollback or a late delete of a file written again loses one, and the boot no longer deletes staged files the WAL cannot vouch for",
+    ),
+    (
+        "check.deletes.at_send",
+        "merged files whose late delete passes only because it is judged as of its send (docs/decisions/D784.md); as rare as `late_delete.took_a_file_under_one`, and `run::tests::late::a_late_retention_delete_is_judged_by_the_snapshot_that_stood_when_it_was_sent` holds it",
+    ),
+    (
+        "late_delete.took_a_rewritten_key",
+        "a delete landing late on a key the store had reported wrong and the engine wrote again (docs/decisions/D446.md); it needs four coincidences, and `late::a_late_delete_of_a_snapshot_written_again_loses_it_and_restores_refuse` holds it",
+    ),
+    (
+        "late_delete.took_a_file_under_one",
+        "a second late delete taking a file the lost copy covered (docs/decisions/D784.md); rarer still, and `run::tests::late::a_late_retention_delete_after_a_rewritten_snapshot_was_lost_is_judged_by_the_same_loss` holds it",
     ),
     (
         "check.damaged",
