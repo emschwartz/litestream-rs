@@ -7,7 +7,7 @@
 //! [`NewestStagedFile::load`] (or, with nothing staged, `NewestStagedFile::load_remote_in`, which
 //! reads the same newest staged file back from the replica) and [`Probes::read`], so every rule
 //! below can be driven from a table of inputs. Go answers the same question in
-//! `verifyWithExecutor` (`db.go:1782-1925`) with a heuristic per branch; the rules here replace two
+//! `verifyWithExecutor` (`db.go:2271-2403`) with a heuristic per branch; the rules here replace two
 //! of those heuristics with the read-transaction proof of [`Continuity`].
 //!
 //! Rules, first match wins: 1 no newest staged file, 2 replica ahead, 3 newest staged file unreadable,
@@ -100,7 +100,7 @@ impl FrameCheck {
     }
 }
 
-/// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:1963-2007`).
+/// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:2441-2485`).
 ///
 /// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, so
 /// after a snapshot the size of the database each sync decodes the snapshot again
@@ -169,7 +169,7 @@ impl NewestStagedFile {
     /// further than its committed end (the wal-index read the boot took with it).
     ///
     /// The whole file is decoded and verified, as Go's `Decoder.Verify` does
-    /// (`db.go:715`), in bounded reads. `None` when the directory holds no file.
+    /// (`db.go:967`), in bounded reads. `None` when the directory holds no file.
     ///
     /// # Errors
     /// A [`Fault`] for a staging store error (`Fault::from_staging`) or a failed WAL read.

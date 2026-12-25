@@ -691,7 +691,7 @@ impl Actor {
     }
 
     /// A boot step failed: the boot ends and is retried. The attempt is a sync step that
-    /// failed, as Go counts the `init` its sync runs first (`db.go:1360-1376`, `db.go:1210`),
+    /// failed, as Go counts the `init` its sync runs first (`db.go:1811-1827`, `db.go:1567`),
     /// which is where a store that refuses the credentials or cannot be reached shows in
     /// `litestream_sync_error_count`; Go's later upload failures are only logged. `took` is the
     /// attempt's time on the engine's clock.

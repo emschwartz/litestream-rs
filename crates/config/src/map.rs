@@ -5,17 +5,17 @@
 //!
 //! Every setting carries Go's value, default included, rather than the
 //! library's own default, so the replicator does what Go would:
-//! - `meta-path`, else Go's `.<name>-litestream` beside the database (`db.go:342`),
+//! - `meta-path`, else Go's `.<name>-litestream` beside the database (`db.go:359`),
 //!   always written into [`Config::meta_dir`], so a Go meta directory is the one used.
 //! - `monitor-interval` (Go 1 s) is the WAL poll. Go's zero turns its monitor off
 //!   and nothing is ever synced; litestream-rs refuses it rather than replicate nothing.
 //! - `sync-interval` (Go 1 s) is the first retry wait, doubling to 5 minutes, as
 //!   Go's replica backoff (`replica.go:449-456`). Go also uploads only once per
 //!   sync interval; litestream-rs uploads on the poll that staged the file.
-//! - `checkpoint-interval` (Go 1 m; zero or less is off, `db.go:1571`),
+//! - `checkpoint-interval` (Go 1 m; zero or less is off, `db.go:2033`),
 //!   `min-checkpoint-page-count` (Go 1000; zero or less Go refuses at open,
-//!   `db.go:872`), `truncate-page-n` (Go's zero is
-//!   121359 and less than zero is off, `db.go:1599-1608`).
+//!   `db.go:1134`), `truncate-page-n` (Go's zero is
+//!   121359 and less than zero is off, `db.go:2061-2070`).
 //! - `max-sync-wal-bytes` (Go 64 MiB; zero or less is no cap, `wal_reader.go:241`)
 //!   and `max-sync-ltx-files` (Go 256; zero or less is all, `replica.go:208`).
 //! - `levels`, `snapshot`, `l0-retention` (zero keeps level 0),
@@ -432,7 +432,7 @@ fn one(
     })
 }
 
-/// Go's `.<name>-litestream` beside the database (`db.go:342`, `litestream.go:20`).
+/// Go's `.<name>-litestream` beside the database (`db.go:359`, `litestream.go:20`).
 #[must_use]
 pub fn default_meta(database: &Path) -> Option<PathBuf> {
     let name = database.file_name()?.to_str()?;

@@ -1,7 +1,7 @@
 //! The checkpoint, the write barrier and the sequence bump.
 //!
 //! A PASSIVE checkpoint runs on the reader through `sqlite3_wal_checkpoint_v2`, after its
-//! read transaction ends and before it is retaken, as Go defers the retake (`db.go:2805-2849`).
+//! read transaction ends and before it is retaken, as Go defers the retake (`db.go:3328-3376`).
 //! Ending and retaking is what moves the [`ReadLockHold`]. A TRUNCATE runs on the writer
 //! connection instead and leaves the read transaction, and so the hold, as it was: the engine's
 //! read is what makes a TRUNCATE busy when anything was committed since the hold began
