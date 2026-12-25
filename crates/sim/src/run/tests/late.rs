@@ -552,12 +552,41 @@ fn a_restore_after_a_late_delete_of_a_rewritten_key_is_judged_by_the_loss() {
     }
 }
 
-/// Two snapshots on the replica, the first and the one that a drain ends with after a second
-/// commit of `pages` pages: the older and the newer, with the newer's bytes.
+/// Drains, and leaves a snapshot of the newest transaction, put once. Settling can carry the clock
+/// into the next snapshot window, and the engine then took one already: a drain asked for a
+/// snapshot would write that key again under a later time, which the judge of keys written once
+/// refuses.
+fn end_with_snapshot(runner: &mut Runner) {
+    let held = runner.w.remote_raw.stored();
+    let newest = held.iter().map(|file| file.key.range().max()).max();
+    let taken = (held.iter())
+        .any(|file| file.key.level().is_snapshot() && Some(file.key.range().max()) == newest);
+    let drain = if taken {
+        Op::Shutdown
+    } else {
+        Op::ShutdownWithSnapshot
+    };
+    apply_all(runner, &[drain]);
+    let mut put: Vec<_> = (runner.w.remote_recorder.events().iter())
+        .filter_map(|event| match event {
+            crate::RecorderEvent::Put { key, .. } => Some(*key),
+            crate::RecorderEvent::Delete { .. } => None,
+        })
+        .filter(|key| key.level().is_snapshot())
+        .collect();
+    let puts = put.len();
+    put.sort_unstable();
+    put.dedup();
+    assert_eq!(put.len(), puts, "a snapshot was put twice: {put:?}");
+}
+
+/// Two snapshots on the replica, the first and one taken after a second commit of `pages` pages:
+/// the older and the newer, with the newer's bytes.
 fn two_snapshots(pages: u8) -> (Runner, [lsr_core::FileKey; 2], Vec<u8>) {
     let mut runner = s3_runner(Opts::default());
     let second = Op::Commit { pages, grow: true };
-    apply_all(&mut runner, &[second, Op::Settle, Op::ShutdownWithSnapshot]);
+    apply_all(&mut runner, &[second, Op::Settle]);
+    end_with_snapshot(&mut runner);
     let held: Vec<_> = (runner.w.remote_raw.stored().iter())
         .map(|file| file.key)
         .filter(|key| key.level().is_snapshot())
@@ -763,8 +792,7 @@ fn a_delete_of_the_last_snapshot_sent_after_the_loss_is_not_excused() {
 }
 
 /// The same two late deletes, but the store never reported the rewritten snapshot wrong: the
-/// engine had no reason to delete it, so nothing excuses the loss. The judge of keys written once
-/// refuses the run before the restore is asked, so what the late deletes left is read too.
+/// engine had no reason to delete it, so nothing excuses the loss.
 #[test]
 fn two_late_deletes_of_snapshots_never_distrusted_are_not_excused() {
     let (mut runner, [older, newer], bytes) = two_snapshots(1);
@@ -777,11 +805,7 @@ fn two_late_deletes_of_snapshots_never_distrusted_are_not_excused() {
     let reach = &runner.report.reach;
     assert_eq!(reach.get("late_delete.took_a_rewritten_key"), 0);
     assert_eq!(reach.get("late_delete.took_a_file_under_one"), 0);
-    let violation = runner.apply(&Op::Restore).unwrap_err().to_string();
-    assert!(
-        violation.contains("was put again with other bytes"),
-        "{violation}"
-    );
+    refused_with_no_snapshot(&mut runner);
 }
 
 /// A late delete of the only snapshot, never distrusted and never put again, with nothing lost
@@ -837,14 +861,10 @@ const TWO_DAYS: i64 = 52 * 3_600_000;
 fn snapshots_apart(millis: i64) -> Aged {
     let mut runner = s3_runner(Opts::default());
     let apart = Op::ClockJump(millis);
-    apply_all(
-        &mut runner,
-        &[commit_op(), Op::Settle, Op::ShutdownWithSnapshot],
-    );
-    apply_all(
-        &mut runner,
-        &[commit_op(), Op::Settle, apart, Op::ShutdownWithSnapshot],
-    );
+    apply_all(&mut runner, &[commit_op(), Op::Settle]);
+    end_with_snapshot(&mut runner);
+    apply_all(&mut runner, &[commit_op(), Op::Settle, apart]);
+    end_with_snapshot(&mut runner);
     let held: Vec<_> = (runner.w.remote_raw.stored().iter())
         .map(|file| file.key)
         .collect();
