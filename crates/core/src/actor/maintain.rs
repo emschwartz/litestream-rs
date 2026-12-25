@@ -591,7 +591,9 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         if fault.leaves_bad_snapshot() {
-            // One try: the retry writes the snapshot again, over a key that is left (D612).
+            // One try: the retry writes the snapshot again, over a key that is left (D612). Go
+            // makes no such upload: it leaves the bad object listed as its snapshot, and
+            // retention deletes the sound one before it (`docs/decisions/D783.md`).
             drop(crate::publish::remove_one(remote, key, Why::RejectedSnapshot).await);
         }
         let waiter = self.job_waiter(job, now);

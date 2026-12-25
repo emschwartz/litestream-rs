@@ -834,6 +834,43 @@ fn a_snapshot_begun_in_the_window_before_leaves_this_one_open() {
     assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
 }
 
+/// A snapshot the store rejected may still be listed, inside its window and at the newest
+/// transaction. It is taken again after its wait, also when a later try fails another way, until
+/// one is written. A failure that left no bad object leaves the listed snapshot standing
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_rejected_snapshot_that_is_still_listed_is_taken_again_after_its_wait() {
+    for pos in [3, 4] {
+        let i = converged(T0, 3, pos);
+        let ask = |state: &mut MaintainState, now| due_state(&i, at(now), &defaults(), None, state);
+        let mut state = MaintainState::default();
+        state.record_snapshot(at(T0), Some(&Fault::UploadAmbiguous));
+        assert_eq!(
+            ask(&mut state, T0 + 5000),
+            Due::Wait {
+                until: Some(at(T0 + 10_000)),
+                held: None
+            }
+        );
+        let again = Due::Run(Job::Snapshot(SnapshotJob {
+            after: Some(txid(3)),
+            through: txid(pos),
+            from: None,
+        }));
+        assert_eq!(ask(&mut state, T0 + 10_000), again);
+        state.record_snapshot(at(T0 + 10_000), Some(&Fault::StoreTransient));
+        assert_eq!(ask(&mut state, T0 + 30_000), again);
+        state.record_snapshot(at(T0 + 30_000), None);
+        let written = ask(&mut state, T0 + 31_000);
+        assert!(matches!(written, Due::Wait { .. }), "{written:?}");
+
+        let mut state = MaintainState::default();
+        state.record_snapshot(at(T0), Some(&Fault::StoreTransient));
+        let stands = ask(&mut state, T0 + 10_000);
+        assert!(matches!(stands, Due::Wait { .. }), "{stands:?}");
+    }
+}
+
 #[test]
 fn an_old_snapshot_and_a_newer_position_ask_for_a_new_snapshot() {
     let i = converged(T0 - 1000, 3, 4);

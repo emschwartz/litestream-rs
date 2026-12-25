@@ -130,6 +130,40 @@ fn a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again() {
     assert_eq!(restored(&rig), 1);
 }
 
+/// The one delete of a rejected snapshot fails, so the bad object stays listed. The snapshot is
+/// written again over it after its wait, in the same window and with no new commit
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_rejected_snapshot_whose_delete_failed_is_written_again() {
+    let (mut rig, mut actor) = before_first_snapshot();
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: CorruptCause::PartCountMismatch { sent: 2 },
+        });
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
+    rig.tick(&mut actor, T0);
+    let [bad] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
+        panic!("the rejected snapshot is still listed");
+    };
+    let seen = rig.follow(&mut actor, T0, 200);
+    no_stop(&seen);
+    let written = |tick: &&Tick| {
+        matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Snapshot(info),
+                ..
+            }) if info.key == bad.key
+        )
+    };
+    assert_eq!(seen.iter().filter(written).count(), 1, "{seen:?}");
+    assert_eq!(restored(&rig), 1);
+}
+
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object. A part the store refused against its
 /// checksum is such a failure, and so is a file a directory store found short before its rename.
