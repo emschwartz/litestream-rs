@@ -142,41 +142,84 @@ fn a_short_upload_sends_no_delete_that_could_land_late() {
 }
 
 /// The store takes a snapshot one byte short, and the answer to the engine's one delete of it is
-/// lost. The short object stays listed inside the current snapshot window, but the job failed: it
-/// is retried after its level's wait, and only then does retention delete the older snapshot. So
-/// when the old delete reaches the bucket, a restore of the latest state still has a snapshot to
-/// start from.
+/// lost. The short object stays listed inside the current snapshot window, but the job failed, so
+/// the snapshot is taken again after its wait. When the old delete then reaches the bucket, a
+/// restore of the latest state still has a snapshot to start from, though retention has deleted
+/// the one from the day before (`docs/decisions/D783.md`).
 #[test]
 fn a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before() {
-    let mut ops = vec![commit()];
-    ops.extend(std::iter::repeat_n(Op::Tick, 3));
-    ops.push(commit());
-    ops.extend(std::iter::repeat_n(Op::Tick, 2));
-    // The next day's snapshot is due once the levels are compacted.
-    ops.push(Op::ClockJump(86_400_000));
-    ops.extend(std::iter::repeat_n(Op::Tick, 7));
+    use lsr_sim::store::RecorderEvent;
+    let opts = Opts {
+        record: true,
+        ..s3()
+    };
+    let run = |ops: &[Op]| {
+        run_ops(Seed::new(1), ops, &opts).unwrap_or_else(|failure| panic!("{failure}: {ops:?}"))
+    };
+    // What the bucket took, in order: the keys put and the keys deleted.
+    let took = |events: &[RecorderEvent]| -> Vec<(&'static str, Vec<lsr_core::FileKey>)> {
+        let one = |event: &RecorderEvent| match event {
+            RecorderEvent::Put { key, .. } => ("put", vec![*key]),
+            RecorderEvent::Delete { keys, .. } => ("delete", keys.clone()),
+        };
+        events.iter().map(one).collect()
+    };
+    let snapshot = |(what, keys): &(&str, Vec<lsr_core::FileKey>)| {
+        *what == "put" && keys.iter().all(|key| key.level().is_snapshot())
+    };
+
+    // A day and an hour on, the next snapshot is due and the one before it is past retention.
+    let mut ops = vec![
+        commit(),
+        Op::Settle,
+        commit(),
+        Op::Settle,
+        Op::ClockJump(90_000_000),
+        commit(),
+    ];
+    // The same history with no fault says which upload from here is the snapshot.
+    let armed = ops.len();
+    let plain = run(&[ops.as_slice(), &[Op::Settle]].concat());
+    let before = usize::try_from(plain.remote_counts[armed.saturating_sub(1)].commits).unwrap();
+    let settled = usize::try_from(plain.remote_counts[armed].commits).unwrap();
+    let saw = took(&plain.remote_events);
+    let puts: Vec<_> = saw.iter().filter(|(what, _)| *what == "put").collect();
+    let ahead = puts[before..settled]
+        .iter()
+        .position(|put| snapshot(put))
+        .unwrap_or_else(|| panic!("no snapshot in puts {before} to {settled}: {saw:?}"));
+
     ops.extend([
         Op::StoreFault {
             target: Target::Remote,
             op: StoreOp::Upload,
-            ahead: 0,
+            ahead: u16::try_from(ahead).unwrap(),
             shape: FaultShape::SizeMismatch,
         },
         Op::HttpFault(HttpFault::LandsLate(HttpShape::DeleteObjects)),
-        Op::Tick,
+        Op::Settle,
     ]);
-    // Past the snapshot's wait and whole listings, inside the same day.
-    for _ in 0..3 {
-        ops.extend([Op::ClockJump(1_000_000), commit()]);
-        ops.extend(std::iter::repeat_n(Op::Tick, 6));
+    // Past the snapshot's wait, inside the same day.
+    for _ in 0..2 {
+        ops.extend([Op::ClockJump(60_000), commit(), Op::Settle]);
     }
     ops.extend([Op::LandLate(0), Op::Restore]);
-    let report = run_ops(Seed::new(1), &ops, &s3()).unwrap_or_else(|failure| panic!("{failure}"));
+    let report = run(&ops);
+    let saw = took(&report.remote_events);
     let [short] = report.remote_damaged[..] else {
-        panic!("the store damaged {:?}", report.remote_damaged);
+        panic!("damaged {:?}: {saw:?}", report.remote_damaged);
     };
-    assert_eq!(short.level().get(), 9, "{short}");
+    assert!(short.level().is_snapshot(), "{short}: {saw:?}");
     assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+    // The late delete took the short object and nothing else, after a later snapshot went up.
+    let landed = saw
+        .iter()
+        .position(|event| *event == ("delete", vec![short]))
+        .unwrap_or_else(|| panic!("the delete of {short} never landed: {saw:?}"));
+    let again = saw[..landed]
+        .iter()
+        .any(|put| snapshot(put) && put.1[0].range().max() > short.range().max());
+    assert!(again, "no snapshot after {short}: {saw:?}");
 }
 
 /// A snapshot is stamped when its upload begins and sent over several ticks. Here its put times
