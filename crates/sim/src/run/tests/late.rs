@@ -947,6 +947,10 @@ fn a_file_past_the_older_snapshot_in_the_same_late_request_still_cuts_restores()
         for _ in 0..2 {
             assert!(runner.land_late(0).unwrap());
         }
+        // The rule took every file but the one beyond the copy.
+        let under = u64::try_from(aged.len()).unwrap() - u64::from(beyond);
+        let reach = &runner.report.reach;
+        assert_eq!(reach.get("late_delete.took_a_file_under_one"), under);
         cuts_restores(&runner, stray);
     }
 }
@@ -1026,6 +1030,8 @@ fn a_late_delete_of_a_file_still_promised_when_it_was_sent_cuts_restores() {
     assert!(runner.land_late(0).unwrap());
     apply_all(&mut runner, &[Op::ClockJump(TWO_DAYS)]);
     assert!(runner.land_late(0).unwrap());
+    let reach = &runner.report.reach;
+    assert_eq!(reach.get("late_delete.took_a_file_under_one"), 1);
     cuts_restores(&runner, merged);
 }
 
@@ -1055,6 +1061,8 @@ fn a_late_delete_sent_under_two_lost_copies_is_judged_by_the_earlier_one() {
     for _ in 0..3 {
         assert!(runner.land_late(0).unwrap());
     }
+    let reach = &runner.report.reach;
+    assert_eq!(reach.get("late_delete.took_a_file_under_one"), 1);
     cuts_restores(&runner, needed);
 }
 
