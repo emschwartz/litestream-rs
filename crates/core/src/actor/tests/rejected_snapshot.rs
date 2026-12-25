@@ -223,6 +223,52 @@ fn a_snapshot_rejected_twice_is_reported_until_one_is_written() {
     assert_eq!(cause(&actor), None, "{seen:?}");
 }
 
+/// The snapshot a drain ends with on request is a written one too: it ends the report of the
+/// rejected ones before it (`docs/decisions/D783.md`).
+#[test]
+fn a_final_snapshot_ends_the_report_of_rejected_ones() {
+    use crate::actor::FinalSnapshot;
+    let (mut rig, mut actor) = before_first_snapshot();
+    let after_wait = T0 + 10_000;
+    for at in [T0, after_wait] {
+        rig.remote
+            .inner
+            .inject_failure_after_publish(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::PartCountMismatch { sent: 2 },
+            });
+        let rejected = (0..50).any(|_| {
+            let tick = rig.tick(&mut actor, at);
+            matches!(
+                event(&tick),
+                Some(
+                    Event::Retrying {
+                        fault: Fault::UploadAmbiguous,
+                        ..
+                    } | Event::Degraded {
+                        task: Task::Maintenance,
+                        ..
+                    }
+                )
+            )
+        });
+        assert!(rejected, "no snapshot was rejected at {at}");
+    }
+    let cause = |actor: &Actor| actor.degraded(Task::Maintenance).map(|was| was.cause);
+    assert_eq!(
+        cause(&actor),
+        Some(DegradedCause::Stalled(Stall::UploadAmbiguous))
+    );
+    actor.request_final_snapshot();
+    actor.begin_shutdown(drain_deadline(ts(after_wait)));
+    let seen = rig.follow(&mut actor, after_wait, 40);
+    assert!(
+        matches!(actor.final_snapshot(), FinalSnapshot::Written(_)),
+        "{seen:?}"
+    );
+    assert_eq!(cause(&actor), None, "{seen:?}");
+}
+
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object. A part the store refused against its
 /// checksum is such a failure, and so is a file a directory store found short before its rename.
