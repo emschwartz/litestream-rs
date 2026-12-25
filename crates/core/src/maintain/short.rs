@@ -51,7 +51,8 @@
 //! # The second-writer check
 //!
 //! - Caught at once: a create-only upload another writer's file already holds is refused
-//!   (that is the upload's own check, untouched).
+//!   (that is the upload's own check, untouched). A store that cannot make create-only writes
+//!   refuses nothing; the rest of this list holds there too (`docs/decisions/D779.md`).
 //! - Caught on the pass that lists it: a file past this engine's position at level 0 (listed whole
 //!   every pass) or at any level 1 to 8 after the remembered newest file. A live second writer
 //!   uploads at level 0, so this is its first file's next pass.
@@ -77,8 +78,7 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 use super::retain::short_level_zero;
 use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
-    created_after, is_snapshot_start, next_window, plan_level, snapshot_closed, snapshot_step,
-    soonest,
+    created_after, is_snapshot_start, plan_level, snapshot_closed, snapshot_step, soonest,
 };
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
@@ -385,7 +385,7 @@ impl Remembered {
         level: Level,
         now: Timestamp,
     ) -> Option<Timestamp> {
-        let (start, next) = next_window(now, config.interval(level)?);
+        let (start, next) = state.window(now, config.interval(level)?);
         let closed = state.drained_since(level, start)
             || self
                 .newest
@@ -416,7 +416,7 @@ impl Remembered {
         state: &MaintainState,
         now: Timestamp,
     ) -> Option<Timestamp> {
-        let (start, next) = next_window(now, config.snapshot_interval());
+        let (start, next) = state.window(now, config.snapshot_interval());
         self.snapshot
             .is_some_and(|newest| snapshot_closed(state, &newest, start))
             .then_some(next)

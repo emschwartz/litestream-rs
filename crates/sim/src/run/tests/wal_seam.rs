@@ -415,10 +415,9 @@ fn a_forced_snapshot_clears_the_refused_restore_at_once() {
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
 }
 
-/// A store without create-only writes whose replica has no snapshot yet when the old put of 2
-/// replaces the new one. The first snapshot is merged from the replica's files when staging holds
-/// them no longer (docs/decisions/D205.md).
-fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
+/// A store without create-only writes whose replica has no snapshot yet, with the new 2 and
+/// the files after it, and the old put of 2 still on its way.
+fn before_the_first_snapshot(new_wal: bool) -> Runner {
     let ladder =
         crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
     let mut r = runner(1, true, ladder);
@@ -431,16 +430,15 @@ fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
     );
     let l0 = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
     let raw = crate::world::read_all(&r.w.remote_raw, &snap).unwrap();
+    // Listed with the time in its header: a restore to an instant refuses a file whose two differ.
+    let header = lsr_ltx::Header::decode(raw.first_chunk().unwrap()).unwrap();
+    let written = header.fields().timestamp;
     lsr_core::conformance::block_on(async {
         use lsr_core::{ObjectStore, Upload};
         r.w.remote_raw.delete(&[snap]).await.unwrap();
         let mut up =
             r.w.remote_raw
-                .begin_upload(
-                    &l0,
-                    lsr_ltx::Timestamp::from_unix_millis(1),
-                    lsr_core::WriteMode::Replace,
-                )
+                .begin_upload(&l0, written, lsr_core::WriteMode::Replace)
                 .await
                 .unwrap();
         up.write(&raw).await.unwrap();
@@ -458,8 +456,15 @@ fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
         ]);
     }
     ops.extend([commit(), Op::UntilPublished, commit(), Op::UntilPublished]);
-    ops.push(Op::LandLate(0));
     apply(&mut r, &ops);
+    r
+}
+
+/// The same once the old put replaced the new 2. The first snapshot is merged from the replica's
+/// files when staging holds them no longer (docs/decisions/D205.md).
+fn replaced_before_the_first_snapshot(new_wal: bool) -> Runner {
+    let mut r = before_the_first_snapshot(new_wal);
+    apply(&mut r, &[Op::LandLate(0)]);
     r
 }
 
@@ -511,6 +516,38 @@ fn where_the_next_file_starts_a_wal_the_first_snapshot_takes_the_old_file_in() {
     let snapshot = first_snapshot(&mut r);
     let reached = RestoreTarget::Txid(snapshot.range().max());
     assert_eq!(gives(&r, reached), Gives::Wrong);
+}
+
+/// The old put lands after a sound snapshot of everything. The latest state and a restore to any
+/// later instant start from the snapshot and are right. A restore to the snapshot's own created-at
+/// time may not use it and gives a database no commit made, which the judges take for the limit
+/// docs/decisions/D782.md records.
+#[test]
+fn a_snapshot_before_the_landing_leaves_the_instants_up_to_its_own_wrong() {
+    let mut r = before_the_first_snapshot(true);
+    apply(&mut r, &[Op::ClockJump(1000), Op::ShutdownWithSnapshot]);
+    // The engine's own checkpoints commit too, so the snapshot ends where the replica does.
+    let files = crate::oracle::replica_files(&r.w.remote_raw);
+    let newest = files.iter().map(|f| f.key.range().max()).max();
+    let snapshots: Vec<_> = files
+        .iter()
+        .filter(|f| f.key.level().is_snapshot())
+        .collect();
+    let [snapshot] = snapshots.as_slice() else {
+        panic!(
+            "one snapshot, from the stop: {:?}, of {files:?}",
+            r.report.final_snapshots
+        );
+    };
+    assert_eq!(Some(snapshot.key.range().max()), newest, "{files:?}");
+    let taken = snapshot.created_at().unwrap().at();
+    let after = lsr_ltx::Timestamp::from_unix_millis(taken.unix_millis() + 1);
+    assert_eq!(gives(&r, RestoreTarget::AsOf(taken)), Gives::AState);
+    apply(&mut r, &[Op::LandLate(0)]);
+    assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
+    assert_eq!(gives(&r, RestoreTarget::AsOf(after)), Gives::AState);
+    assert_eq!(gives(&r, RestoreTarget::AsOf(taken)), Gives::Wrong);
+    apply(&mut r, &[Op::Restore]);
 }
 
 /// Without create-only writes the old put can land before level 1 has merged the id. Level 1 then

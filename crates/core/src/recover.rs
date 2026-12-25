@@ -7,7 +7,7 @@
 //! [`NewestStagedFile::load`] (or, with nothing staged, `NewestStagedFile::load_remote_in`, which
 //! reads the same newest staged file back from the replica) and [`Probes::read`], so every rule
 //! below can be driven from a table of inputs. Go answers the same question in
-//! `verifyWithExecutor` (`db.go:1782-1925`) with a heuristic per branch; the rules here replace two
+//! `verifyWithExecutor` (`db.go:2271-2403`) with a heuristic per branch; the rules here replace two
 //! of those heuristics with the read-transaction proof of [`Continuity`].
 //!
 //! Rules, first match wins: 1 no newest staged file, 2 replica ahead, 3 newest staged file unreadable,
@@ -100,12 +100,12 @@ impl FrameCheck {
     }
 }
 
-/// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:1963-2007`).
+/// Go's `lastPageMatch` for the newest staged file read at boot (`db.go:2441-2485`).
 ///
-/// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, so
-/// after a snapshot the size of the database each sync decodes the snapshot again
-/// (benbjohnson/litestream#1508); here each sync after the boot resumes from the
-/// [`FrameCursor`] the match yields and reads no staged file (pinned by the actor test
+/// It runs once per boot, at the cost of one read of that file. Go runs it on every sync, from
+/// the page it kept (`lastLTXPage`), and decodes the file only when it kept none; here each
+/// sync after the boot resumes from the [`FrameCursor`] the match yields and reads no staged
+/// file (pinned by the actor test
 /// `a_boot_reads_the_newest_staged_file_once_and_syncs_after_it_read_none_of_it`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastPageCheck {
@@ -169,7 +169,7 @@ impl NewestStagedFile {
     /// further than its committed end (the wal-index read the boot took with it).
     ///
     /// The whole file is decoded and verified, as Go's `Decoder.Verify` does
-    /// (`db.go:715`), in bounded reads. `None` when the directory holds no file.
+    /// (`db.go:967`), in bounded reads. `None` when the directory holds no file.
     ///
     /// # Errors
     /// A [`Fault`] for a staging store error (`Fault::from_staging`) or a failed WAL read.
@@ -593,15 +593,6 @@ pub enum Recovered {
 /// Something a person should hear about, beside the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoverEvent {
-    /// Frames already replicated are gone from the local WAL: a power loss
-    /// under `synchronous=NORMAL`. Loud, because the replica keeps transactions
-    /// the database lost.
-    LocalRewound {
-        /// The newest staged file's end.
-        synced: WalOffset,
-        /// The WAL's committed end now.
-        committed: WalOffset,
-    },
     /// The continuity proof failed: frames were appended after the position was
     /// pinned and then abandoned by a restart. A bug in the proof, or a broken lock.
     ReadLockViolated {
@@ -717,13 +708,15 @@ impl Seen {
 ///
 /// A running position pinned in this read-lock hold follows the new
 /// generation from its first frame when no commit can have gone with the old
-/// one. While the hold lasts SQLite changes generation in two ways only. A
+/// one. While the hold lasts SQLite changes generation in three ways. A
 /// restart (`walRestartLog`) needs every frame backfilled: a read mark above 0
 /// blocks it, and read mark 0 blocks every backfill (a checkpoint needs that
 /// mark exclusively), so under either it happens at most once, from the
-/// generation the position was pinned in, and gives `salt1 + 1`. The first
-/// frame written to a generation with no frames writes a new header
-/// (`sqlite3WalFrames`), with fresh random salts when the checkpoint sequence
+/// generation the position was pinned in, and gives `salt1 + 1`. A TRUNCATE
+/// checkpoint restarts the same way (`walRestartHdr`) and, over a generation
+/// with no frame, again on every call: nothing is lost there, and `salt1`
+/// skips. The first frame written to a generation with no frames writes a new
+/// header (`sqlite3WalFrames`), with fresh random salts when the checkpoint sequence
 /// is 0 (a WAL that never restarted, as after a crash): nothing committed is
 /// lost when the pinned generation held no frame, and the new generation is
 /// then itself either empty (another such header can follow, losing nothing)
@@ -809,16 +802,10 @@ fn same_generation(
     };
     if committed.is_some_and(|end| end.get() < seen.end.get()) || short_file || frame_gone {
         let committed = committed.unwrap_or(WalOffset::start(seen.page_size));
-        return Err(Refusal {
-            cause: SnapshotCause::LocalRewound {
-                synced: seen.end,
-                committed,
-            },
-            event: Some(RecoverEvent::LocalRewound {
-                synced: seen.end,
-                committed,
-            }),
-        });
+        return Err(refuse(SnapshotCause::LocalRewound {
+            synced: seen.end,
+            committed,
+        }));
     }
     match frame {
         FrameState::Miss(Miss::NotACommit) => Err(refuse(SnapshotCause::PrevFrameMismatch)),

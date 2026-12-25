@@ -246,7 +246,7 @@ pub(super) struct BootStaged {
 ///
 /// A replica newest level-0 file that verifies and differs from the staged
 /// copy under the same key is another writer's unless a takeover record
-/// covers it: this engine uploads only from witnessed, synced staged copies
+/// covers it: this engine uploads only from synced staged copies
 /// and keeps a takeover record before deleting its own, so without an
 /// operator's hand a boot divergence is a second writer (the contested id).
 /// The boot refuses it before touching staging (`BootStep::Refused`).
@@ -411,9 +411,8 @@ pub(super) async fn boot_judge<W: WalSource, P: PageSource, C, L: Role, R: Role>
 /// with the same pages (`recover` continues from it) vouches for it, and the
 /// engine continues from there. Otherwise, if those files are above where
 /// staging stood when the boot began, nothing local vouches for them, and the
-/// boot stops with `OtherWriter` unless the gate is off or a takeover record
-/// covers them; then the verdict is the one recovery gives without the gate,
-/// a snapshot above them.
+/// boot stops with `OtherWriter` unless a takeover record covers them; then
+/// the verdict is recovery's own, a snapshot above them.
 async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
     env: &mut Env<'_, W, P, C, L, R>,
     mut reader: Option<&mut WalReader<W::Wal>>,
@@ -531,8 +530,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
 /// the replica holds a later transaction than that file (staging is behind
 /// it, or a staging backup was put back) or the staged file names none; then
 /// the replica's newest file's, since the next file goes on its prefix. A newest
-/// staged file unusable as a position names nothing: it can never be
-/// uploaded (it gets no witness), so its page size constrains no file.
+/// staged file unusable as a position names nothing: the boot takes nothing
+/// from a file it could not place, so its page size constrains no file.
 async fn prefix_page_size<R: Role>(
     newest_staged: Option<&NewestStagedFile>,
     confirmed: Option<Txid>,
@@ -691,7 +690,7 @@ impl Actor {
     }
 
     /// A boot step failed: the boot ends and is retried. The attempt is a sync step that
-    /// failed, as Go counts the `init` its sync runs first (`db.go:1360-1376`, `db.go:1210`),
+    /// failed, as Go counts the `init` its sync runs first (`db.go:1811-1827`, `db.go:1567`),
     /// which is where a store that refuses the credentials or cannot be reached shows in
     /// `litestream_sync_error_count`; Go's later upload failures are only logged. `took` is the
     /// attempt's time on the engine's clock.

@@ -16,6 +16,12 @@
 //!   instead ([`MaintainState::drained_since`]). For the snapshot it is the time the last
 //!   one this engine wrote began: a store clock behind the host's lists it
 //!   before its window.
+//! - That the store rejected this engine's last snapshot. A delete that failed or has yet to
+//!   land leaves the bad object listed, and a listing cannot say it is bad, so without this the
+//!   snapshot would not be tried again in its window (`docs/decisions/D783.md`).
+//! - How far the wall clock is ahead of engine time, noted as each pass begins. Files carry the
+//!   wall clock's times, so windows and ages are compared on it ([`Wall`]), and every wait is
+//!   engine time (`docs/decisions/D778.md`).
 //! - The kept restore point. While a task of the actor is degraded, the newest
 //!   transaction the replica held when the degradation began is pinned: the
 //!   files of its restore chain are not deleted, and the rest of the replica
@@ -27,7 +33,8 @@
 //!
 //! None of it survives a restart. That is safe for backoff (one extra
 //! attempt) and for a closed window (where the listing does not close it too,
-//! one more job in the window the process starts in).
+//! one more job in the window the process starts in). A rejected snapshot still listed then
+//! stands for its window's (`docs/decisions/D783.md`).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -35,7 +42,7 @@ use std::time::Duration;
 
 use lsr_ltx::{Timestamp, Txid};
 
-use super::{CompactJob, DeleteJob, Job, MaintainError, Outcome};
+use super::{CompactJob, DeleteJob, Interval, Job, MaintainError, Outcome, go_truncate};
 use crate::compact::{CompactError, MAX_INPUTS};
 use crate::fault::{Backoff, Fault, backoff_wait};
 use crate::inventory::Inventory;
@@ -68,6 +75,12 @@ const fn retry_after(err: &MaintainError) -> Option<Duration> {
         None
     }
 }
+
+/// A reading of the wall clock: what the time of a file on the replica is compared with, as Go
+/// compares it. It is not engine time, which stands still while the machine is suspended and
+/// which every wait is on, and the two do not compare: [`MaintainState`] turns one into the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Wall(pub(crate) Timestamp);
 
 /// The first wait after a failure; each further failure doubles it.
 const RETRY_BASE: Duration = Duration::from_secs(10);
@@ -170,16 +183,57 @@ pub struct MaintainState {
     /// A snapshot built from level-0 files failed: until a restart, the first snapshot is read
     /// from the database, which does not depend on those files.
     seed_refused: bool,
+    /// How many snapshots the store took at a size, or with a number of parts, other than the
+    /// one sent, since one was last written. The bad object may still be listed: until one is
+    /// written, a listed snapshot neither closes its window nor reaches the newest transaction
+    /// (`docs/decisions/D783.md`).
+    snapshots_rejected: u32,
     /// By level, when this engine last compacted into it everything its sources held, or
     /// everything up to a hole in them; in the snapshot's slot, when the last snapshot it wrote
     /// began ([`Self::drained_since`]).
-    drained: BTreeMap<Level, Timestamp>,
+    drained: BTreeMap<Level, Wall>,
     /// When the last snapshot job began. A snapshot closes the window it began in, not one a
     /// long upload ends in: its pages are that old, and so is the header time Go's test reads.
-    snapshot_began: Option<Timestamp>,
+    snapshot_began: Option<Wall>,
+    /// How far the wall clock read ahead of engine time at the last pass, in milliseconds.
+    wall_ahead: i64,
 }
 
 impl MaintainState {
+    /// Notes that the wall clock reads `wall` at engine time `now`: every pass begins with it.
+    /// A gain of under a second is the time between two readings, not a step: taken for one, it
+    /// would wake a pass just before its window opens. A loss counts at once, so a window is
+    /// never taken as open before the wall clock says so, and no snapshot is dated before it.
+    pub(crate) const fn see_wall(&mut self, now: Timestamp, wall: Timestamp) {
+        let ahead = wall.unix_millis().saturating_sub(now.unix_millis());
+        if ahead < self.wall_ahead || ahead >= self.wall_ahead.saturating_add(1_000) {
+            self.wall_ahead = ahead;
+        }
+    }
+
+    /// The wall clock at engine time `now`.
+    pub(crate) const fn wall(&self, now: Timestamp) -> Wall {
+        Wall(Timestamp::from_unix_millis(
+            now.unix_millis().saturating_add(self.wall_ahead),
+        ))
+    }
+
+    /// Engine time when the wall clock reads `at`, if neither clock steps before then. The one
+    /// place a wall time becomes a wait, as Go sleeps `time.Until` a window's start
+    /// (`store.go`, `monitorCompactionLevel`).
+    pub(crate) const fn wake(&self, at: Wall) -> Timestamp {
+        Timestamp::from_unix_millis(at.0.unix_millis().saturating_sub(self.wall_ahead))
+    }
+
+    /// The start of the `interval` window the wall clock is in at engine time `now`, and when
+    /// to wake for the next.
+    pub(crate) fn window(&self, now: Timestamp, interval: Interval) -> (Wall, Timestamp) {
+        let start = go_truncate(self.wall(now).0, interval);
+        let step = i64::try_from(interval.millis()).unwrap_or(i64::MAX);
+        let next = Timestamp::from_unix_millis(start.unix_millis().saturating_add(step));
+        (Wall(start), self.wake(Wall(next)))
+    }
+
     /// Keeps the restore chain of `txid` from retention, or (`None`) lets the
     /// last kept restore point go.
     pub const fn set_kept_restore_point(&mut self, txid: Option<Txid>) {
@@ -199,6 +253,19 @@ impl MaintainState {
         self.seed_refused
     }
 
+    /// Whether the last snapshot this engine wrote was rejected and none was written since.
+    #[must_use]
+    pub(crate) const fn snapshot_rejected(&self) -> bool {
+        self.snapshots_rejected > 0
+    }
+
+    /// Whether the store rejected the snapshot again after a retry, and none was written since:
+    /// the failure persists, and health reports it.
+    #[must_use]
+    pub(crate) const fn snapshot_rejected_again(&self) -> bool {
+        self.snapshots_rejected > 1
+    }
+
     /// Whether a job of this engine closed `level`'s window that began at `start`: a
     /// compaction that ran at or after `start` and took every source file the level had, or every
     /// one up to a hole in them, or, for [`Level::SNAPSHOT`], a snapshot begun at or after it.
@@ -207,7 +274,7 @@ impl MaintainState {
     /// a window finds in the window before (`docs/decisions/D242.md`), and a store clock behind
     /// the host's dates a snapshot before its window (`docs/decisions/D760.md`).
     #[must_use]
-    pub(crate) fn drained_since(&self, level: Level, start: Timestamp) -> bool {
+    pub(crate) fn drained_since(&self, level: Level, start: Wall) -> bool {
         self.drained.get(&level).is_some_and(|at| *at >= start)
     }
 
@@ -220,7 +287,7 @@ impl MaintainState {
     /// it then waits for its last transaction's level-0 file (`docs/decisions/D757.md`).
     pub(crate) const fn begins(&mut self, job: &Job, now: Timestamp) {
         if let Job::Snapshot(_) = job {
-            self.snapshot_began = Some(now);
+            self.snapshot_began = Some(self.wall(now));
         }
     }
 
@@ -240,7 +307,8 @@ impl MaintainState {
         match failed {
             None => {
                 self.retries.remove(&Level::SNAPSHOT);
-                let began = self.snapshot_began.take().unwrap_or(now);
+                self.snapshots_rejected = 0;
+                let began = self.snapshot_began.take().unwrap_or(self.wall(now));
                 self.drained.insert(Level::SNAPSHOT, began);
             }
             Some(fault) => {
@@ -250,6 +318,9 @@ impl MaintainState {
                     None
                 };
                 self.fail(Level::SNAPSHOT, now, hint);
+                if fault.leaves_bad_snapshot() {
+                    self.snapshots_rejected = self.snapshots_rejected.saturating_add(1);
+                }
             }
         }
     }
@@ -270,7 +341,8 @@ impl MaintainState {
                 // hole in them, and the files after a hole wait for the next window. A full run
                 // may have left a backlog, which drains inside the window.
                 if job.inputs().files().len() < MAX_INPUTS {
-                    self.drained.insert(level, now);
+                    let at = self.wall(now);
+                    self.drained.insert(level, at);
                 }
             }
             // The listing changed under the job; asking again is the answer.

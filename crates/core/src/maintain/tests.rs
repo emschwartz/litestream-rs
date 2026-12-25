@@ -834,6 +834,43 @@ fn a_snapshot_begun_in_the_window_before_leaves_this_one_open() {
     assert!(matches!(got, Due::Run(Job::Snapshot(_))), "{got:?}");
 }
 
+/// A snapshot the store rejected may still be listed, inside its window and at the newest
+/// transaction. It is taken again after its wait, also when a later try fails another way, until
+/// one is written. A failure that left no bad object leaves the listed snapshot standing
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_rejected_snapshot_that_is_still_listed_is_taken_again_after_its_wait() {
+    for pos in [3, 4] {
+        let i = converged(T0, 3, pos);
+        let ask = |state: &mut MaintainState, now| due_state(&i, at(now), &defaults(), None, state);
+        let mut state = MaintainState::default();
+        state.record_snapshot(at(T0), Some(&Fault::UploadAmbiguous));
+        assert_eq!(
+            ask(&mut state, T0 + 5000),
+            Due::Wait {
+                until: Some(at(T0 + 10_000)),
+                held: None
+            }
+        );
+        let again = Due::Run(Job::Snapshot(SnapshotJob {
+            after: Some(txid(3)),
+            through: txid(pos),
+            from: None,
+        }));
+        assert_eq!(ask(&mut state, T0 + 10_000), again);
+        state.record_snapshot(at(T0 + 10_000), Some(&Fault::StoreTransient));
+        assert_eq!(ask(&mut state, T0 + 30_000), again);
+        state.record_snapshot(at(T0 + 30_000), None);
+        let written = ask(&mut state, T0 + 31_000);
+        assert!(matches!(written, Due::Wait { .. }), "{written:?}");
+
+        let mut state = MaintainState::default();
+        state.record_snapshot(at(T0), Some(&Fault::StoreTransient));
+        let stands = ask(&mut state, T0 + 10_000);
+        assert!(matches!(stands, Due::Wait { .. }), "{stands:?}");
+    }
+}
+
 #[test]
 fn an_old_snapshot_and_a_newer_position_ask_for_a_new_snapshot() {
     let i = converged(T0 - 1000, 3, 4);
@@ -1112,7 +1149,7 @@ proptest! {
                 }
                 // Where the snapshot window's wake lands: its first second or two.
                 10 => {
-                    let (_, opens) = next_window(at(now), cfg.snapshot_interval());
+                    let (_, opens) = MaintainState::default().window(at(now), cfg.snapshot_interval());
                     now = opens.unix_millis() + i64::from(gap % 2000);
                     drive(&mut model, &mut check, now, &cfg);
                 }
@@ -1344,12 +1381,12 @@ fn an_upload_lists_at_the_next_window_or_the_check_interval() {
     // 10 s into a window: the check interval, 15 s later, comes first.
     let window = go_truncate(at(T0), iv(30)).unix_millis();
     assert_eq!(
-        listing_after_upload(at(window + 1_000), &go),
+        listing_after_upload(at(window + 1_000), &go, &MaintainState::default()),
         at(window + 16_000)
     );
     // 20 s into it: the window's end comes first.
     assert_eq!(
-        listing_after_upload(at(window + 20_000), &go),
+        listing_after_upload(at(window + 20_000), &go, &MaintainState::default()),
         at(window + 30_000)
     );
     // With nothing to delete from level 0 only the windows wake it.
@@ -1363,13 +1400,13 @@ fn an_upload_lists_at_the_next_window_or_the_check_interval() {
     let off = go.clone().with_retention(RetentionMode::Off);
     for cfg in [keep, off] {
         assert_eq!(
-            listing_after_upload(at(window + 1_000), &cfg),
+            listing_after_upload(at(window + 1_000), &cfg, &MaintainState::default()),
             at(window + 30_000)
         );
     }
     let slow = go.with_l0_check_interval(iv(60));
     assert_eq!(
-        listing_after_upload(at(window + 1_000), &slow),
+        listing_after_upload(at(window + 1_000), &slow, &MaintainState::default()),
         at(window + 30_000)
     );
 }
@@ -1390,12 +1427,12 @@ proptest! {
         let base = if which == 0 { defaults() } else { small() };
         let mode = if off { RetentionMode::Off } else { RetentionMode::Enforce };
         let cfg = base.with_l0_check_interval(iv(check)).with_retention(mode);
-        let wake = listing_after_upload(at(now), &cfg);
+        let wake = listing_after_upload(at(now), &cfg, &MaintainState::default());
         prop_assert!(wake > at(now));
         for l in 1..=9 {
             let interval = if l == 9 { Some(cfg.snapshot_interval()) } else { cfg.interval(level(l)) };
             if let Some(interval) = interval {
-                let (_, next) = next_window(at(now), interval);
+                let (_, next) = MaintainState::default().window(at(now), interval);
                 prop_assert!(wake <= next);
             }
         }
@@ -2763,4 +2800,28 @@ fn a_hold_ends_once_the_level_above_reaches_into_the_damaged_input() {
         !state.held_over_damage(),
         "no merge reads an input level 2 reaches into"
     );
+}
+
+/// Windows are the wall clock's and wakes are engine time, whichever way the two are apart. A
+/// distance that changes by less than a second is the time between two readings: taking it would
+/// wake a pass just before its window, to list for nothing.
+#[test]
+fn a_window_is_the_wall_clocks_and_its_wake_is_engine_time() {
+    // The wall clock reads 10 seconds into a 30-second window.
+    let start = go_truncate(at(T0), iv(30));
+    let wall = start.unix_millis() + 10_000;
+    for apart in [86_400_000, 1_000, 0, -3_600_000] {
+        let now = at(wall - apart);
+        let mut state = MaintainState::default();
+        state.see_wall(now, at(wall));
+        let wake = at(now.unix_millis() + 20_000);
+        assert_eq!(state.window(now, iv(30)), (Wall(start), wake), "{apart} ms");
+        state.see_wall(now, at(wall + 999));
+        assert_eq!(state.wall(now), Wall(at(wall)), "{apart} ms");
+        state.see_wall(now, at(wall + 1_000));
+        assert_eq!(state.wall(now), Wall(at(wall + 1_000)), "{apart} ms");
+        // A loss counts at once: no window opens before the wall clock says so.
+        state.see_wall(now, at(wall + 999));
+        assert_eq!(state.wall(now), Wall(at(wall + 999)), "{apart} ms");
+    }
 }

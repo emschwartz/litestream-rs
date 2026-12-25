@@ -88,6 +88,7 @@ impl Actor {
         if !self.maintain_ready(now) {
             return None;
         }
+        self.see_wall(env.clock, now);
         if self.short_pass_ok(now) {
             return Some(match self.maintain_short(env, now).await {
                 Ok(pass) => self.act_on(env, pass.due, pass.after_delete, now).await,
@@ -347,8 +348,9 @@ impl Actor {
         let task = self.kept.tasks.get_mut(Task::Maintenance);
         let state = &self.engine.maintain.state;
         // A level held over a damaged input still fails when it runs again: lower levels run
-        // first, and their success is not a recovery (docs/decisions/D458.md).
-        if state.backing_off(now) || state.held_over_damage() {
+        // first, and their success is not a recovery (docs/decisions/D458.md). Nor is it one of a
+        // snapshot the store keeps rejecting: only a written one is.
+        if state.backing_off(now) || state.held_over_damage() || state.snapshot_rejected_again() {
             task.clear_wait();
         } else {
             task.succeed();
@@ -590,7 +592,9 @@ impl Actor {
         now: Timestamp,
     ) -> Tick {
         if fault.leaves_bad_snapshot() {
-            // One try: the retry writes the snapshot again, over a key that is left (D612).
+            // One try: the retry writes the snapshot again, over a key that is left (D612). Go
+            // makes no such upload: it leaves the bad object listed as its snapshot, and
+            // retention deletes the sound one before it (`docs/decisions/D783.md`).
             drop(crate::publish::remove_one(remote, key, Why::RejectedSnapshot).await);
         }
         let waiter = self.job_waiter(job, now);

@@ -6,7 +6,7 @@
 //! the file's own range byte for byte in the WAL but another checksum at its end knows an earlier
 //! frame was rewritten: a power loss dropped it and the application wrote other bytes in its
 //! place (issue #12). Go never sets the node id, and a node id of 0 claims nothing, so a file Go
-//! or an older lsr wrote falls back to comparing the staged files below it.
+//! or an older lsr wrote is judged by its last page alone.
 
 use lsr_wal::WalChecksum;
 

@@ -135,6 +135,7 @@ pub const fn repeatable(op: &Op) -> bool {
         | Op::Crash(_)
         | Op::StoreFault { .. }
         | Op::ClockJump(_)
+        | Op::WallStep(_)
         | Op::Pause { .. }
         | Op::Tick
         | Op::Settle

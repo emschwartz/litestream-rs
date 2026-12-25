@@ -1,0 +1,11 @@
+# A snapshot the store rejected, still listed because its one delete failed, is taken for its
+# window's snapshot: the retry waits for the next window, and retention deletes the sound snapshot
+# before it meanwhile (docs/decisions/D783.md).
+name = "rejected-snapshot-closes-its-window"
+fix = "claude/no-snapshot-seed"
+package = "lsr-core"
+tests = [
+    "maintain::tests::a_rejected_snapshot_that_is_still_listed_is_taken_again_after_its_wait",
+    "actor::tests::rejected_snapshot::a_rejected_snapshot_whose_delete_failed_is_written_again",
+]
+unaided_miss = "Not measured. It needs a snapshot taken at another size, its one delete failed or late, and a restore after that delete lands; the swarm found it once, by a fresh seed."

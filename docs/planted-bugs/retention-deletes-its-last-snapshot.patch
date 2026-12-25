@@ -1,0 +1,23 @@
+diff --git a/crates/core/src/maintain/retain.rs b/crates/core/src/maintain/retain.rs
+index 9ee23b01d..506648637 100644
+--- a/crates/core/src/maintain/retain.rs
++++ b/crates/core/src/maintain/retain.rs
+@@ -188,8 +188,7 @@ pub(super) fn retention(
+         return Retention::Wait { until };
+     };
+     match self_check(inventory, &job, state.kept_restore_point()) {
+-        Some(hold) => Retention::Held(hold),
+-        None => Retention::Delete(job),
++        Some(_) | None => Retention::Delete(job),
+     }
+ }
+ 
+@@ -419,7 +418,7 @@ fn snapshot_rule(
+         return Ok(None);
+     };
+     let retention = config.snapshot_retention();
+-    let mut first = last;
++    let mut first = snaps.len();
+     for (position, info) in snaps.iter().enumerate() {
+         // The gate held on any without a created-at time snapshot; this is its fail-closed twin.
+         let Some(created_at) = created_at_of(info) else {

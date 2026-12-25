@@ -8,9 +8,9 @@
 //! time as its wake, so the ticks that follow one another at once do not each stage a file.
 //!
 //! A panic inside a tick is caught here and never leaves the thread. The engine and its
-//! SQLite connections are dropped, since the panic may have unwound through either; under
-//! a fresh engine boots again after the retry wait (doubling, at
-//! most once per wait), with the connections reopened. A panic outside that catch ends the thread; its exit guard then
+//! SQLite connections are dropped, since the panic may have unwound through either; a fresh
+//! engine boots again after the retry wait (doubling, at most once per wait), with the
+//! connections reopened. A panic outside that catch ends the thread; its exit guard then
 //! reports `Gone::ThreadDied` to every waiter. A boot that succeeds does not start the doubling
 //! over: the panic is forgotten, and health stops saying `Bug`, only after [`MAX_BACKOFF`] without
 //! another (`docs/decisions/D771.md`), as the engine does for a bug it reports itself.

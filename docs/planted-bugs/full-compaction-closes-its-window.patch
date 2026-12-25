@@ -8,6 +8,6 @@ index 83d841560..56d436cd6 100644
                  // may have left a backlog, which drains inside the window.
 -                if job.inputs().files().len() < MAX_INPUTS {
 +                if job.inputs().files().len() <= MAX_INPUTS {
-                     self.drained.insert(level, now);
+                     let at = self.wall(now);
+                     self.drained.insert(level, at);
                  }
-             }

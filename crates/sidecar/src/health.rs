@@ -489,7 +489,7 @@ mod tests {
     }
 
     /// Go sets `litestream_db_size` after a sync, so a database whose sync never ran, a store
-    /// that failed the boot, reads 0 there (`db.go:1434`); and the series Go serves for every
+    /// that failed the boot, reads 0 there (`db.go:1892`); and the series Go serves for every
     /// database is served at its zero (`litestream_compaction_verify_error_count`).
     #[test]
     fn the_db_size_reads_zero_until_a_sync_ran() {

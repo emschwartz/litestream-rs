@@ -1,0 +1,9 @@
+# The judge of two late deletes reads when a delete was sent after its tick, so it excuses an engine
+# that deletes the older snapshot and only then writes the new one (docs/decisions/D784.md).
+name = "late-delete-send-read-after-its-tick"
+fix = "claude/late-loss-judge"
+package = "lsr-sim"
+tests = [
+    "run::tests::late::a_retention_delete_sent_before_the_rewrite_in_one_tick_is_not_excused",
+]
+unaided_miss = "It loosens a check, so a swarm over a sound engine cannot fail on it; only the named test plants what the check must catch."

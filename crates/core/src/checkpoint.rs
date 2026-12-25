@@ -4,7 +4,7 @@
 //! [`decide`] says whether to checkpoint and how, [`after_sync`] and
 //! [`after_checkpoint`] move the state, [`next_wake`] says when the time trigger is
 //! due. The protocol, [`checkpoint`], is Go's `checkpointWithExecutor`
-//! (`db.go:2617-2801`) as one function over the source traits.
+//! (`db.go:3120-3324`) as one function over the source traits.
 //!
 //! What it changes from Go, each with a test:
 //! - Six Go fields are one enum. `syncedToWALEnd` is gone: [`Continuity`]
@@ -17,7 +17,7 @@
 //!   and does not count it as a reason to checkpoint again, so an idle database stays idle (Go #896).
 //!   For the same reason a busy PASSIVE does not leave the trigger armed: the next write re-arms it.
 //! - A TRUNCATE takes no snapshot of the database. Go copies the whole database after every
-//!   TRUNCATE that moved the WAL (`db.go:2737-2797`), because a commit may have slipped in
+//!   TRUNCATE that moved the WAL (`db.go:3256-3320`), because a commit may have slipped in
 //!   between its last sync and the TRUNCATE and been truncated unseen. Here the TRUNCATE runs
 //!   after the barrier's PASSIVE, from the writer connection, while the read transaction that
 //!   PASSIVE retook is held: such a commit then makes it busy (docs/decisions/D263.md).
@@ -27,7 +27,7 @@
 //!   the application commits (docs/decisions/D391.md).
 //! - Another connection holding the write lock is not a failure. Go's connection waits its
 //!   busy timeout inside SQLite for the barrier and, still refused, skips the checkpoint until
-//!   its next sync without a word (`db.go:1556-1561`). Ours never waits inside SQLite, so a
+//!   its next sync without a word (`db.go:2018-2023`). Ours never waits inside SQLite, so a
 //!   refused barrier is [`CheckpointOutcome::LockBusy`] and the caller asks again after
 //!   [`lock_busy_wait`]. A sequence bump refused the same way means that writer's commit
 //!   moves the WAL on in place of our frame: [`CheckpointOutcome::Overtaken`].
@@ -237,10 +237,10 @@ fn over_truncate(synced_frames: u32, cfg: &CheckpointConfig) -> bool {
         .is_some_and(|limit| synced_frames >= limit.get())
 }
 
-/// Go's priority ladder (`checkpointIfNeeded`, `db.go:1507-1594`).
+/// Go's priority ladder (`checkpointIfNeeded`, `db.go:1969-2056`).
 ///
 /// 1. Only the truncate threshold can trigger while the last step was stopped
-///    by the cap (`db.go:1410-1414`). It counts synced frames (#997).
+///    by the cap (`db.go:1868-1872`). It counts synced frames (#997).
 /// 2. At the truncate threshold: TRUNCATE after a failed PASSIVE, else PASSIVE.
 /// 3. At the minimum, PASSIVE; not from `Idle`: nothing was synced since the last
 ///    checkpoint, so another one has nothing new to move and, with a reader that
@@ -284,9 +284,9 @@ pub fn decide(state: &CheckpointState, observed: &Observed, cfg: &CheckpointConf
 /// The state after a sync step that staged `wrote_txs` transactions.
 ///
 /// Below the truncate threshold a failed PASSIVE no longer matters and the
-/// time trigger is armed again (`db.go:1511-1513`). A sync that wrote arms the
+/// time trigger is armed again (`db.go:1973-1975`). A sync that wrote arms the
 /// time trigger too, except that `Idle { expect_bump: true }` absorbs exactly one
-/// one-transaction sync: our own bump frame (#896, `db.go:1503-1506`).
+/// one-transaction sync: our own bump frame (#896, `db.go:1965-1968`).
 #[must_use]
 pub(crate) fn after_sync(
     state: CheckpointState,
@@ -376,10 +376,10 @@ pub fn lock_busy_wait(skips: NonZeroU32, cap: Duration) -> Duration {
 ///
 /// - A PASSIVE at the truncate threshold that did not restart the WAL goes to
 ///   `PassiveFailedAtTruncate` and [`Next::Now`]; Go runs the TRUNCATE in the same call
-///   (`db.go:1524-1546`). A TRUNCATE that found the WAL unchanged stays there and waits
+///   (`db.go:1986-2008`). A TRUNCATE that found the WAL unchanged stays there and waits
 ///   one interval, so a long reader costs one blocking attempt per interval.
 /// - A busy PASSIVE at the minimum or the interval does not leave the trigger
-///   armed: Go ignores busy there (`db.go:1556-1561`, `1583-1586`) and so retries on its own
+///   armed: Go ignores busy there (`db.go:2018-2023`, `2045-2048`) and so retries on its own
 ///   bump frame every tick. Here the minimum waits for the next write, and the
 ///   interval for one more interval.
 /// - A backlog copy a reader held back ([`CheckpointOutcome::HeldBack`]) wrote no frame: as a

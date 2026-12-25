@@ -19,7 +19,8 @@
 //! late delete that takes a key the engine
 //! distrusted and wrote again since it was sent is the loss `docs/decisions/D388.md` accepts:
 //! the key's transactions no other file covers are lost, as after a rollback
-//! (`docs/decisions/D446.md`).
+//! (`docs/decisions/D446.md`). So is one that a second late delete, sent while the good copy was
+//! there, takes from under it (`docs/decisions/D784.md`).
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
@@ -34,8 +35,12 @@ use crate::store::{KeyCall, RecorderEvent, Saw, SentAgain, is_uploaded_tx, stage
 pub(super) struct LateSent {
     /// Whether the process that sent it had reported the upload task degraded.
     reported: bool,
-    /// The replica recorder's length then.
+    /// The replica recorder's length before the tick that sent it.
+    before: usize,
+    /// The replica recorder's length after that tick.
     events: usize,
+    /// The latest time the engine had been told by then.
+    told: lsr_ltx::Timestamp,
     /// The files the replica held then: what the process planned from.
     files: Vec<FileInfo>,
     /// The keys the engine distrusted then: only those can a late delete take as the loss
@@ -367,9 +372,10 @@ impl Runner {
     pub(super) fn judge_unguarded(&mut self) -> Result<(), Violation> {
         let events = self.w.remote_recorder.events();
         let from = self.unguarded_seen.min(events.len());
+        // Reads where the last judgment ended, so before that moves on.
+        self.note_late_sent();
         self.unguarded_seen = events.len();
         let reported = self.actor.degraded(Task::Upload).is_some();
-        self.note_late_sent();
         if !self.w.no_create_only {
             return Ok(());
         }
@@ -438,7 +444,9 @@ impl Runner {
         }
         let sent = LateSent {
             reported: self.actor.degraded(Task::Upload).is_some(),
+            before: self.unguarded_seen,
             events: self.w.remote_recorder.events().len(),
+            told: self.w.high.at_least(self.now()),
             files: self.w.remote_raw.stored(),
             distrusted: self.w.distrusted(),
             process: self.processes,
@@ -699,12 +707,20 @@ impl Runner {
         let reported = sent.as_ref().is_some_and(|sent| sent.reported);
         let events = self.w.remote_recorder.events();
         if let Some(sent) = &sent {
-            let took = self
-                .w
-                .late_delete_took(sent.events, &sent.distrusted, from..events.len());
+            let took = self.w.late_delete_took(
+                sent.before..sent.events,
+                sent.told,
+                &sent.distrusted,
+                &sent.files,
+                from..events.len(),
+            );
             self.report.reach.add(
                 "late_delete.took_a_rewritten_key",
-                u64::try_from(took).unwrap_or(u64::MAX),
+                u64::try_from(took.rewritten).unwrap_or(u64::MAX),
+            );
+            self.report.reach.add(
+                "late_delete.took_a_file_under_one",
+                u64::try_from(took.under).unwrap_or(u64::MAX),
             );
         }
         // A level-0 put left in doubt, by an earlier process or by an outside deletion of the

@@ -133,6 +133,7 @@ impl Actor {
             .maintain
             .state
             .set_kept_restore_point(self.kept.kept_restore_point());
+        self.see_wall(env.clock, now);
         let decided = once_retention(
             &inventory,
             now,

@@ -31,7 +31,9 @@
 //! naming the fault, and it keeps retrying on the same wait. An upload tick that put files before it failed breaks the run: the failure is the first of a new one. A stall is not configurable and
 //! never stops the engine; it exists so that health never says healthy while a full disk,
 //! a refusing store or the application's readers keep replication from moving. A wait that
-//! a maintenance level keeps does not stall: maintenance blocks no write's way to the replica.
+//! a maintenance level keeps does not stall, since maintenance blocks no write's way to the
+//! replica, but for a snapshot the store rejected twice with none written between
+//! (`docs/decisions/D783.md`).
 //!
 //! Two things are deliberately not faults. A clock that steps backwards is
 //! reported as [`Clamped`]; engine time never goes back and keeps moving at the clock's rate
@@ -480,7 +482,8 @@ pub enum DegradedCause {
     ReplicaHole,
     /// A bug in this program.
     Bug,
-    /// A fault whose policy is to retry failed [`STALLED_AFTER`] times in a row on one task:
+    /// A fault whose policy is to retry failed [`STALLED_AFTER`] times in a row on one task, or
+    /// the store rejected a second snapshot with none written since the first:
     /// waiting was expected to fix it and has not. Never configurable and never a stop (the
     /// fault is the kind that passes); the task keeps retrying, and health says why.
     Stalled(Stall),

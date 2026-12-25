@@ -145,6 +145,7 @@ impl Actor {
         Some(match written {
             Ok(info) => {
                 self.kept.final_snapshot = FinalSnapshot::Written(info);
+                self.engine.maintain.state.record_snapshot(now, None);
                 self.snapshot_written(info, now)
             }
             Err(failed) => {

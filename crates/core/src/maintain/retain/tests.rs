@@ -292,6 +292,15 @@ fn the_last_file_of_every_level_stays_even_when_all_are_old() {
     assert_eq!(got, vec![key(9, 1, 5)]);
 }
 
+/// The newest snapshot stays however old it is: until another is written, every restore starts
+/// from it.
+#[test]
+fn the_last_snapshot_stays_when_it_is_past_retention() {
+    let files = vec![file(9, 1, 5, T0 + HOUR), file(0, 6, 6, T0 + 100 * DAY)];
+    let got = run(files);
+    assert!(matches!(got, Retention::Wait { .. }), "{got:?}");
+}
+
 #[test]
 fn a_level_one_file_at_the_floor_is_kept_below_it_goes() {
     let got = keys(&run(ladder()));

@@ -1,25 +1,25 @@
 //! `/metrics` in the Prometheus text format (version 0.0.4), written by hand.
 //!
 //! **Go's series, where the replicator has the value** (names, types and labels as Go's
-//! `db.go:3527-3585` and `internal/internal.go:151-176` define them; `db` is the database
+//! `db.go:4179-4237` and `internal/internal.go:151-176` define them; `db` is the database
 //! path, as Go's `db.path`):
-//! - `litestream_db_size{db}`, gauge: the database file's size (`db.go:1434`).
+//! - `litestream_db_size{db}`, gauge: the database file's size (`db.go:1892`).
 //! - `litestream_txid{db}`, gauge: the newest transaction staged locally, Go's position after
-//!   a sync (`db.go:1430`); 0 before the first.
+//!   a sync (`db.go:1888`); 0 before the first.
 //! - `litestream_wal_size{db}`, gauge: the WAL offset the newest staged file ends at, Go's
-//!   offset after a sync (`db.go:1436`); 0 before the first. `lsr_wal_bytes` is the file.
-//! - `litestream_total_wal_bytes{db}`, counter: WAL bytes the sync steps staged (`db.go:2256`).
+//!   offset after a sync (`db.go:1894`); 0 before the first. `lsr_wal_bytes` is the file.
+//! - `litestream_total_wal_bytes{db}`, counter: WAL bytes the sync steps staged (`db.go:2743`).
 //! - `litestream_sync_count{db}`, `litestream_sync_error_count{db}` and
 //!   `litestream_sync_seconds{db}`, counters: sync steps, the ones that failed, and their time
-//!   (`db.go:1365-1376`). A boot attempt the store fails is a step that failed, as Go's failed
-//!   `init` is (`db.go:1210`): the series where a store that refuses the credentials or cannot be
+//!   (`db.go:1816-1827`). A boot attempt the store fails is a step that failed, as Go's failed
+//!   `init` is (`db.go:1567`): the series where a store that refuses the credentials or cannot be
 //!   reached shows; Go counts no later upload failure there. The engine steps when the WAL moved or a checkpoint wants proof;
 //!   Go syncs on every one-second poll, so Go's rate is higher on an idle database (D163).
 //! - `litestream_disk_full{db}`, gauge: 1 while the last sync step failed for a full disk.
 //! - `litestream_checkpoint_count{db,mode}`, `litestream_checkpoint_error_count{db,mode}` and
 //!   `litestream_checkpoint_seconds{db,mode}`, counters: the checkpoints the replicator asked
 //!   SQLite for, `PASSIVE` or `TRUNCATE`, the ones that failed, and their time
-//!   (`db.go:2808-2820`). Served for every mode from the start; Go creates each at first use.
+//!   (`db.go:3334-3343`). Served for every mode from the start; Go creates each at first use.
 //! - `litestream_replica_operation_total{replica_type,operation}`, counter, and
 //!   `litestream_replica_operation_duration_seconds{replica_type,operation}`, histogram,
 //!   with Go's operation names: `GET` (reads), `PUT` (committed uploads), `DELETE` (delete
@@ -166,7 +166,7 @@ fn go_db_series(out: &mut Out, dbs: &[(String, &Health)]) {
             "gauge",
             "The current size of the real DB",
         ),
-        // Go sets it after a sync (`db.go:1434`): 0 until one has staged.
+        // Go sets it after a sync (`db.go:1892`): 0 until one has staged.
         |h| h.synced.map_or(0, |_| h.db_bytes).to_string(),
     );
     per_db(
@@ -199,7 +199,7 @@ fn go_db_series(out: &mut Out, dbs: &[(String, &Health)]) {
     go_checkpoint_series(out, dbs);
     // Go's post-compaction verification is off by default, and `verify-compaction: true` is
     // refused here (docs/config-keys.md), so its failure count is zero on both sides: served
-    // so an alert written against the series finds it (`db.go:406`, `db.go:3582`).
+    // so an alert written against the series finds it (`db.go:432`, `db.go:4234`).
     per_db(
         out,
         dbs,

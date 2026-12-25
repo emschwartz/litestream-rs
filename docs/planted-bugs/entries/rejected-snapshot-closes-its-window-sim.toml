@@ -1,0 +1,10 @@
+# The same plant as rejected-snapshot-closes-its-window, against the simulator: the rejected
+# snapshot's delete lands late, no snapshot was written meanwhile, and a restore of the latest
+# state finds none (docs/decisions/D783.md).
+name = "rejected-snapshot-closes-its-window-sim"
+patch = "rejected-snapshot-closes-its-window"
+fix = "claude/no-snapshot-seed"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["late::a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before"]
+unaided_miss = "Not measured. It needs a snapshot taken at another size, its one delete failed or late, and a restore after that delete lands; the swarm found it once, by a fresh seed."

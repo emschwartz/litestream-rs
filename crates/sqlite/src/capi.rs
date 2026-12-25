@@ -5,7 +5,7 @@
 //! links (the `version` module decides which builds are accepted). Every call into SQLite's C API
 //! goes through this module, each at one `unsafe` site with its invariant stated. The VFS method
 //! calls and private-layout reads that need the file handle stay in the modules that explain them
-//! (`pages`, `shm`, `identity`).
+//! (`pages`, `shm`).
 //!
 //! [`Connection`] owns a handle it opened and closes it on drop. [`Handle`] is a borrowed
 //! view of an open handle, the engine's or an application's, that cannot outlive its lifetime;

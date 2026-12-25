@@ -50,7 +50,7 @@ fn a_full_disk_is_reported_until_a_step_stages() {
 }
 
 /// A boot the store fails is a sync attempt that failed, as Go's `syncLocked` counts the
-/// failed `init` (`db.go:1360-1376`, `db.go:1210`): an alert on the error counter must see a
+/// failed `init` (`db.go:1811-1827`, `db.go:1567`): an alert on the error counter must see a
 /// store that refuses the credentials or cannot be reached, which no later step reports.
 #[test]
 fn a_boot_the_store_fails_counts_as_a_failed_sync_step() {

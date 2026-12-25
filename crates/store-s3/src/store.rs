@@ -3,9 +3,9 @@
 //! Every method awaits its transport's futures: over the in-memory bucket they are ready at
 //! once, over the socket client they run on the runtime polling the store. A request is built,
 //! signed and parsed by the AWS SDK (`sdk.rs`), sent by the transport, and a failure is judged
-//! by `classify`, so what a status or code means is decided in one place. The store never retries a request, except that the thread
-//! sending a part of a multipart upload sends it again on a failure worth repeating
-//! (`upload.rs`).
+//! by `classify`, so what a status or code means is decided in one place. The store never
+//! retries a request, except in a multipart upload: a part, the create and the complete are
+//! each sent again on a failure worth repeating (`upload.rs`, `multipart.rs`).
 //!
 //! Batches: a call that needs several independent requests (the levels of a listing, a
 //! set of created-at times) builds them all, sends them with at most the limit of their kind in

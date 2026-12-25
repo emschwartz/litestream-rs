@@ -14,7 +14,7 @@
 //!
 //! **Waiting.** A database whose file does not exist yet is checked again every
 //! `monitor-interval` by one waiter thread, which starts it once the file appears
-//! (Go `db.go:611-614`). It looks with `metadata`, which opens no descriptor. A start that
+//! (Go `db.go:1588-1591`). It looks with `metadata`, which opens no descriptor. A start that
 //! meets the application writing, or another replicator holding the meta directory's lock
 //! (an overlapping deploy, docs/decisions/D178.md), leaves the database waiting the same way
 //! when a waiter runs; under `-once` it is a failed start.

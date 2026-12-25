@@ -576,6 +576,8 @@ struct Rig {
     /// The latest time any tick of this rig ran at: a test that follows a host past its own
     /// `now` carries on from here, so its clock never runs back.
     reached: i64,
+    /// How far the wall clock reads ahead of the ticks' `now`, in milliseconds.
+    wall_ahead: i64,
 }
 
 impl Rig {
@@ -604,6 +606,7 @@ impl Rig {
             replaced: Vec::new(),
             uncompared: Vec::new(),
             reached: i64::MIN,
+            wall_ahead: 0,
         };
         rig.commit(1);
         rig
@@ -616,13 +619,15 @@ impl Rig {
     fn tick(&mut self, actor: &mut Actor, now: i64) -> Tick {
         let replaced = &mut self.replaced;
         let uncompared = &mut self.uncompared;
+        let clock = FakeClock::new(ts(now));
+        clock.step_wall(self.wall_ahead);
         let env = Env {
             wal: &mut self.wal,
             db: &mut self.db,
             ck: &mut self.ck,
             staging: &self.staging,
             remote: &self.remote,
-            clock: &FakeClock::new(ts(now)),
+            clock: &clock,
             notice: &mut |event| {
                 if let Event::Replaced { key, put, listed } = event {
                     replaced.push((*key, *put, *listed));
@@ -2101,7 +2106,12 @@ fn level_one_max(rig: &Rig) -> Option<u64> {
 
 /// When maintenance next lists after an upload at `now` under [`cfg`].
 fn listing_due(now: i64) -> i64 {
-    listing_after_upload(ts(now), &cfg().maintenance).unix_millis()
+    listing_after_upload(
+        ts(now),
+        &cfg().maintenance,
+        &crate::maintain::MaintainState::default(),
+    )
+    .unix_millis()
 }
 
 /// Commits `n` and runs the actor until it has staged and uploaded it.
@@ -2714,6 +2724,7 @@ mod levels_above_top;
 mod listing;
 mod live;
 mod local;
+mod merge_reads;
 mod newest_replica_file;
 mod no_wal_yet;
 mod once;
@@ -2735,6 +2746,7 @@ mod tasks;
 mod vouch;
 mod wal_barrier;
 mod wal_truncated_mid_step;
+mod wall_clock;
 mod witness;
 mod work;
 mod writes_held;

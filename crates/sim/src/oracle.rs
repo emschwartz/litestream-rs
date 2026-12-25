@@ -434,7 +434,8 @@ pub enum Violation {
         /// The latest time the engine had been told when it deleted it.
         latest: Timestamp,
     },
-    /// A file at a level 1 to 8 was deleted that restores still promised may read.
+    /// A file at a level 1 to 8 was deleted that restores still promised may read, or an unmerged
+    /// level-0 file whose gap the restore judge excuses (`docs/decisions/D784.md`).
     #[error(
         "{key:?} was deleted, but only transactions up to {unpromised:?} are past every promised restore"
     )]
@@ -1048,27 +1049,30 @@ pub(crate) fn sent_twice_of(
                 .max_by_key(|(commit, _)| *commit)
                 .and_then(|(_, digest)| recorder.body(key, digest));
             // Every level-9 snapshot the bucket ever took, whatever retention deleted since, but for
-            // one a bucket rollback took: once one ends at or past the key, a restore that far has
-            // had a chain that skips the key.
+            // one a bucket rollback took: once one ends at or past the key, a restore that far and
+            // able to use it has had a chain that skips the key.
             let id = key.range().max();
-            let snapshot = events
+            let snapshots = events
                 .iter()
                 .enumerate()
                 .filter_map(|(at, event)| match event {
-                    RecorderEvent::Put { key, .. }
-                        if key.level().is_snapshot() && at >= recorder.held_since(key) =>
-                    {
-                        Some(key.range().max())
+                    RecorderEvent::Put {
+                        key, created_at, ..
+                    } if key.level().is_snapshot() && at >= recorder.held_since(key) => {
+                        Some(Snapshot {
+                            end: key.range().max(),
+                            created: *created_at,
+                        })
                     }
                     RecorderEvent::Put { .. } | RecorderEvent::Delete { .. } => None,
                 })
-                .filter(|end| *end >= id)
-                .min();
+                .filter(|snapshot| snapshot.end >= id)
+                .collect();
             out.push(SentTwice {
                 key: *key,
                 contents,
                 newer,
-                snapshot,
+                snapshots,
             });
         }
     }
@@ -1089,10 +1093,9 @@ pub struct SentTwice {
     /// The bytes of the content that names the newest commit, the one later files were built
     /// on, when the recorder kept them.
     pub newer: Option<std::sync::Arc<Vec<u8>>>,
-    /// The end of the first level-9 snapshot the bucket took that ends at or past the key, as
-    /// the recorder saw it put: kept after retention deletes it, so the window it closed never
-    /// opens again.
-    pub snapshot: Option<Txid>,
+    /// The level-9 snapshots the bucket took that end at or past the key, as the recorder saw
+    /// them put: kept after retention deletes them, so a window one closed never opens again.
+    pub snapshots: Vec<Snapshot>,
 }
 
 /// Whether `txid` may cover a commit other than `first` from recorder position `at`: only when
@@ -1156,6 +1159,8 @@ pub struct Ground<'a> {
     /// The puts another hand made at the replica's keys, in order, which date an engine file
     /// put over again.
     pub over: &'a [PutOver],
+    /// The keys late requests took that are judged as of the send.
+    pub under: &'a [SentUnder],
     /// Transactions taken from the replica for good from outside (a bucket
     /// rollback): an id the engine may give new content.
     pub lost: &'a BTreeSet<Txid>,
@@ -1198,6 +1203,7 @@ impl Default for Ground<'_> {
             retention: None,
             exempt: &[],
             over: &[],
+            under: &[],
             lost: &NONE_LOST,
             still_lost: &NONE_LOST,
             taint: None,
@@ -1300,7 +1306,13 @@ pub fn check_with(
         out.stamps = as_of::stamps(recorder, staging, span)?;
     }
     if let Some(windows) = ground.retention {
-        out.deletes = retention::deletes(recorder.events(), windows, ground.exempt, ground.over)?;
+        out.deletes = retention::deletes(
+            recorder.events(),
+            windows,
+            ground.exempt,
+            ground.over,
+            ground.under,
+        )?;
     }
     judge.all(latest, &mut out)?;
     judge.paths(latest, &mut out)?;
@@ -1326,7 +1338,7 @@ mod as_of;
 mod levels;
 pub mod lost_restore_points;
 mod paths;
-pub use paths::OlderHeld;
+pub use paths::{OlderHeld, Snapshot};
 pub(crate) use paths::{WithNewer, older_held, out_of_line, restored_with, with_newer};
 mod reread;
 mod retention;
@@ -1334,7 +1346,7 @@ mod witness;
 
 pub use levels::{LevelPut, judge_level_put, judge_level_put_own};
 pub use reread::{SecondReads, judge_rereads};
-pub use retention::{DeletesJudged, PutOver, Windows, deletes};
+pub use retention::{DeletesJudged, PutOver, SentUnder, Windows, deletes};
 pub use witness::{Judged, judge_put};
 
 #[cfg(test)]

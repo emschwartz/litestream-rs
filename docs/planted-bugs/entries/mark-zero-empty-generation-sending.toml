@@ -1,0 +1,11 @@
+# The same defect met after a tick that only sends a slice of a staged file and never reads the WAL.
+# The needless-snapshot check counts WAL header changes across such ticks (docs/decisions/D777.md);
+# this is one change, which excuses nothing. If the check never forgot a change the engine had
+# followed, it would count two here and this entry would survive.
+name = "mark-zero-empty-generation-sending"
+patch = "mark-zero-empty-generation"
+fix = "claude/rewound-snapshot"
+package = "lsr-sim"
+test_bin = "sim"
+tests = ["needless_snapshot::one_wal_header_change_between_ticks_that_only_upload_is_followed"]
+unaided_miss = "Needs a WAL generation with a header and no frames, seen by a running engine, then a new header with random salts: the swarm draws that in about 3 of 2000 seeds and none of the first 300; needless_snapshot::a_new_wal_header_over_an_empty_pinned_generation_is_followed is its cover in the simulator."
