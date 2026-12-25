@@ -656,12 +656,10 @@ impl Actor {
     }
 
     fn noted(&mut self, verdict: Verdict) -> Recovered {
-        match verdict.event {
-            Some(RecoverEvent::ReadLockViolated { .. }) => {
-                self.kept.read_lock_violations = self.kept.read_lock_violations.saturating_add(1);
-            }
-            // Its snapshot cause carries what it found.
-            Some(RecoverEvent::LocalRewound { .. }) | None => {}
+        if let Some(event) = verdict.event {
+            // Irrefutable, so that a new event fails to build until it is handled here.
+            let RecoverEvent::ReadLockViolated { .. } = event;
+            self.kept.read_lock_violations = self.kept.read_lock_violations.saturating_add(1);
         }
         verdict.recovered
     }
