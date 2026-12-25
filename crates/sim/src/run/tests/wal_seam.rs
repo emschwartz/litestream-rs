@@ -296,39 +296,28 @@ fn merged_the_old_file(r: &Runner) -> bool {
         })
 }
 
-/// Until a snapshot passes the two files, the latest state is refused and the merge over them
-/// waits: reported, tried once a level interval, never published.
+/// Until a snapshot passes the two files, the latest state is refused and nothing reports it. Level
+/// 1 already has a file past the two, and a merge starts above its level's newest file, so none
+/// reads the old file: it is taken in by none, and refused by none (docs/decisions/D781.md). What
+/// a merge that does read the two says is held by
+/// [`with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on`].
 #[test]
 fn with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file() {
-    const LEVEL_ONE: i64 = 2525;
     let mut r = no_merged_file_left();
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 6 });
     apply(&mut r, &[Op::Restore]);
-    let mut tries: Vec<i64> = Vec::new();
-    let mut seen = maintenance(&r).map_or(0, |d| d.retries);
-    for _ in 0..20 {
+    for round in 0..20 {
         apply(&mut r, &[commit(), Op::UntilPublished]);
         for _ in 0..6 {
             apply(&mut r, &[Op::ClockJump(500), Op::Tick]);
-            let retries = maintenance(&r).map_or(0, |d| d.retries);
-            assert!(retries <= seen + 1, "more than one try in a tick");
-            if retries > seen {
-                tries.push(r.w.clock.now().unix_millis());
-                seen = retries;
+            // The first half gives every level time to pass what the setup left behind.
+            if round >= 10 {
+                assert_eq!(maintenance(&r), None, "round {round}: nothing is reported");
             }
         }
         assert_eq!(gives(&r, RestoreTarget::Latest), Gives::Seam { at: 6 });
         assert!(!merged_the_old_file(&r));
     }
-    assert!(tries.len() > 3, "the merge is tried again: {tries:?}");
-    assert!(
-        tries.windows(2).all(|two| two[1] - two[0] >= LEVEL_ONE),
-        "{tries:?}"
-    );
-    assert_eq!(
-        maintenance(&r).map(|d| d.cause),
-        Some(lsr_core::DegradedCause::RemoteCorrupt)
-    );
     // The two files explain a report about the second of them, and about no sound file beside it.
     let key = |id: u64| crate::testkit::fkey(0, id, id);
     r.corrupt_input = Some(key(6));
@@ -358,11 +347,11 @@ fn a_while(r: &mut Runner) {
     apply(r, &vec![Op::Tick; 10]);
 }
 
-/// The next snapshot makes the latest state right. The merge stays refused: the restore point
-/// kept while maintenance is degraded is made of the same two files, so retention cannot delete
-/// them until a new process lets that point go.
+/// The next snapshot makes the latest state right. No merge waits on the two files, so maintenance
+/// keeps no restore point made of them, and retention deletes them in the same process once a later
+/// snapshot has taken over from that one.
 #[test]
-fn the_next_snapshot_clears_the_refused_restore_and_a_restart_lets_the_merge_go_on() {
+fn the_next_snapshot_clears_the_refused_restore_and_retention_deletes_the_two_files() {
     let mut r = no_merged_file_left();
     for _ in 0..40 {
         if snapshot_past(&r, 6) {
@@ -377,13 +366,16 @@ fn the_next_snapshot_clears_the_refused_restore_and_a_restart_lets_the_merge_go_
         assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
         a_while(&mut r);
     }
-    assert!(maintenance(&r).is_some() && held(&r, 5));
-    apply(&mut r, &[Op::Restart]);
-    for _ in 0..40 {
-        a_while(&mut r);
-    }
-    assert_eq!(maintenance(&r), None);
-    assert!(!held(&r, 5) && !merged_the_old_file(&r));
+    let files: Vec<_> = crate::oracle::replica_files(&r.w.remote_raw)
+        .iter()
+        .map(|f| f.key)
+        .collect();
+    assert_eq!(maintenance(&r), None, "the replica holds {files:?}");
+    assert!(
+        !held(&r, 5) && !held(&r, 6),
+        "retention left one of the two files: {files:?}"
+    );
+    assert!(!merged_the_old_file(&r), "{files:?}");
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
 }
 
