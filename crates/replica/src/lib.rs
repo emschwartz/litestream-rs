@@ -145,8 +145,8 @@
 //! - **Idle:** a replicator on a quiet database holds about 1 MiB of live heap (the HTTP
 //!   client's idle connections: up to 16, 160 KiB of buffers each, which only a 16-wide batch
 //!   leaves open).
-//! - **Snapshot:** 8 bytes a page on top of the above, 2 MiB at 1 GiB of 4 KiB pages and 32 MiB
-//!   at 16 GiB: the file's page index, which it holds while the snapshot is written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
+//! - **Snapshot:** 9 to 10 bytes a page on top of the above, 2.5 MiB at 1 GiB of 4 KiB pages and
+//!   40 MiB at 16 GiB: the file's page index, which it holds while the snapshot is written (`snapshot_peak_heap_is_linear_in_pages_with_a_pinned_coefficient`; issue #64 and
 //!   `docs/decisions/D213.md`). A copy of the database file also holds one read-ahead buffer of at
 //!   most 256 KiB, whatever its size, kept for the source's life and served only under the read
 //!   transaction it was read in
