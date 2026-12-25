@@ -1043,13 +1043,25 @@ fn a_late_delete_sent_under_two_lost_copies_is_judged_by_the_earlier_one() {
 /// promised restore, when its delete was sent.
 #[test]
 fn a_late_delete_of_an_unmerged_level_zero_file_cuts_restores() {
-    for merged in [false, true] {
+    #[derive(Clone, Copy)]
+    enum Merged {
+        No,
+        ByTheEngine,
+        ByAnotherWriter,
+    }
+    for merged in [Merged::No, Merged::ByTheEngine, Merged::ByAnotherWriter] {
         let Aged { mut runner, .. } = aged_snapshots();
         let file = level_key(0, 900, 900);
         let copy = level_key(9, 1, 900);
         put_file(&runner, file);
-        if merged {
-            put_file(&runner, level_key(1, 899, 900));
+        let above = level_key(1, 899, 900);
+        match merged {
+            Merged::No => {}
+            Merged::ByTheEngine => put_file(&runner, above),
+            Merged::ByAnotherWriter => {
+                let at = Timestamp::from_unix_millis(1);
+                runner.w.go_commit(above, b"a file".to_vec(), at).unwrap();
+            }
         }
         put_file(&runner, copy);
         runner.w.remote_recorder.note_rejected(copy);
@@ -1060,11 +1072,12 @@ fn a_late_delete_of_an_unmerged_level_zero_file_cuts_restores() {
         for _ in 0..2 {
             assert!(runner.land_late(0).unwrap());
         }
-        if merged {
-            (runner.w.check_deletes(windows(&runner.maintenance)))
-                .unwrap_or_else(|violation| panic!("{violation}"));
-        } else {
-            cuts_restores(&runner, file);
+        match merged {
+            Merged::No => cuts_restores(&runner, file),
+            Merged::ByTheEngine | Merged::ByAnotherWriter => {
+                (runner.w.check_deletes(windows(&runner.maintenance)))
+                    .unwrap_or_else(|violation| panic!("{violation}"));
+            }
         }
     }
 }
