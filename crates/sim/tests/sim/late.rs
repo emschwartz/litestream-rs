@@ -141,6 +141,44 @@ fn a_short_upload_sends_no_delete_that_could_land_late() {
     );
 }
 
+/// The store takes a snapshot one byte short, and the answer to the engine's one delete of it is
+/// lost. The short object stays listed inside the current snapshot window, but the job failed: it
+/// is retried after its level's wait, and only then does retention delete the older snapshot. So
+/// when the old delete reaches the bucket, a restore of the latest state still has a snapshot to
+/// start from.
+#[test]
+fn a_rejected_snapshot_whose_delete_lands_late_was_taken_again_before() {
+    let mut ops = vec![commit()];
+    ops.extend(std::iter::repeat_n(Op::Tick, 3));
+    ops.push(commit());
+    ops.extend(std::iter::repeat_n(Op::Tick, 2));
+    // The next day's snapshot is due once the levels are compacted.
+    ops.push(Op::ClockJump(86_400_000));
+    ops.extend(std::iter::repeat_n(Op::Tick, 7));
+    ops.extend([
+        Op::StoreFault {
+            target: Target::Remote,
+            op: StoreOp::Upload,
+            ahead: 0,
+            shape: FaultShape::SizeMismatch,
+        },
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::DeleteObjects)),
+        Op::Tick,
+    ]);
+    // Past the snapshot's wait and whole listings, inside the same day.
+    for _ in 0..3 {
+        ops.extend([Op::ClockJump(1_000_000), commit()]);
+        ops.extend(std::iter::repeat_n(Op::Tick, 6));
+    }
+    ops.extend([Op::LandLate(0), Op::Restore]);
+    let report = run_ops(Seed::new(1), &ops, &s3()).unwrap_or_else(|failure| panic!("{failure}"));
+    let [short] = report.remote_damaged[..] else {
+        panic!("the store damaged {:?}", report.remote_damaged);
+    };
+    assert_eq!(short.level().get(), 9, "{short}");
+    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+}
+
 /// A snapshot is stamped when its upload begins and sent over several ticks. Here its put times
 /// out and lands later, after the clock moved on. The judge of created-at times must take the
 /// time the upload began, not the time it landed (recorded from nightly simulator seed
