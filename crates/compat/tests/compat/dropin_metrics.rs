@@ -254,12 +254,16 @@ fn total(text: &str, name: &str) -> Option<f64> {
 }
 
 /// A scrape once both counters say a sync failed: the store fails every call, so nothing
-/// else can have happened.
+/// else can have happened. One scrape is not one instant: the registry reads the two counters
+/// at different moments, and a sync that ends between the reads can show in the error count
+/// alone ("0 syncs, 1 failed"). Such a scrape is taken again.
 fn scraped_once_failing(side: &Side) -> String {
     let mut last = String::new();
     wait_until("a failed sync", Duration::from_secs(30), || {
         last = scrape(side.port).unwrap_or_default();
-        Ok(total(&last, "litestream_sync_error_count").is_some_and(|n| n > 0.0))
+        let errors = total(&last, "litestream_sync_error_count").unwrap_or_default();
+        let calls = total(&last, "litestream_sync_count").unwrap_or_default();
+        Ok(errors > 0.0 && calls >= errors)
     })
     .unwrap_or_else(|e| {
         let log = std::fs::read_to_string(&side.log).unwrap_or_default();
