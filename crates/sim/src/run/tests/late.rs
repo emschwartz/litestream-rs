@@ -763,7 +763,8 @@ fn a_delete_of_the_last_snapshot_sent_after_the_loss_is_not_excused() {
 }
 
 /// The same two late deletes, but the store never reported the rewritten snapshot wrong: the
-/// engine had no reason to delete it, so nothing excuses the loss.
+/// engine had no reason to delete it, so nothing excuses the loss. The judge of keys written once
+/// refuses the run before the restore is asked, so what the late deletes left is read too.
 #[test]
 fn two_late_deletes_of_snapshots_never_distrusted_are_not_excused() {
     let (mut runner, [older, newer], bytes) = two_snapshots(1);
@@ -772,21 +773,24 @@ fn two_late_deletes_of_snapshots_never_distrusted_are_not_excused() {
     for _ in 0..2 {
         assert!(runner.land_late(0).unwrap());
     }
-    refused_with_no_snapshot(&mut runner);
+    assert!(runner.w.lost.is_empty(), "{:?}", runner.w.lost);
+    let reach = &runner.report.reach;
+    assert_eq!(reach.get("late_delete.took_a_rewritten_key"), 0);
+    assert_eq!(reach.get("late_delete.took_a_file_under_one"), 0);
+    let violation = runner.apply(&Op::Restore).unwrap_err().to_string();
+    assert!(
+        violation.contains("was put again with other bytes"),
+        "{violation}"
+    );
 }
 
 /// A late delete of the only snapshot, never distrusted and never put again, with nothing lost
 /// before it: not excused.
 #[test]
 fn a_late_delete_of_the_only_snapshot_is_not_excused() {
-    let mut runner = s3_runner(Opts::default());
-    apply_all(&mut runner, &[commit_op(), Op::Settle]);
-    let held = runner.w.remote_raw.stored();
-    let only = held
-        .iter()
-        .find(|file| file.key.level().is_snapshot())
-        .expect("the replica holds a snapshot")
-        .key;
+    let (mut runner, [only, newer], _) = two_snapshots(1);
+    // Beneath the recorder: no request of the engine's took it.
+    lsr_core::conformance::block_on(runner.w.remote_raw.delete(&[newer])).unwrap();
     delete_held(&mut runner, only);
     assert!(runner.land_late(0).unwrap());
     refused_with_no_snapshot(&mut runner);
@@ -850,14 +854,10 @@ fn snapshots_apart(millis: i64) -> Aged {
     let newer = aged.pop().unwrap();
     let last = aged.last().unwrap().range().max();
     assert!(aged.len() > 1 && last < newer.range().max(), "{held:?}");
-    // A merge of one level-0 file is that file's bytes, one level up.
-    let source = (held.iter())
-        .find(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == last)
-        .expect("the replica holds the level-0 file the older snapshot ends with");
-    let read = |key| crate::world::read_all(&runner.w.remote, key).unwrap();
-    let merged = level_key(8, source.range().min().get(), last.get());
-    put_bytes(&runner.w.remote, merged, &read(source));
-    let bytes = read(&newer);
+    // Only its name is judged: no restore reads it.
+    let merged = level_key(8, last.get(), last.get());
+    put_file(&runner, merged);
+    let bytes = crate::world::read_all(&runner.w.remote, &newer).unwrap();
     aged.insert(0, merged);
     Aged {
         runner,
