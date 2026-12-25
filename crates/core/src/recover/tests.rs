@@ -475,10 +475,7 @@ fn a_committed_end_before_the_newest_staged_file_is_a_rewind() {
         verdict.recovered,
         snapshot(Some(2), SnapshotCause::LocalRewound { synced, committed })
     );
-    assert_eq!(
-        verdict.event,
-        Some(RecoverEvent::LocalRewound { synced, committed })
-    );
+    assert_eq!(verdict.event, None);
 }
 
 #[test]
@@ -499,10 +496,7 @@ fn go_parity_a_wal_truncated_after_synced_to_end_is_now_a_snapshot() {
             ..
         }
     ));
-    assert!(matches!(
-        verdict.event,
-        Some(RecoverEvent::LocalRewound { .. })
-    ));
+    assert_eq!(verdict.event, None);
 }
 
 #[test]
@@ -1472,10 +1466,7 @@ fn frames_regrown_from_a_header_written_again_are_a_rewind() {
         ),
         "{verdict:?}"
     );
-    assert!(matches!(
-        verdict.event,
-        Some(RecoverEvent::LocalRewound { .. })
-    ));
+    assert_eq!(verdict.event, None);
 }
 
 /// A power loss drops both of `fresh`'s transactions, and the WAL regrows under the same salts:

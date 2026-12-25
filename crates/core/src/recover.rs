@@ -593,15 +593,6 @@ pub enum Recovered {
 /// Something a person should hear about, beside the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoverEvent {
-    /// Frames already replicated are gone from the local WAL: a power loss
-    /// under `synchronous=NORMAL`. Loud, because the replica keeps transactions
-    /// the database lost.
-    LocalRewound {
-        /// The newest staged file's end.
-        synced: WalOffset,
-        /// The WAL's committed end now.
-        committed: WalOffset,
-    },
     /// The continuity proof failed: frames were appended after the position was
     /// pinned and then abandoned by a restart. A bug in the proof, or a broken lock.
     ReadLockViolated {
@@ -809,16 +800,10 @@ fn same_generation(
     };
     if committed.is_some_and(|end| end.get() < seen.end.get()) || short_file || frame_gone {
         let committed = committed.unwrap_or(WalOffset::start(seen.page_size));
-        return Err(Refusal {
-            cause: SnapshotCause::LocalRewound {
-                synced: seen.end,
-                committed,
-            },
-            event: Some(RecoverEvent::LocalRewound {
-                synced: seen.end,
-                committed,
-            }),
-        });
+        return Err(refuse(SnapshotCause::LocalRewound {
+            synced: seen.end,
+            committed,
+        }));
     }
     match frame {
         FrameState::Miss(Miss::NotACommit) => Err(refuse(SnapshotCause::PrevFrameMismatch)),
