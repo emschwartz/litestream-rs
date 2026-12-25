@@ -102,7 +102,7 @@ Version 0.0.0: these are what the code is built to deliver.
 
 | Exception | The engine's signal | Can the signal be missing? |
 |---|---|---|
-| The local database rewound below what the replica held: power loss on a disk that lied about fsync, a WAL cut by another program, or routine loss under a failed barrier | Snapshot cause `local_rewound`; `RecoverEvent::LocalRewound` | Yes, when the regrown WAL is byte-identical in the staged range. Then nothing differs either |
+| The local database rewound below what the replica held: power loss on a disk that lied about fsync, a WAL cut by another program, or routine loss under a failed barrier | Snapshot cause `local_rewound`: in the log line's `cause=`, in `/healthz` as `resnapshot` while the snapshot is pending, and in `lsr_snapshots_total{cause}` (BOOT-9) | Yes, when the regrown WAL is byte-identical in the staged range. Then nothing differs either |
 | Database, WAL and staging were all put back from an older copy (VM or volume snapshot; WORLD-3) | Stop `other_writer`, with the error line "replicate refused: the replica holds transactions up to {txid} ..." (`Event::Refused`) | No: another writer's files at boot give the same stop (BOOT-22). The line names both ways out. A wiped staging directory no longer raises it when the WAL vouches for the replica (BOOT-6) |
 | The WAL was lost and the database file is older than the replica (an operator restored the file; a WAL deleted before its frames were checkpointed) | Stop `other_writer` when the file's replicator counter is below the replica's (D397); otherwise snapshot cause `wal_missing` or `generation_changed` | Yes when the counter shows it. Otherwise no: those causes are also routine and harmless, so they do not identify a regression. The check misses a copy taken after the replica's last counter bump, and one whose bump it cannot reach within 4 replica files (D397) |
 | Something removed the replica's newest files while the engine ran | Degraded cause `remote_regressed` when a listing ends below what the engine confirmed (UP-11): the uploader's, at boot and after an ambiguous commit, or maintenance's. A hole below the newest file is not repaired: a maintenance listing reports it as `replica_hole` (MAINT-11, D423), and restore reports it | Yes (D17) |
@@ -306,7 +306,7 @@ Five tasks keep separate retry waits and degraded states: sync, checkpoint, uplo
 | `lsr_read_lock_violations_total` | `replica/src/health.rs` | Recoveries that found commits lost to a WAL restart the read lock should have prevented: a broken lock or a bug |
 | `lsr_scratch_sweeps_denied_total` | `replica/src/health.rs` | 1 once the replica refused the start-up sweep of leftover uploads for want of permission (skipped; replication is unaffected) |
 
-There is no per-cause count of snapshots taken on main. It is on #86 (`lsr_snapshots_total{db,cause}`).
+Snapshots taken are counted by cause in `lsr_snapshots_total{db,cause}` (`sidecar/src/metrics.rs`).
 
 ### Fault index
 
