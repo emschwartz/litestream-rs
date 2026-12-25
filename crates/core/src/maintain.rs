@@ -864,7 +864,9 @@ fn plan_snapshot(
         }));
     };
     let after = snap.key.range().max();
-    if pos <= after {
+    // A rejected snapshot is sent again even with nothing new to hold: one more upload than Go's
+    // (`docs/decisions/D783.md`).
+    if pos <= after && !state.snapshot_rejected() {
         return Step::Idle;
     }
     let (start, next) = state.window(now, config.snapshot_interval());
@@ -893,10 +895,12 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
 /// Whether the snapshot window that began at `start` is closed: this engine wrote a snapshot
 /// that began in it ([`MaintainState::drained_since`]), or the newest one is listed inside it.
 /// The start is inside: S3 lists whole seconds, so a snapshot begun in a window's first second
-/// is listed at the start itself. A level's window is Go's strict test ([`created_after`]),
-/// where a second compaction takes only what the first left.
+/// is listed at the start itself. While this engine's last snapshot stands rejected no window is
+/// closed: the newest one listed may be that one (`docs/decisions/D783.md`). A level's window is
+/// Go's strict test ([`created_after`]), where a second compaction takes only what the first left.
 fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Wall) -> bool {
-    state.drained_since(Level::SNAPSHOT, start) || Wall(newest.listed_at().at()) >= start
+    !state.snapshot_rejected()
+        && (state.drained_since(Level::SNAPSHOT, start) || Wall(newest.listed_at().at()) >= start)
 }
 
 /// Whether the listing dates the file after `start`.
@@ -1230,9 +1234,11 @@ const fn leaves_bad_output(err: &StoreError) -> bool {
     }
 }
 
-/// One delete of the rejected output, whose answer changes nothing: the job failed either way and
-/// is planned again, and a delete that fails leaves the key for the retry to write over
-/// (`docs/decisions/D612.md`).
+/// One delete of the rejected output, whose answer changes nothing: the job failed either way
+/// (`docs/decisions/D612.md`). When the delete fails, what happens next depends on the job. A
+/// first snapshot merged from level 0 is read from the database next and written over the key.
+/// A compaction output gets no retry while it is listed: it counts as its level's newest file,
+/// and its create-only write would be refused over it (`docs/decisions/D783.md`).
 async fn remove_rejected<R: ObjectStore>(replica: &R, key: FileKey, err: StoreError) -> Outcome {
     drop(crate::publish::remove_one(replica, key, crate::publish::Why::RejectedOutput).await);
     Outcome::Failed(MaintainError::Compact(CompactError::Commit(err)))

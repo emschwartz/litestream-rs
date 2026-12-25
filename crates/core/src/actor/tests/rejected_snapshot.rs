@@ -130,6 +130,145 @@ fn a_snapshot_joined_from_another_number_of_parts_is_deleted_and_taken_again() {
     assert_eq!(restored(&rig), 1);
 }
 
+/// The one delete of a rejected snapshot fails, so the bad object stays listed. The snapshot is
+/// written again over it after its wait, in the same window and with no new commit
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_rejected_snapshot_whose_delete_failed_is_written_again() {
+    let (mut rig, mut actor) = before_first_snapshot();
+    rig.remote
+        .inner
+        .inject_failure_after_publish(StoreError::Corrupt {
+            key: None,
+            cause: CorruptCause::PartCountMismatch { sent: 2 },
+        });
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::Delete, transient(StoreOp::Delete));
+    rig.tick(&mut actor, T0);
+    let [bad] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
+        panic!("the rejected snapshot is still listed");
+    };
+    // The clock stops at the end of the wait: an engine that counts the bad object as its
+    // window's snapshot has nothing to do before the next window.
+    let seen: Vec<_> = (0..50).map(|_| rig.tick(&mut actor, T0 + 10_000)).collect();
+    no_stop(&seen);
+    let written = |tick: &&Tick| {
+        matches!(
+            event(tick),
+            Some(Event::Maintained {
+                event: MaintainedEvent::Snapshot(info),
+                ..
+            }) if info.key == bad.key
+        )
+    };
+    assert_eq!(seen.iter().filter(written).count(), 1, "{seen:?}");
+    assert_eq!(restored(&rig), 1);
+}
+
+/// A store that rejects a second snapshot, with none written since the first, is reported on the
+/// maintenance task, and only a written snapshot ends that: another job's success does not
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_snapshot_rejected_twice_is_reported_until_one_is_written() {
+    let reject = |rig: &Rig| {
+        rig.remote
+            .inner
+            .inject_failure_after_publish(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::PartCountMismatch { sent: 2 },
+            });
+    };
+    let cause = |actor: &Actor| actor.degraded(Task::Maintenance).map(|was| was.cause);
+    let stalled = DegradedCause::Stalled(Stall::UploadAmbiguous);
+    let (mut rig, mut actor) = before_first_snapshot();
+    reject(&rig);
+    let tick = rig.tick(&mut actor, T0);
+    assert!(
+        matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                fault: Fault::UploadAmbiguous,
+                ..
+            })
+        ),
+        "{tick:?}"
+    );
+    assert_eq!(cause(&actor), None, "the first rejection is only retried");
+    reject(&rig);
+    let after_wait = T0 + 10_000;
+    let mut seen = Vec::new();
+    while cause(&actor).is_none() && seen.len() < 50 {
+        seen.push(rig.tick(&mut actor, after_wait));
+    }
+    assert_eq!(cause(&actor), Some(stalled), "{seen:?}");
+    let last = seen.last().and_then(event);
+    assert!(
+        matches!(
+            last,
+            Some(Event::Degraded {
+                task: Task::Maintenance,
+                cause,
+                ..
+            }) if *cause == stalled
+        ),
+        "{last:?}"
+    );
+    // Past the snapshot's wait, another job's success.
+    actor.maintained(ts(T0 + 3_600_000));
+    assert_eq!(cause(&actor), Some(stalled));
+    let seen = rig.follow(&mut actor, after_wait, 200);
+    no_stop(&seen);
+    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
+    assert_eq!(cause(&actor), None, "{seen:?}");
+}
+
+/// The snapshot a drain ends with on request is a written one too: it ends the report of the
+/// rejected ones before it (`docs/decisions/D783.md`).
+#[test]
+fn a_final_snapshot_ends_the_report_of_rejected_ones() {
+    use crate::actor::FinalSnapshot;
+    let (mut rig, mut actor) = before_first_snapshot();
+    let after_wait = T0 + 10_000;
+    for at in [T0, after_wait] {
+        rig.remote
+            .inner
+            .inject_failure_after_publish(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::PartCountMismatch { sent: 2 },
+            });
+        let rejected = (0..50).any(|_| {
+            let tick = rig.tick(&mut actor, at);
+            matches!(
+                event(&tick),
+                Some(
+                    Event::Retrying {
+                        fault: Fault::UploadAmbiguous,
+                        ..
+                    } | Event::Degraded {
+                        task: Task::Maintenance,
+                        ..
+                    }
+                )
+            )
+        });
+        assert!(rejected, "no snapshot was rejected at {at}");
+    }
+    let cause = |actor: &Actor| actor.degraded(Task::Maintenance).map(|was| was.cause);
+    assert_eq!(
+        cause(&actor),
+        Some(DegradedCause::Stalled(Stall::UploadAmbiguous))
+    );
+    actor.request_final_snapshot();
+    actor.begin_shutdown(drain_deadline(ts(after_wait)));
+    let seen = rig.follow(&mut actor, after_wait, 40);
+    assert!(
+        matches!(actor.final_snapshot(), FinalSnapshot::Written(_)),
+        "{seen:?}"
+    );
+    assert_eq!(cause(&actor), None, "{seen:?}");
+}
+
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object. A part the store refused against its
 /// checksum is such a failure, and so is a file a directory store found short before its rename.

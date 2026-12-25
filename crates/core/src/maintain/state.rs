@@ -16,6 +16,9 @@
 //!   ([`MaintainState::drained_since`]). For the snapshot it is the time the last
 //!   one this engine wrote began: a store clock behind the host's lists it
 //!   before its window.
+//! - That the store rejected this engine's last snapshot. A delete that failed or has yet to
+//!   land leaves the bad object listed, and a listing cannot say it is bad, so without this the
+//!   snapshot would not be tried again in its window (`docs/decisions/D783.md`).
 //! - How far the wall clock is ahead of engine time, noted as each pass begins. Files carry the
 //!   wall clock's times, so windows and ages are compared on it ([`Wall`]), and every wait is
 //!   engine time (`docs/decisions/D778.md`).
@@ -30,7 +33,8 @@
 //!
 //! None of it survives a restart. That is safe for backoff (one extra
 //! attempt) and for a closed window (where the listing does not close it too,
-//! one more job in the window the process starts in).
+//! one more job in the window the process starts in). A rejected snapshot still listed then
+//! stands for its window's (`docs/decisions/D783.md`).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -179,6 +183,11 @@ pub struct MaintainState {
     /// A snapshot built from level-0 files failed: until a restart, the first snapshot is read
     /// from the database, which does not depend on those files.
     seed_refused: bool,
+    /// How many snapshots the store took at a size, or with a number of parts, other than the
+    /// one sent, since one was last written. The bad object may still be listed: until one is
+    /// written, a listed snapshot neither closes its window nor reaches the newest transaction
+    /// (`docs/decisions/D783.md`).
+    snapshots_rejected: u32,
     /// By level, when this engine last compacted into it everything its sources held; in the
     /// snapshot's slot, when the last snapshot it wrote began ([`Self::drained_since`]).
     drained: BTreeMap<Level, Wall>,
@@ -243,6 +252,19 @@ impl MaintainState {
         self.seed_refused
     }
 
+    /// Whether the last snapshot this engine wrote was rejected and none was written since.
+    #[must_use]
+    pub(crate) const fn snapshot_rejected(&self) -> bool {
+        self.snapshots_rejected > 0
+    }
+
+    /// Whether the store rejected the snapshot again after a retry, and none was written since:
+    /// the failure persists, and health reports it.
+    #[must_use]
+    pub(crate) const fn snapshot_rejected_again(&self) -> bool {
+        self.snapshots_rejected > 1
+    }
+
     /// Whether a job of this engine closed `level`'s window that began at `start`: a
     /// compaction that ran at or after `start` and took every source file the level had, or,
     /// for [`Level::SNAPSHOT`], a snapshot begun at or after it. Go compacts a level once per
@@ -284,6 +306,7 @@ impl MaintainState {
         match failed {
             None => {
                 self.retries.remove(&Level::SNAPSHOT);
+                self.snapshots_rejected = 0;
                 let began = self.snapshot_began.take().unwrap_or(self.wall(now));
                 self.drained.insert(Level::SNAPSHOT, began);
             }
@@ -294,6 +317,9 @@ impl MaintainState {
                     None
                 };
                 self.fail(Level::SNAPSHOT, now, hint);
+                if fault.leaves_bad_snapshot() {
+                    self.snapshots_rejected = self.snapshots_rejected.saturating_add(1);
+                }
             }
         }
     }

@@ -1,12 +1,14 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index f0778c191..26d51f682 100644
+index 41d08f411..1a48f34f2 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -878,11 +878,8 @@ fn plan_snapshot(
+@@ -864,13 +864,8 @@ fn plan_snapshot(
          }));
      };
      let after = snap.key.range().max();
--    if pos <= after {
+-    // A rejected snapshot is sent again even with nothing new to hold: one more upload than Go's
+-    // (`docs/decisions/D783.md`).
+-    if pos <= after && !state.snapshot_rejected() {
 -        return Step::Idle;
 -    }
      let (start, next) = state.window(now, config.snapshot_interval());
@@ -16,10 +18,10 @@ index f0778c191..26d51f682 100644
      }
      Step::Run(Job::Snapshot(SnapshotJob {
 diff --git a/crates/core/src/maintain/short.rs b/crates/core/src/maintain/short.rs
-index 52448dd1d..ac0109346 100644
+index 3db943068..e6084c55d 100644
 --- a/crates/core/src/maintain/short.rs
 +++ b/crates/core/src/maintain/short.rs
-@@ -423,7 +423,7 @@ impl Remembered {
+@@ -422,7 +422,7 @@ impl Remembered {
      ) -> Option<Timestamp> {
          let (start, next) = state.window(now, config.snapshot_interval());
          self.snapshot
