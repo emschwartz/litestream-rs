@@ -51,7 +51,8 @@
 //! # The second-writer check
 //!
 //! - Caught at once: a create-only upload another writer's file already holds is refused
-//!   (that is the upload's own check, untouched).
+//!   (that is the upload's own check, untouched). A store that cannot make create-only writes
+//!   refuses nothing; the rest of this list holds there too (`docs/decisions/D779.md`).
 //! - Caught on the pass that lists it: a file past this engine's position at level 0 (listed whole
 //!   every pass) or at any level 1 to 8 after the remembered newest file. A live second writer
 //!   uploads at level 0, so this is its first file's next pass.

@@ -45,6 +45,39 @@ fn a_success_keeps_only_a_missing_create_only_write_and_counts_it_from_one() {
     }
 }
 
+/// A restore point is kept from a fault that a success ends until that success, and never for a
+/// store without create-only writes, whose cause stands.
+#[test]
+fn only_a_cause_that_a_success_ends_holds_a_restore_point() {
+    let mut tasks = Tasks::default();
+    assert!(!tasks.hold_restore_point());
+    let upload = tasks.get_mut(Task::Upload);
+    upload.degrade(DegradedCause::ConditionalWritesUnsupported, ts(1));
+    assert!(!tasks.hold_restore_point());
+    let maintenance = tasks.get_mut(Task::Maintenance);
+    maintenance.degrade(DegradedCause::StoreDenied, ts(2));
+    assert!(tasks.hold_restore_point());
+    tasks.get_mut(Task::Maintenance).succeed();
+    assert!(!tasks.hold_restore_point());
+    assert!(
+        tasks.get(Task::Upload).degraded().is_some(),
+        "the cause stands"
+    );
+}
+
+/// A regression outlasts a success, and so does the restore point kept for it: a listing that
+/// shows the replica whole ends both.
+#[test]
+fn a_regression_holds_its_restore_point_until_a_listing_ends_it() {
+    let mut tasks = Tasks::default();
+    let upload = tasks.get_mut(Task::Upload);
+    upload.degrade(DegradedCause::RemoteRegressed, ts(1));
+    upload.succeed();
+    assert!(tasks.hold_restore_point());
+    tasks.get_mut(Task::Upload).listing_confirms();
+    assert!(!tasks.hold_restore_point());
+}
+
 /// A maintenance job whose level keeps its own wait clears the task's wait
 /// and count, so the other levels run, and leaves its degraded state.
 #[test]

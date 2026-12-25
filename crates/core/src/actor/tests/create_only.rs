@@ -70,6 +70,7 @@ fn the_refused_create_only_write_publishes_nothing() {
         "{seen:?}"
     );
     assert_eq!(newest_on_replica(&rig), Some(1));
+    assert_eq!(actor.kept_restore_point(), None);
 }
 
 /// The switch lasts one process: a new one asks the store again, and is told again.
@@ -128,6 +129,48 @@ fn the_cause_comes_back_after_another_fault_on_the_upload_task() {
         Some(DegradedCause::ConditionalWritesUnsupported)
     );
 }
+
+/// A fault that a success does end still keeps a restore point on such a store, the one the
+/// replica held when that fault began, and lets it go with that success, although the missing
+/// create-only writes are reported again from then on.
+#[test]
+fn another_fault_keeps_a_restore_point_until_its_own_success() {
+    let mut rig = Rig::new();
+    let mut actor = Actor::new(cfg());
+    rig.settle(&mut actor, T0);
+    rig.remote.inner.refuse_create_only();
+    commit_and_settle(&mut rig, &mut actor, 2, T0 + 1);
+    rig.settle(&mut actor, T0 + 60_000);
+    assert_eq!(newest_on_replica(&rig), Some(2));
+    rig.remote.inner.inject_failure(
+        StoreOp::Upload,
+        StoreError::Denied {
+            op: StoreOp::Upload,
+            denial: crate::store::Denial::said("denied"),
+        },
+    );
+    rig.commit(3);
+    tick_until(&mut rig, &mut actor, T0 + 60_001, "a denial", |tick| {
+        degraded_by(tick, DegradedCause::StoreDenied).then_some(())
+    });
+    assert_eq!(actor.kept_restore_point(), Txid::new(2));
+    rig.settle(&mut actor, T0 + 180_000);
+    assert_eq!(newest_on_replica(&rig), Some(3));
+    rig.tick(&mut actor, T0 + 180_000);
+    assert_eq!(
+        cause(&actor),
+        Some(DegradedCause::ConditionalWritesUnsupported)
+    );
+    assert_eq!(actor.kept_restore_point(), None);
+    // The same for a fault of another task, beside the standing cause on the upload task.
+    actor.fault(Task::Maintenance, Fault::StoreDenied, ts(T0 + 180_000));
+    rig.tick(&mut actor, T0 + 180_000);
+    assert_eq!(actor.kept_restore_point(), Txid::new(3));
+    actor.kept.tasks.get_mut(Task::Maintenance).succeed();
+    rig.tick(&mut actor, T0 + 180_000);
+    assert_eq!(actor.kept_restore_point(), None);
+}
+
 /// A compaction can be the first create-only write a process makes (a restart with a level
 /// due and nothing new to upload). The refusal publishes nothing and is reported; the output
 /// is then written as a replace, and so is every upload after it, which the upload task says.
