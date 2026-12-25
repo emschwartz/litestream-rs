@@ -9,5 +9,6 @@ tests = [
     "after_retention_freed_the_name_a_later_id_is_refused_and_latest_is_right",
     "with_the_merged_file_gone_latest_is_refused_and_no_merge_takes_the_old_file",
     "the_first_snapshot_does_not_take_the_old_file_in",
+    "with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on",
 ]
 unaided_miss = "Needs a lost answer, staging lost before the next start, and the old put landing after the new file is gone or on a store without create-only writes; no seed of 20,512 drew it (docs/decisions/D716.md)."

@@ -1,10 +1,11 @@
 diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index 83d841560..58eac4660 100644
 --- a/crates/core/src/maintain/state.rs
 +++ b/crates/core/src/maintain/state.rs
-@@ -201,7 +201,7 @@
-                 self.retries.remove(&level);
-                 // A run shorter than the most one job takes ended where the sources did. A
-                 // full one may have left a backlog, which drains inside the window.
+@@ -269,7 +269,7 @@ impl MaintainState {
+                 // A run shorter than the most one job takes ended where the sources did, or at a
+                 // hole in them, and the files after a hole wait for the next window. A full run
+                 // may have left a backlog, which drains inside the window.
 -                if job.inputs().files().len() < MAX_INPUTS {
 +                if false && job.inputs().files().len() < MAX_INPUTS {
                      let at = self.wall(now);

@@ -5,10 +5,10 @@
 //! level once and never again (every later window read as already drained) passed every seed.
 //! At the end of a run, with every fault healed and the engine at rest, this check records which
 //! level-0 to level-7 files the next compaction of the level above reads
-//! (`World::remote_next_run`: the first contiguous run, and none behind a hole, which a fill
-//! closes first and a later window passes), moves the clock past the longest compaction
-//! interval, lets the engine come to rest again, and requires each recorded file to be covered,
-//! deleted or compacted away: its window has closed whatever the interval of its level.
+//! (`World::remote_next_run`: the first contiguous run, behind a hole or not), moves the clock
+//! past the longest compaction interval, lets the engine come to rest again, and requires each
+//! recorded file to be covered, deleted or compacted away: its window has closed whatever the
+//! interval of its level.
 //!
 //! It judges nothing when the replica may legitimately keep a source: a file the store damaged (a
 //! merge over it fails and waits), a stop or a degraded state that ends the rest (another

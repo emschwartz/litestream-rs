@@ -1504,8 +1504,7 @@ impl Actor {
     }
 
     fn prune_ready(&self, now: Timestamp) -> Option<Txid> {
-        // A merge part-way may read staged copies at or below the bound (a hole's repair):
-        // they stay until it ends.
+        // A merge part-way may read staged copies at or below the bound: they stay until it ends.
         let reads_staging = self.engine.slicing().is_some_and(Sliced::reads_staging);
         self.prune_bound()
             .filter(|_| self.running() && !reads_staging && self.kept.tasks.ready(Task::Prune, now))

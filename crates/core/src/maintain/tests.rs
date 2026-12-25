@@ -1173,7 +1173,7 @@ proptest! {
     }
 }
 
-// Holes: a level never gains a file that leaves a hole a lower level could have closed.
+// Holes: a compaction only ever extends its level, and a hole is planned past.
 
 fn level_step(inventory: &Inventory, now: i64, dst: u8, state: &MaintainState, view: View) -> Step {
     plan_level(inventory, at(now), &defaults(), level(dst), state, view)
@@ -1196,134 +1196,6 @@ fn level_one(ranges: &[(u64, u64)]) -> Vec<FileInfo> {
         .collect()
 }
 
-#[test]
-fn the_first_hole_is_before_the_first_source_or_between_two_neighbours() {
-    let hole = |after: Option<u64>, files: &[(u64, u64)]| {
-        first_hole(after.map(txid), level_one(files).iter())
-    };
-    // Before the first file, one transaction wide and wider.
-    assert_eq!(hole(Some(10), &[(12, 15)]), Some(range(11, 11)));
-    assert_eq!(hole(Some(10), &[(13, 15)]), Some(range(11, 12)));
-    // Between two neighbours.
-    assert_eq!(hole(Some(10), &[(11, 12), (15, 16)]), Some(range(13, 14)));
-    // The first one, when there are two.
-    assert_eq!(
-        hole(Some(10), &[(11, 12), (14, 14), (17, 18)]),
-        Some(range(13, 13))
-    );
-    // None: each file starts right after the one before.
-    assert_eq!(hole(Some(10), &[(11, 12), (13, 14)]), None);
-    assert_eq!(hole(Some(10), &[]), None);
-    // A destination with no file may start anywhere, and a hole after its first source counts.
-    assert_eq!(hole(None, &[(5, 6), (7, 8)]), None);
-    assert_eq!(hole(None, &[(5, 6), (9, 9)]), Some(range(7, 8)));
-    // Files that overlap leave no hole, and a short file inside a longer one hides none.
-    assert_eq!(hole(Some(10), &[(11, 14), (13, 16), (17, 17)]), None);
-    assert_eq!(hole(Some(10), &[(11, 14), (12, 13), (15, 15)]), None);
-    assert_eq!(
-        hole(Some(10), &[(11, 14), (12, 13), (16, 16)]),
-        Some(range(15, 15))
-    );
-    // Files at or below the destination's newest change nothing, and one that ends above it
-    // holds what follows.
-    assert_eq!(
-        hole(Some(10), &[(1, 5), (6, 10), (12, 15)]),
-        Some(range(11, 11))
-    );
-    assert_eq!(hole(Some(10), &[(8, 15), (16, 20)]), None);
-}
-
-#[test]
-fn a_hole_is_closed_from_the_files_the_level_below_holds_inside_it() {
-    let files = level_one(&[(1, 10), (11, 12), (13, 14), (15, 16)]);
-    let job = fill(&inv(files), level(2), range(11, 14)).unwrap();
-    assert_eq!(job.level(), level(2));
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12), key(1, 13, 14)]);
-}
-
-/// A fill never claims a transaction outside the hole: a file that ends past it is left out,
-/// and the fill is the first part of the hole.
-#[test]
-fn a_fill_stops_before_a_file_that_ends_past_the_hole() {
-    let files = level_one(&[(11, 12), (13, 16)]);
-    let job = fill(&inv(files), level(2), range(11, 14)).unwrap();
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12)]);
-    // A file ending exactly at the hole's last transaction is taken.
-    let files = level_one(&[(11, 12), (13, 14)]);
-    let job = fill(&inv(files), level(2), range(11, 14)).unwrap();
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12), key(1, 13, 14)]);
-}
-
-#[test]
-fn a_hole_whose_first_transaction_no_file_starts_at_is_not_filled() {
-    // The file at the hole's start is larger than the hole.
-    assert_eq!(
-        fill(&inv(level_one(&[(11, 16)])), level(2), range(11, 14)),
-        None
-    );
-    // The level below holds the hole's first transaction in a file that starts before it.
-    let straddling = level_one(&[(9, 12), (13, 14)]);
-    assert_eq!(fill(&inv(straddling), level(2), range(11, 14)), None);
-    // Also when that file starts at the first transaction there is, and the level below it
-    // holds the hole in files of its own.
-    let mut from_the_start = l0_run(11, 14, T0);
-    from_the_start.extend(level_one(&[(1, 12), (13, 14)]));
-    assert_eq!(fill(&inv(from_the_start), level(2), range(11, 14)), None);
-    // Nothing below holds it: the range is lost.
-    assert_eq!(
-        fill(
-            &inv(level_one(&[(1, 10), (15, 16)])),
-            level(2),
-            range(11, 14)
-        ),
-        None
-    );
-    assert_eq!(fill(&inv([]), level(2), range(11, 14)), None);
-    // Level 0 has nothing below it.
-    assert_eq!(
-        fill(&inv(l0_run(11, 14, T0)), Level::ZERO, range(11, 14)),
-        None
-    );
-}
-
-/// Level 1 is filled from level 0 while level 0 still holds the files.
-#[test]
-fn a_hole_in_level_one_is_closed_from_level_zero() {
-    let job = fill(&inv(l0_run(9, 16, T0)), level(1), range(11, 14)).unwrap();
-    assert_eq!(job.level(), level(1));
-    assert_eq!(
-        input_keys(&job),
-        (11..=14).map(|n| key(0, n, n)).collect::<Vec<_>>()
-    );
-}
-
-/// When the level below lacks the hole's start too, its own hole is closed first, from the
-/// level below it, and no wider than either hole.
-#[test]
-fn a_hole_the_level_below_shares_is_closed_there_first() {
-    // Level 2 has nothing from 11 to 20; level 1 holds all of it.
-    let mut files = level_one(&[(11, 12), (13, 20), (21, 22)]);
-    files.extend([file(2, 1, 10, T0), file(2, 21, 30, T0)]);
-    let job = fill(&inv(files), level(3), range(11, 20)).unwrap();
-    assert_eq!(job.level(), level(2));
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12), key(1, 13, 20)]);
-    // Level 2 resumes inside the hole, at 16: its own hole is 11 to 15.
-    let mut files = level_one(&[(11, 12), (13, 15), (16, 18)]);
-    files.push(file(2, 16, 20, T0));
-    let job = fill(&inv(files), level(3), range(11, 20)).unwrap();
-    assert_eq!(job.level(), level(2));
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12), key(1, 13, 15)]);
-    // Level 2 holds nothing at all past the hole's start.
-    let job = fill(
-        &inv(level_one(&[(11, 12), (13, 20)])),
-        level(3),
-        range(11, 20),
-    )
-    .unwrap();
-    assert_eq!(job.level(), level(2));
-    assert_eq!(input_keys(&job), vec![key(1, 11, 12), key(1, 13, 20)]);
-}
-
 /// The replica the trial drill left: level 1 whole, level 2 without 11 to 20, level 3 behind.
 fn level_two_with_a_hole(level_three_created: i64) -> Vec<FileInfo> {
     let mut files = level_one(&[(1, 10), (11, 20), (21, 30)]);
@@ -1336,71 +1208,6 @@ fn level_two_with_a_hole(level_three_created: i64) -> Vec<FileInfo> {
     files
 }
 
-/// The fill comes before the compaction it makes possible, whatever the destination's window:
-/// Go's compaction into level 3 fails at every tick while level 2 has the hole.
-#[test]
-fn a_whole_listing_closes_a_hole_before_the_window_opens() {
-    for created in [T0 - 100_000, T0 + 1] {
-        let files = level_two_with_a_hole(created);
-        let job = run_job(due_at(&inv(files.clone()), T0 + 2));
-        assert_eq!(compact_job(&job).output_key(), key(2, 11, 20), "{created}");
-        assert_eq!(input_keys(compact_job(&job)), vec![key(1, 11, 20)]);
-    }
-    // With the hole closed, level 3 takes the whole run in one file once its window is open.
-    let mut files = level_two_with_a_hole(T0 - 100_000);
-    files.push(file(2, 11, 20, T0 - 100_000));
-    let job = run_job(due_at(&inv(files), T0 + 2));
-    assert_eq!(
-        input_keys(compact_job(&job)),
-        vec![key(2, 11, 20), key(2, 21, 30)]
-    );
-}
-
-/// A hole goes before every other job, at whatever level: a lower level's compaction would
-/// be followed by passes that list only tails, where the hole no longer shows.
-#[test]
-fn a_hole_is_closed_before_a_lower_level_compacts() {
-    let mut files = level_two_with_a_hole(T0 - 100_000);
-    files.extend(l0_run(31, 33, T0 - 100_000));
-    let job = run_job(due_at(&inv(files.clone()), T0 + 2));
-    assert_eq!(compact_job(&job).output_key(), key(2, 11, 20));
-    // Closed, the lower level has its turn.
-    files.push(file(2, 11, 20, T0 - 100_000));
-    let job = run_job(due_at(&inv(files), T0 + 2));
-    assert_eq!(compact_job(&job).output_key(), key(1, 31, 33));
-}
-
-/// A fill whose level is backing off holds nothing else back.
-#[test]
-fn a_fill_that_waits_leaves_the_other_levels_to_compact() {
-    let mut files = level_two_with_a_hole(T0 - 100_000);
-    files.extend(l0_run(31, 33, T0 - 100_000));
-    let files = inv(files);
-    let mut state = MaintainState::default();
-    let fill = compaction(level_step(&files, T0, 3, &state, View::Whole));
-    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
-    state.record(at(T0), &Job::Compact(fill), &failed);
-    let job = run_job(due_state(&files, at(T0 + 2), &defaults(), None, &mut state));
-    assert_eq!(compact_job(&job).output_key(), key(1, 31, 33));
-}
-
-/// A fill that keeps failing waits out its own level's backoff: it is neither planned again at
-/// once nor given up for a compaction past the hole.
-#[test]
-fn a_failing_fill_waits_for_its_level_and_the_hole_is_not_crossed() {
-    let files = inv(level_two_with_a_hole(T0 - 100_000));
-    let mut state = MaintainState::default();
-    let fill = compaction(level_step(&files, T0, 3, &state, View::Whole));
-    assert_eq!(fill.level(), level(2));
-    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
-    state.record(at(T0), &Job::Compact(fill), &failed);
-    let retry = state.backing_off_until(level(2), at(T0)).unwrap();
-    assert_eq!(
-        level_step(&files, T0, 3, &state, View::Whole),
-        Step::Wait(retry)
-    );
-}
-
 /// A job that failed at `level` at `T0`, recorded in `state`: the level is backing off.
 fn fail_a_compaction_at(state: &mut MaintainState, dst: u8, inputs: Vec<FileInfo>) -> Timestamp {
     let job = CompactJob::new(CompactionInputs::new(inputs).unwrap(), level(dst)).unwrap();
@@ -1409,71 +1216,120 @@ fn fail_a_compaction_at(state: &mut MaintainState, dst: u8, inputs: Vec<FileInfo
     state.backing_off_until(level(dst), at(T0)).unwrap()
 }
 
-/// A fill that starts two levels down writes the lower level, and it is that level's backoff
-/// it waits out: a fill that keeps failing is not planned again at every pass.
+/// Level 2 lacks 11 to 20 while level 1 still holds them: nothing is written into the hole.
+/// Level 3 goes on after it once its own window is open, and level 0 has its turn first.
 #[test]
-fn a_fill_that_starts_two_levels_down_waits_for_the_level_it_writes() {
-    let mut files = l0_run(11, 20, T0 - 100_000);
-    files.extend(level_one(&[(1, 10)]));
-    files.extend([
-        file(2, 1, 10, T0 - 100_000),
-        file(2, 21, 30, T0 - 100_000),
-        file(3, 1, 10, T0 - 100_000),
-    ]);
-    let files = inv(files);
-    let mut state = MaintainState::default();
-    let fill = compaction(level_step(&files, T0, 3, &state, View::Whole));
-    assert_eq!(fill.output_key(), key(1, 11, 20));
-    let failed = Outcome::Failed(MaintainError::Compact(CompactError::Dest(delete_fails())));
-    state.record(at(T0), &Job::Compact(fill), &failed);
-    let retry = state.backing_off_until(level(1), at(T0)).unwrap();
-    assert_eq!(state.backing_off_until(level(2), at(T0)), None);
-    assert_eq!(
-        level_step(&files, T0, 3, &state, View::Whole),
-        Step::Wait(retry)
-    );
+fn a_hole_the_level_below_still_holds_is_planned_past() {
+    let open = level_two_with_a_hole(T0 - 100_000);
+    let job = run_job(due_at(&inv(open.clone()), T0 + 2));
+    assert_eq!(input_keys(compact_job(&job)), vec![key(2, 21, 30)]);
+    assert_eq!(compact_job(&job).output_key(), key(3, 21, 30));
+    let closed = due_at(&inv(level_two_with_a_hole(T0 + 1)), T0 + 2);
+    assert!(matches!(closed, Due::Wait { .. }), "{closed:?}");
+    let mut lower = open;
+    lower.extend(l0_run(31, 33, T0 - 100_000));
+    let job = run_job(due_at(&inv(lower), T0 + 2));
+    assert_eq!(compact_job(&job).output_key(), key(1, 31, 33));
 }
 
-/// While a level a fill would write waits out a failure, a tail whose sources do not follow
-/// waits with it: one whole listing per attempt, not one per pass.
+/// The same in level 1, whose range only level 0 holds: level 2 goes past it.
 #[test]
-fn a_tail_waits_out_a_failed_fill_instead_of_listing_whole_again() {
-    // The source level itself.
-    let mut files = level_one(&[(21, 30)]);
+fn a_hole_in_level_one_that_level_zero_still_holds_is_planned_past() {
+    let mut files = l0_run(1, 30, T0 - 100_000);
+    files.extend(level_one(&[(1, 10), (21, 30)]));
+    files.extend([file(2, 1, 10, T0 - 100_000), snap(30, T0 - 100_000)]);
+    let job = run_job(due_at(&inv(files), T0 + 2));
+    assert_eq!(compact_job(&job).output_key(), key(2, 21, 30));
+}
+
+/// A run ends at a hole further up in its sources, for a tail and a whole listing alike, and
+/// the next job of a whole listing starts after it.
+#[test]
+fn a_run_stops_at_a_hole_and_the_next_one_starts_after_it() {
+    let state = MaintainState::default();
+    let mut files = l0_run(15, 16, T0 - 100_000);
+    files.extend(level_one(&[(11, 14), (17, 20)]));
     files.push(file(2, 1, 10, T0 - 100_000));
-    let mut state = MaintainState::default();
-    let retry = fail_a_compaction_at(&mut state, 1, l0_run(11, 20, T0));
-    assert_eq!(
-        level_step(&inv(files.clone()), T0, 2, &state, View::Tail),
-        Step::Wait(retry)
-    );
-    // A level further down, where a fill that starts there would write.
-    let two = vec![file(2, 21, 30, T0 - 100_000), file(3, 1, 10, T0 - 100_000)];
-    assert_eq!(
-        level_step(&inv(two), T0, 3, &state, View::Tail),
-        Step::Wait(retry)
-    );
-    // A level above the sources is no part of a fill.
-    let mut above = MaintainState::default();
-    fail_a_compaction_at(&mut above, 3, vec![file(2, 1, 10, T0)]);
-    assert_eq!(
-        level_step(&inv(files), T0, 2, &above, View::Tail),
-        Step::Whole
-    );
+    for view in [View::Tail, View::Whole] {
+        let step = level_step(&inv(files.clone()), T0, 2, &state, view);
+        assert_eq!(input_keys(&compaction(step)), vec![key(1, 11, 14)]);
+    }
+    files.push(file(2, 11, 14, T0 - 100_000));
+    let next = level_step(&inv(files), T0, 2, &state, View::Whole);
+    assert_eq!(input_keys(&compaction(next)), vec![key(1, 17, 20)]);
+    // A destination with no file follows from wherever its sources start.
+    let empty = inv(level_one(&[(21, 30)]));
+    let first = level_step(&empty, T0, 2, &state, View::Tail);
+    assert_eq!(input_keys(&compaction(first)), vec![key(1, 21, 30)]);
 }
 
-/// A source file that starts at or below the destination's newest and ends above it holds
-/// those transactions: nothing is written under it.
-#[test]
-fn a_source_that_straddles_the_destinations_newest_file_is_not_filled_under() {
-    let mut files = l0_run(11, 15, T0 - 100_000);
-    files.extend(level_one(&[(8, 15), (16, 20)]));
-    files.push(file(2, 1, 10, T0 - 100_000));
-    let step = level_step(&inv(files), T0, 2, &MaintainState::default(), View::Whole);
-    assert_eq!(compaction(step).output_key(), key(2, 16, 20));
+/// Levels 0 to 3 over transactions from 2 on, in files of 1, 2, 4 and 8, each level behind
+/// the one below, and a snapshot of transaction 1. `missing` says which files are gone.
+fn holed_ladder(newest: u64, behind: [u64; 3], missing: &[bool]) -> Vec<FileInfo> {
+    let mut files = Vec::new();
+    let mut end = newest;
+    for (l, width) in [(0u8, 1u64), (1, 2), (2, 4), (3, 8)] {
+        if l > 0 {
+            end = end.saturating_sub(behind[usize::from(l) - 1]);
+        }
+        for n in 0..end.saturating_sub(1) / width {
+            let min = 2 + n * width;
+            files.push(file(l, min, min + width - 1, T0 - 100_000));
+        }
+    }
+    let mut gone = missing.iter();
+    files.retain(|_| !gone.next().copied().unwrap_or(false));
+    files.push(snap(1, T0 - 100_000));
+    files
 }
 
-/// A range no lower level holds is lost, and the level goes on past it as before: the same
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Whatever files are missing from whatever levels: every compaction starts at the first
+    /// source file above its level's newest file, so none is written under that file to close
+    /// a hole, and no level with an open window waits because of one. The planner is asked with
+    /// no memory here. In the engine a run that ends at a hole closes the window, so each
+    /// further hole costs that level one window.
+    #[test]
+    fn no_compaction_ever_goes_into_a_hole_and_none_waits_on_one(
+        newest in 8u64..60,
+        behind in prop::array::uniform3(0u64..10),
+        missing in prop::collection::vec(prop::bool::weighted(0.25), 128),
+    ) {
+        let cfg = small();
+        let mut model = Model { files: holed_ladder(newest, behind, &missing) };
+        for round in 0..20 {
+            let now = T0 + round * 600_000;
+            let mut jobs = 0;
+            loop {
+                let before = model.inv();
+                let job = match due(&before, at(now), &cfg, None) {
+                    Due::Run(job) => job,
+                    Due::Wait { .. } => {
+                        Checker::waiting(&before, at(now), &cfg);
+                        break;
+                    }
+                };
+                if let Job::Compact(compact) = &job {
+                    let dst = compact.level();
+                    let newest = before.level(dst).last().map(|f| f.key.range().max());
+                    let above = newest.or_else(|| super::snapshot_end(&before));
+                    let first = before
+                        .level(level(dst.get() - 1))
+                        .iter()
+                        .find(|f| above.is_none_or(|max| f.key.range().min() > max));
+                    prop_assert_eq!(input_keys(compact).first().copied(), first.map(|f| f.key));
+                }
+                model.apply(&job, now);
+                jobs += 1;
+                prop_assert!(jobs < 1000, "never settles");
+            }
+        }
+    }
+}
+
+/// A range no lower level holds is lost, and the level goes on past it: the same
 /// hole one level up, and no file that claims the transactions.
 #[test]
 fn a_whole_listing_goes_past_a_range_no_level_holds() {
@@ -1489,8 +1345,8 @@ fn a_whole_listing_goes_past_a_range_no_level_holds() {
     assert_eq!(input_keys(&job), vec![key(1, 21, 30)]);
 }
 
-/// A short pass sees only tails, so it cannot tell a lost range from one a lower level still
-/// holds: it plans nothing past a hole and asks for the whole listing, once the window is open.
+/// A short pass sees only tails: it plans nothing past a hole and asks for the whole listing,
+/// once the window is open.
 #[test]
 fn a_tail_whose_sources_do_not_follow_the_destination_asks_for_a_whole_listing() {
     let state = MaintainState::default();
@@ -1514,35 +1370,6 @@ fn a_tail_whose_sources_do_not_follow_the_destination_asks_for_a_whole_listing()
         level_step(&inv(closed), T0 + 2, 2, &state, View::Tail),
         Step::Wait(at(T0 + 300_000))
     );
-}
-
-/// A tail plans the run that follows the destination's newest file, and never a fill: the
-/// files that would close a hole further on are below what it listed.
-#[test]
-fn a_tail_plans_the_run_that_follows_and_leaves_a_later_hole_to_a_whole_listing() {
-    let mut files = l0_run(15, 16, T0 - 100_000);
-    files.extend(level_one(&[(11, 14), (17, 20)]));
-    files.push(file(2, 1, 10, T0 - 100_000));
-    let tail = level_step(
-        &inv(files.clone()),
-        T0,
-        2,
-        &MaintainState::default(),
-        View::Tail,
-    );
-    assert_eq!(input_keys(&compaction(tail)), vec![key(1, 11, 14)]);
-    // The whole listing closes the hole first.
-    let whole = level_step(&inv(files), T0, 2, &MaintainState::default(), View::Whole);
-    assert_eq!(compaction(whole).output_key(), key(1, 15, 16));
-    // A destination with no file follows from wherever its sources start.
-    let empty = level_step(
-        &inv(level_one(&[(21, 30)])),
-        T0,
-        2,
-        &MaintainState::default(),
-        View::Tail,
-    );
-    assert_eq!(input_keys(&compaction(empty)), vec![key(1, 21, 30)]);
 }
 
 // When an upload makes the next listing due.

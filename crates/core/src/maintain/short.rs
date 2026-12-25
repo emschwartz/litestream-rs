@@ -17,7 +17,7 @@
 //!
 //! [`Remembered::short_ok`] is false, and the pass lists everything and decides with [`super::due`]
 //! at boot and after any fault (the actor calls `forget`), after a refused or
-//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file or a compaction that closed such a hole (see "Holes" in [`super`]), while a restore point is pinned, after a retention delete or a snapshot, when the last whole listing did not
+//! listed upload, a step back of the clock, a compaction that found an input gone, a level whose sources no longer follow its newest file (see "Holes" in [`super`]), while a restore point is pinned, after a retention delete or a snapshot, when the last whole listing did not
 //! pass the retention gate ([`Gate::Held`]), when snapshot retention next has
 //! something to delete ([`Remembered::retention_wake`]), and at the latest [`FULL_LISTING_INTERVAL`]
 //! after the last whole listing. On a first start (the boot listed an empty replica) the whole
@@ -307,15 +307,10 @@ impl Remembered {
             self.first_start = None;
         }
         // A delete above level 0 or a snapshot moves the floor: the next pass is whole too.
-        // So is the one after a compaction that closes a hole (its output is not the newest
-        // file of its level): only a whole listing shows the next hole and what can close it.
         self.full_owed = match &decided.due {
             Due::Run(Job::Snapshot(_)) => true,
             Due::Run(Job::Delete(job)) => job.keys().iter().any(|key| key.level() != Level::ZERO),
-            Due::Run(Job::Compact(job)) => self
-                .newest_txid(job.level())
-                .is_some_and(|newest| job.inputs().range().max() < newest),
-            Due::Wait { .. } => false,
+            Due::Run(Job::Compact(_)) | Due::Wait { .. } => false,
         };
     }
 

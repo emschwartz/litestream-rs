@@ -12,8 +12,8 @@
 //! - Windows this engine closed. A level is compacted once per window, and the
 //!   output's time (its last input's) is usually from the window before, so it
 //!   cannot say the window is closed. The time of this engine's last compaction
-//!   into each level that took every source file is kept instead
-//!   ([`MaintainState::drained_since`]). For the snapshot it is the time the last
+//!   into each level that took every source file, or every one up to a hole, is kept
+//!   instead ([`MaintainState::drained_since`]). For the snapshot it is the time the last
 //!   one this engine wrote began: a store clock behind the host's lists it
 //!   before its window.
 //! - That the store rejected this engine's last snapshot. A delete that failed or has yet to
@@ -188,8 +188,9 @@ pub struct MaintainState {
     /// written, a listed snapshot neither closes its window nor reaches the newest transaction
     /// (`docs/decisions/D783.md`).
     snapshots_rejected: u32,
-    /// By level, when this engine last compacted into it everything its sources held; in the
-    /// snapshot's slot, when the last snapshot it wrote began ([`Self::drained_since`]).
+    /// By level, when this engine last compacted into it everything its sources held, or
+    /// everything up to a hole in them; in the snapshot's slot, when the last snapshot it wrote
+    /// began ([`Self::drained_since`]).
     drained: BTreeMap<Level, Wall>,
     /// When the last snapshot job began. A snapshot closes the window it began in, not one a
     /// long upload ends in: its pages are that old, and so is the header time Go's test reads.
@@ -266,9 +267,9 @@ impl MaintainState {
     }
 
     /// Whether a job of this engine closed `level`'s window that began at `start`: a
-    /// compaction that ran at or after `start` and took every source file the level had, or,
-    /// for [`Level::SNAPSHOT`], a snapshot begun at or after it. Go compacts a level once per
-    /// window, at the window's start (`store.go`, `monitorCompactionLevel`). A listed time
+    /// compaction that ran at or after `start` and took every source file the level had, or every
+    /// one up to a hole in them, or, for [`Level::SNAPSHOT`], a snapshot begun at or after it.
+    /// Go compacts a level once per window, at the window's start (`store.go`, `monitorCompactionLevel`). A listed time
     /// cannot say this: a compaction's is its last input's, which a compaction at the start of
     /// a window finds in the window before (`docs/decisions/D242.md`), and a store clock behind
     /// the host's dates a snapshot before its window (`docs/decisions/D760.md`).
@@ -336,8 +337,9 @@ impl MaintainState {
         match outcome {
             Outcome::Compacted { .. } => {
                 self.retries.remove(&level);
-                // A run shorter than the most one job takes ended where the sources did. A
-                // full one may have left a backlog, which drains inside the window.
+                // A run shorter than the most one job takes ended where the sources did, or at a
+                // hole in them, and the files after a hole wait for the next window. A full run
+                // may have left a backlog, which drains inside the window.
                 if job.inputs().files().len() < MAX_INPUTS {
                     let at = self.wall(now);
                     self.drained.insert(level, at);

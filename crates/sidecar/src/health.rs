@@ -176,11 +176,15 @@ pub(crate) const fn cause_name(cause: DegradedCause) -> &'static str {
     }
 }
 
-/// What ends the refusals over two level-0 files that do not line up (`docs/decisions/D718.md`). A
-/// restart is enough only when a merged file past the two is there already.
+/// What ends the refusals over two level-0 files that do not line up (`docs/decisions/D718.md`).
+/// While level 1 is empty, a level-9 snapshot past the two ends the refused merges as well: level 1
+/// then starts above it. Once level 1 holds a file, its merges start right above its newest one, so
+/// they read the two until someone deletes them, and retention keeps what level 1 has not merged. A
+/// restart changes neither, and none is needed after the delete: the next whole listing shows the
+/// files gone. They must stay until the snapshot, which replaces what they hold.
 pub(crate) const SEAM_REMEDY: &str = "the next level-9 snapshot makes the latest restore work \
-     again. If merges are still refused after it, restart lsr. If they are refused after another \
-     snapshot too, delete the two files the log names from the replica and restart lsr";
+     again. If merges are still refused after it, delete the two files the log names from the \
+     replica, and merges go on. A restart does not help";
 
 /// A degraded cause in full: the text of a refused bucket or of a file that cannot be used, which says what to do; the store's
 /// error code for a refused request (`denial`, from `Health::denial`); else the cause with its
@@ -518,14 +522,14 @@ mod tests {
         );
     }
 
-    /// The log and `/healthz` both say what ends a refusal over a replaced file, the restart
-    /// included: waiting for a snapshot alone may not.
+    /// The log and `/healthz` both say what ends a refusal over a replaced file: a snapshot, then
+    /// deleting the two files when that was not enough. A restart ends none.
     #[test]
     fn a_corrupt_replica_file_is_reported_with_what_ends_the_refusal() {
         let detail = cause_detail(DegradedCause::RemoteCorrupt, None);
         assert!(detail.contains(SEAM_REMEDY), "{detail}");
         assert!(SEAM_REMEDY.contains("next level-9 snapshot"));
-        assert!(SEAM_REMEDY.contains("restart lsr"));
+        assert!(SEAM_REMEDY.contains("A restart does not help"));
         assert!(SEAM_REMEDY.contains("delete the two files"));
     }
 
