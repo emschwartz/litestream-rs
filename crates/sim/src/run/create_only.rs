@@ -19,7 +19,8 @@
 //! late delete that takes a key the engine
 //! distrusted and wrote again since it was sent is the loss `docs/decisions/D388.md` accepts:
 //! the key's transactions no other file covers are lost, as after a rollback
-//! (`docs/decisions/D446.md`).
+//! (`docs/decisions/D446.md`). So is one that a second late delete, sent while the good copy was
+//! there, takes from under it (`docs/decisions/D784.md`).
 
 use lsr_core::{DegradedCause, FileInfo, FileKey, Level, StopCause, Task, WriteMode};
 
@@ -704,7 +705,11 @@ impl Runner {
                 .late_delete_took(sent.events, &sent.distrusted, from..events.len());
             self.report.reach.add(
                 "late_delete.took_a_rewritten_key",
-                u64::try_from(took).unwrap_or(u64::MAX),
+                u64::try_from(took.rewritten).unwrap_or(u64::MAX),
+            );
+            self.report.reach.add(
+                "late_delete.took_a_file_under_one",
+                u64::try_from(took.under).unwrap_or(u64::MAX),
             );
         }
         // A level-0 put left in doubt, by an earlier process or by an outside deletion of the

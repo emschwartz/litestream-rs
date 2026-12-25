@@ -628,6 +628,37 @@ fn a_late_retention_delete_after_a_rewritten_snapshot_was_lost_is_judged_by_the_
     runner
         .apply(&Op::Restore)
         .unwrap_or_else(|violation| panic!("{violation}"));
+    let reach = &runner.report.reach;
+    assert_eq!(reach.get("late_delete.took_a_rewritten_key"), 1);
+    assert_eq!(reach.get("late_delete.took_a_file_under_one"), 1);
+    assert_eq!(runner.w.lost.first(), Some(&Txid::MIN));
+}
+
+/// Retention's delete was sent before the good copy was written: nothing sound stood above the
+/// older snapshot then, so its loss is not the accepted one.
+#[test]
+fn a_retention_delete_sent_before_the_snapshot_was_rewritten_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    delete_held(&mut runner, older);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    // The rewritten snapshot's delete lands first.
+    assert!(runner.land_late(1).unwrap());
+    assert!(runner.land_late(0).unwrap());
+    refused_with_no_snapshot(&mut runner);
+}
+
+/// Once a file covers the lost copy's transactions again, the accepted loss is over: an engine
+/// that then deletes that file is not excused by a delete still held from before.
+#[test]
+fn a_late_retention_delete_after_the_snapshot_came_back_is_not_excused() {
+    let (mut runner, [older, newer], bytes) = two_snapshots(1);
+    write_newer_again(&mut runner, newer, &bytes, true);
+    delete_held(&mut runner, older);
+    assert!(runner.land_late(0).unwrap());
+    put_bytes(&runner.w.remote, newer, &bytes);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[newer])).unwrap();
+    assert!(runner.land_late(0).unwrap());
+    refused_with_no_snapshot(&mut runner);
 }
 
 /// An engine that deletes its last snapshot after the rewritten one was gone chose to: the
