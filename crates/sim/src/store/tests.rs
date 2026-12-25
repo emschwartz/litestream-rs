@@ -192,6 +192,39 @@ fn bytes_refused_for_a_key_the_recorder_saw_land_are_counted_apart() {
     assert_eq!(after.committed_bytes, before.committed_bytes);
 }
 
+/// A create-only put refused while the bucket holds the same bytes at its key (an earlier put
+/// landed and its answer was lost) went up once, so its bytes are in one count. The waste judge
+/// subtracts the counts from what was written, and one upload in two of them hid as many bytes
+/// of another.
+#[test]
+fn bytes_refused_over_the_same_object_are_in_one_count() {
+    for conditional in [true, false] {
+        let raw = MemStore::new();
+        let digest = content_digest(&ltx(1, 1, 1, 1, None));
+        let recorder = Recorder::new(raw.clone())
+            .landed_through(Arc::new(move |_: &FileKey| Some(digest)), Arc::new(|| 0));
+        let log = recorder.log();
+        block_on(create_only(&recorder)).unwrap();
+        if !conditional {
+            raw.refuse_create_only();
+        }
+        let before = log.counts();
+        let refused = block_on(create_only(&recorder)).unwrap_err();
+        assert_eq!(
+            matches!(refused, StoreError::CreateOnlyUnsupported { .. }),
+            !conditional
+        );
+        let after = log.counts();
+        let excused: u64 = log.create_only_refusals().iter().map(|r| r.bytes).sum();
+        let counted = (after.committed_bytes - before.committed_bytes)
+            + (after.refused_held_bytes - before.refused_held_bytes)
+            + excused;
+        let sent = after.written_bytes - before.written_bytes;
+        assert!(sent > 0);
+        assert_eq!(counted, sent, "conditional writes: {conditional}");
+    }
+}
+
 #[test]
 fn bytes_refused_for_a_key_the_recorder_never_saw_land_stay_wasted() {
     let raw = MemStore::new();

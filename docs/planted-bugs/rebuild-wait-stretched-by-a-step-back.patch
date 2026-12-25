@@ -1,12 +1,14 @@
 diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
+index 287b27c20..142efdea7 100644
 --- a/crates/replica/src/thread.rs
 +++ b/crates/replica/src/thread.rs
-@@ -461,9 +461,6 @@ impl Worker {
+@@ -467,10 +467,6 @@ impl Worker {
              .filter(|step| !step.is_zero())
          {
              let back = |at: Timestamp| at.checked_sub(step).unwrap_or(now);
 -            if let Some(rebuilt) = self.rebuilt.as_mut() {
 -                rebuilt.until = back(rebuilt.until);
+-                rebuilt.clean_at = rebuilt.clean_at.map(back);
 -            }
              self.next_poll = back(self.next_poll);
              self.last_sync = None;

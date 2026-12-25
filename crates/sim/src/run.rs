@@ -111,6 +111,8 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 const PART_STEP: Duration = Duration::from_millis(1);
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
+/// How long a drain the run begins may take.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Frames at which the engine truncates.
 const TRUNCATE_PAGES: u32 = 32;
 /// Frames at which the engine runs a passive checkpoint.
@@ -384,7 +386,6 @@ pub fn actor_config() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: Duration::from_secs(10),
     }
 }
 
@@ -2418,7 +2419,7 @@ impl Runner {
     /// drain then ends at its deadline, as a stop for that fault would end it.
     fn drain(&mut self) -> Result<(), Violation> {
         self.actor
-            .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+            .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
         // A tick that sends a slice past the furthest byte of the file in flight moves the
@@ -2490,7 +2491,7 @@ impl Runner {
                         self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Degraded(cause) => {
                     self.degraded_expected(cause)?;
@@ -2506,7 +2507,7 @@ impl Runner {
                 // up an engine that was never asked to drain.
                 Step::Crashed => {
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Ran => {}
             }

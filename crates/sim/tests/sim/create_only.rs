@@ -290,11 +290,11 @@ fn a_merge_planned_before_a_refused_upload_begins_its_output_as_a_replace() {
 
 /// Simulator seed 0x496bef42e3b041bb, shortened: a store without conditional writes and
 /// multipart uploads, two at once. A level-0 upload and a merge's output were both begun
-/// create-only before the store refused either (docs/decisions/D472.md). An engine that sends
-/// the second whole after the refusal, to be refused too, wastes its bytes in the healthy tail;
-/// this one aborts it and begins it again as a replace (docs/decisions/D479.md).
+/// create-only before the store refused either, so both are sent whole and refused. The engine
+/// could not have known when it began the second, so its bytes are no waste in the healthy tail
+/// (docs/decisions/D769.md).
 #[test]
-fn an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses() {
+fn an_upload_in_flight_at_the_first_refusal_is_refused_too_and_is_no_waste() {
     use std::io::ErrorKind;
 
     use lsr_ltx::PageSize;
@@ -363,7 +363,13 @@ fn an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses() {
         restore_polls: 2,
         ..Opts::default()
     };
-    if let Err(failure) = run_ops(Seed::new(0x496b_ef42_e3b0_41bb), &ops, &opts) {
-        panic!("{failure}");
-    }
+    let report = match run_ops(Seed::new(0x496b_ef42_e3b0_41bb), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!("{failure}"),
+    };
+    // What the scenario rests on: the tail met the refusal of the upload that was in flight.
+    let reached = report
+        .reach
+        .get("tail.create_only_refusal_in_flight_excused");
+    assert!(reached >= 1, "no upload was in flight at the first refusal");
 }

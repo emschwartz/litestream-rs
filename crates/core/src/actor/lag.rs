@@ -46,6 +46,22 @@ impl Actor {
         }
     }
 
+    /// Counts a boot attempt that panicked toward [`BOOT_UNDECIDED_BOUND`], as a failed one
+    /// counts (`docs/decisions/D775.md`). Called on the engine that replaces the panicked one.
+    pub fn note_boot_panicked(&mut self, now: Timestamp) {
+        let now = self.clock(now).unwrap_or_else(|clamped| clamped.prev);
+        self.note_attempt_failed(Waiter::Task(self.boot_task()), None, now);
+    }
+
+    /// Judges that bound for a driver that waits to rebuild and so runs no tick. How long is
+    /// left of it, while failed attempts are short of it.
+    pub fn judge_waiting_boot(&mut self, now: Timestamp) -> Option<Duration> {
+        let now = self.clock(now).unwrap_or_else(|clamped| clamped.prev);
+        self.observe_listed(now);
+        let due = self.boot_overdue_at().filter(|_| !self.kept.boot_overdue)?;
+        Some(due.saturating_duration_since(now))
+    }
+
     /// The time the boot is judged for having failed too long, if a run of failures is on.
     pub(super) fn boot_overdue_at(&self) -> Option<Timestamp> {
         self.kept

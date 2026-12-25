@@ -185,7 +185,7 @@ impl Actor {
                 let fault = Fault::from_maintain(&err);
                 self.retention_ended(FinalRetention::Failed { deleted, fault })
             }
-            Outcome::Compacted { .. } | Outcome::Replan { .. } => self.retention_waiting(None, now),
+            Outcome::Compacted { .. } | Outcome::Replan { .. } => self.retention_waiting(now),
         }
     }
 
@@ -194,7 +194,7 @@ impl Actor {
         self.drained()
     }
 
-    fn retention_waiting(&mut self, held: Option<RetentionHold>, now: Timestamp) -> Tick {
-        self.ran_maintained(MaintainedEvent::Waiting { held }, now)
+    fn retention_waiting(&mut self, now: Timestamp) -> Tick {
+        self.ran_maintained(MaintainedEvent::Waiting { held: None }, now)
     }
 }

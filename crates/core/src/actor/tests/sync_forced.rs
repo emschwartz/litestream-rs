@@ -15,7 +15,7 @@ fn a_drain_steps_over_a_failed_sync_though_no_commit_is_new() {
         matches!(event(&failed), Some(Event::Retrying { .. })),
         "{failed:?}"
     );
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 100_000)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 100_000)));
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     assert!(
         matches!(seen.last(), Some(Tick::Drained { .. })),
@@ -30,7 +30,7 @@ fn a_drain_steps_over_a_failed_sync_though_no_commit_is_new() {
 fn a_drain_with_no_failure_and_no_new_commit_does_not_step() {
     let (mut rig, mut actor) = caught_up();
     rig.wal.inject(SourceOp::Sync, SourceError::FsyncFailed);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 100_000)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 100_000)));
     let seen = rig.follow(&mut actor, T0 + 2, 50);
     assert!(
         matches!(seen.last(), Some(Tick::Drained { .. })),

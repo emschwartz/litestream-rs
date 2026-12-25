@@ -149,7 +149,7 @@ fn a_header_write_that_failed_once_snapshots_on_the_retry() {
 #[test]
 fn a_drain_of_a_restored_database_with_no_wal_header_finishes() {
     let (mut rig, mut actor) = restored_with_no_wal(false);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = run_like_the_thread(&mut rig, &mut actor, T0 + 10, MINUTE);
     assert_eq!(
         seen.last(),

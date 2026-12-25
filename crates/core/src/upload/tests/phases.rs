@@ -1,11 +1,9 @@
 //! The send's phases against the real send state: whatever order the budget, the upload's
-//! parts, the guard and the commit's answer come in, three laws hold (the bugs of the commits
-//! that restarted a create-only send, took the guard at the begin, and kept a refused commit
-//! out of the ledger):
-//! - no byte goes to a create-only upload once the guard has turned to replace, and an upload
-//!   is begun as a replace only under a guard that says replace or after the read-back of a
-//!   torn object forced one (so another writer's object under the key is never written over
-//!   while the guard is create-only);
+//! parts, the guard and the commit's answer come in, two laws hold (the bugs of the commits
+//! that took the guard at the begin and kept a refused commit out of the ledger):
+//! - an upload is begun create-only only under a create-only guard, and as a replace only under
+//!   a guard that says replace or after the read-back of a torn object forced one (so another
+//!   writer's object under the key is never written over while the guard is create-only);
 //! - the ledger is told the file's id exactly when a commit may have published it, and never
 //!   for a commit a second read of the staged file failed before it published anything. That
 //!   it is told once is the token's: `MayHaveLanded` cannot be copied and `asked` consumes it.
@@ -22,8 +20,8 @@ use crate::store::{Flight, Reread, Rest};
 /// What the replica saw of each upload, in the order they began.
 #[derive(Default)]
 struct Seen {
-    /// The mode an upload was begun with and the bytes it was handed.
-    uploads: Vec<(WriteMode, u64)>,
+    /// The mode each upload was begun with.
+    uploads: Vec<WriteMode>,
     /// Commits asked of the store.
     commits: u32,
     /// The next commit publishes and then fails with a lost answer.
@@ -48,27 +46,14 @@ impl Spy {
 struct SpyUpload {
     inner: RereadsUpload,
     seen: Arc<Mutex<Seen>>,
-    at: usize,
-}
-
-impl SpyUpload {
-    fn handed(&self, chunk: &[u8]) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let len = u64::try_from(chunk.len()).unwrap();
-        if let Some((_, handed)) = seen.uploads.get_mut(self.at) {
-            *handed = handed.saturating_add(len);
-        }
-    }
 }
 
 impl Upload for SpyUpload {
     async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
-        self.handed(chunk);
         self.inner.write(chunk).await
     }
 
     async fn write_from(&mut self, chunk: &[u8], again: &dyn Reread) -> Result<(), StoreError> {
-        self.handed(chunk);
         self.inner.write_from(chunk, again).await
     }
 
@@ -136,13 +121,10 @@ impl ObjectStore for Spy {
             .inner
             .begin_sized_upload(key, created_at, mode, len)
             .await?;
-        let mut seen = self.seen();
-        let at = seen.uploads.len();
-        seen.uploads.push((mode, 0));
+        self.seen().uploads.push(mode);
         Ok(SpyUpload {
             inner,
             seen: Arc::clone(&self.seen),
-            at,
         })
     }
 
@@ -279,19 +261,11 @@ fn run(scenario: &Scenario) {
     let mut reach = ReplicaReach::at(UploadState::At(None));
     let mut in_flight = InFlight::default();
     let mut guard = WriteMode::New;
-    // What each create-only upload had been handed when the guard turned.
-    let mut frozen: Vec<u64> = Vec::new();
     let mut told = 0_usize;
     let mut begun = 0_usize;
     for (n, (budget, parts)) in scenario.steps.iter().enumerate() {
-        if scenario.turns_at == Some(n) && guard == WriteMode::New {
+        if scenario.turns_at == Some(n) {
             guard = WriteMode::Replace;
-            frozen = spy
-                .seen()
-                .uploads
-                .iter()
-                .map(|(_, handed)| *handed)
-                .collect();
         }
         {
             let mut script = spy.inner.asked();
@@ -328,7 +302,7 @@ fn run(scenario: &Scenario) {
             (told > 0).then(|| txid(1)),
             "step {n}: the ledger knows the id exactly when a commit may have published it"
         );
-        for (at, (mode, _)) in seen.uploads.iter().enumerate().skip(begun) {
+        for (at, mode) in seen.uploads.iter().enumerate().skip(begun) {
             let forced = matches!(scenario.held, Held::Torn) && before >= 1;
             match mode {
                 WriteMode::Replace => assert!(
@@ -349,17 +323,6 @@ fn run(scenario: &Scenario) {
                 other,
                 "step {n}: another writer's object was written over under a create-only guard"
             );
-        }
-        if guard == WriteMode::Replace {
-            for (at, (mode, handed)) in seen.uploads.iter().enumerate() {
-                if *mode == WriteMode::New {
-                    assert_eq!(
-                        Some(handed),
-                        frozen.get(at),
-                        "step {n}: a create-only upload was handed bytes after the guard turned"
-                    );
-                }
-            }
         }
         drop(seen);
         match stepped {

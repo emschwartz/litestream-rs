@@ -1,9 +1,9 @@
 //! The commands: parse result in, a [`Done`] or a [`CliError`] out, and the one
 //! place that maps either to an [`Exit`] code.
 //!
-//! A restore never touches an existing target: [`FileSink::create`] refuses it
-//! and any stale journal file, and the executor publishes by hard link. With
-//! `--clear-journal-files` the stale files are removed first and a failure after that
+//! A restore leaves an existing target as it is until it publishes, by rename: without
+//! `-force`, [`FileSink::create_over`] refuses any but an empty file, and any stale journal
+//! file. With `--clear-journal-files` the stale files are removed first and a failure after that
 //! still reports what was removed. With `--integrity-check` the sink runs
 //! SQLite's check on the scratch before publishing; a database SQLite finds
 //! invalid is a refused restore ([`CliError::Integrity`]), and nothing is left
@@ -443,6 +443,7 @@ impl From<RestoreError> for CliError {
                 Ok(publish) => match *publish {
                     PublishError::Integrity(failure) => Self::Integrity(failure),
                     other @ (PublishError::NotVisible { .. }
+                    | PublishError::JournalsRemoved { .. }
                     | PublishError::VisibleNotDurable { .. }) => Self::Publish(other),
                 },
                 Err(source) => Self::Restore(RestoreError::Publish { left, source }),
@@ -529,7 +530,6 @@ fn daemon_exit(error: &lsr_sidecar::SidecarError) -> Exit {
         SidecarError::Config(_) if error.is_missing_config() => Exit::Environment,
         SidecarError::Config(_)
         | SidecarError::Map(_)
-        | SidecarError::NotBuilt { .. }
         | SidecarError::Exec(_)
         | SidecarError::Addr(_) => Exit::Refused,
         SidecarError::Stdin(_) | SidecarError::Signals(_) => Exit::Environment,
