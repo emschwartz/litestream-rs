@@ -582,8 +582,13 @@ fn put_bytes(store: &impl ObjectStore, key: lsr_core::FileKey, bytes: &[u8]) {
 
 /// The running engine's delete of `key`, whose answer is lost: it is held to land late.
 fn delete_held(runner: &mut Runner, key: lsr_core::FileKey) {
+    request_held(runner, &[key]);
+}
+
+/// [`delete_held`] for one request that names several keys.
+fn request_held(runner: &mut Runner, keys: &[lsr_core::FileKey]) {
     tick_begins(runner);
-    delete_unanswered(runner, key);
+    delete_unanswered(runner, keys);
     runner.note_late_sent();
 }
 
@@ -592,11 +597,11 @@ fn tick_begins(runner: &mut Runner) {
     runner.unguarded_seen = runner.w.remote_recorder.len();
 }
 
-fn delete_unanswered(runner: &Runner, key: lsr_core::FileKey) {
+fn delete_unanswered(runner: &Runner, keys: &[lsr_core::FileKey]) {
     wire(runner).push(lsr_store_s3::Fault::LandsLate {
         on: lsr_store_s3::Shape::DeleteObjects,
     });
-    lsr_core::conformance::block_on(runner.w.remote.delete(&[key])).unwrap_err();
+    lsr_core::conformance::block_on(runner.w.remote.delete(keys)).unwrap_err();
 }
 
 /// The newer snapshot is deleted, with the answer lost, and written again; `distrusted`: the
@@ -679,7 +684,7 @@ fn a_retention_delete_sent_before_the_rewrite_in_one_tick_is_not_excused() {
     runner.w.remote_recorder.note_rejected(newer);
     delete_held(&mut runner, newer);
     tick_begins(&mut runner);
-    delete_unanswered(&runner, older);
+    delete_unanswered(&runner, &[older]);
     lsr_core::conformance::block_on(runner.w.remote.delete(&[newer])).unwrap();
     put_bytes(&runner.w.remote, newer, &bytes);
     runner.note_late_sent();
@@ -795,6 +800,198 @@ fn a_wrong_database_after_two_late_deletes_is_not_excused() {
     put_bytes(&runner.w.remote_raw, newer, &wrong);
     let violation = runner.apply(&Op::Restore).unwrap_err().to_string();
     assert!(violation.contains("differs from"), "{violation}");
+}
+
+/// A replica whose older snapshots are past retention, with a merged file that ends with the newest
+/// of them, so one retention request may take them all.
+struct Aged {
+    runner: Runner,
+    /// What retention may delete while `newer` stands: the merged file and the older snapshots.
+    aged: Vec<lsr_core::FileKey>,
+    merged: lsr_core::FileKey,
+    newer: lsr_core::FileKey,
+    /// The newer snapshot's.
+    bytes: Vec<u8>,
+}
+
+fn aged_snapshots() -> Aged {
+    let mut runner = s3_runner(Opts::default());
+    let two_days = Op::ClockJump(52 * 3_600_000);
+    apply_all(
+        &mut runner,
+        &[commit_op(), Op::Settle, Op::ShutdownWithSnapshot],
+    );
+    apply_all(
+        &mut runner,
+        &[commit_op(), Op::Settle, two_days, Op::ShutdownWithSnapshot],
+    );
+    let held: Vec<_> = (runner.w.remote_raw.stored().iter())
+        .map(|file| file.key)
+        .collect();
+    let mut aged: Vec<_> = (held.iter().copied())
+        .filter(|key| key.level().is_snapshot())
+        .collect();
+    let newer = aged.pop().unwrap();
+    let last = aged.last().unwrap().range().max();
+    assert!(aged.len() > 1 && last < newer.range().max(), "{held:?}");
+    // A merge of one level-0 file is that file's bytes, one level up.
+    let source = (held.iter())
+        .find(|key| key.level() == lsr_core::Level::ZERO && key.range().max() == last)
+        .expect("the replica holds the level-0 file the older snapshot ends with");
+    let read = |key| crate::world::read_all(&runner.w.remote, key).unwrap();
+    let merged = level_key(8, source.range().min().get(), last.get());
+    put_bytes(&runner.w.remote, merged, &read(source));
+    let bytes = read(&newer);
+    aged.insert(0, merged);
+    Aged {
+        runner,
+        aged,
+        merged,
+        newer,
+        bytes,
+    }
+}
+
+/// The retention judge refuses the delete of `key` as one a promised restore may read.
+fn cuts_restores(runner: &Runner, key: lsr_core::FileKey) {
+    let judged = runner.w.check_deletes(windows(&runner.maintenance));
+    assert!(
+        matches!(judged, Err(Violation::RetentionCutsRestores { key: cut, .. }) if cut == key),
+        "{key:?}: {judged:?}"
+    );
+}
+
+/// The accepted loss again, with the older snapshots past retention and a merged file in the same
+/// late request. When the request was sent, the good copy stood above them all, so the merged file
+/// was past every promised restore; the retention judge counts the copy as the restore judge does.
+#[test]
+fn a_late_retention_delete_is_judged_by_the_snapshot_that_stood_when_it_was_sent() {
+    let Aged {
+        mut runner,
+        aged,
+        newer,
+        bytes,
+        ..
+    } = aged_snapshots();
+    write_newer_again(&mut runner, newer, &bytes, true);
+    request_held(&mut runner, &aged);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    // Refused and excused, so this judges no delete: the end of a run does.
+    apply_all(&mut runner, &[Op::Restore]);
+    (runner.w.check_deletes(windows(&runner.maintenance)))
+        .unwrap_or_else(|violation| panic!("{violation}"));
+}
+
+/// The copy that stood frees only what lies at or below the end of the snapshot before it: a file
+/// past that end, inside the copy or beyond it, was wrong to delete when the request was sent.
+#[test]
+fn a_file_past_the_older_snapshot_in_the_same_late_request_still_cuts_restores() {
+    for beyond in [false, true] {
+        let Aged {
+            mut runner,
+            mut aged,
+            merged,
+            newer,
+            bytes,
+        } = aged_snapshots();
+        let stray = if beyond {
+            level_key(8, 900, 901)
+        } else {
+            let end = newer.range().max().get();
+            level_key(8, merged.range().max().get() + 1, end)
+        };
+        put_file(&runner, stray);
+        aged.retain(|key| *key != merged);
+        aged.push(stray);
+        write_newer_again(&mut runner, newer, &bytes, true);
+        request_held(&mut runner, &aged);
+        for _ in 0..2 {
+            assert!(runner.land_late(0).unwrap());
+        }
+        cuts_restores(&runner, stray);
+    }
+}
+
+/// Sent after the good copy was gone, when a listing would have shown it missing.
+#[test]
+fn a_late_retention_delete_sent_after_the_loss_still_cuts_restores() {
+    let Aged {
+        mut runner,
+        aged,
+        merged,
+        newer,
+        bytes,
+    } = aged_snapshots();
+    write_newer_again(&mut runner, newer, &bytes, true);
+    assert!(runner.land_late(0).unwrap());
+    request_held(&mut runner, &aged);
+    assert!(runner.land_late(0).unwrap());
+    cuts_restores(&runner, merged);
+}
+
+/// Sent before the good copy was written, in the same tick.
+#[test]
+fn a_late_retention_delete_sent_before_the_rewrite_still_cuts_restores() {
+    let Aged {
+        mut runner,
+        aged,
+        merged,
+        newer,
+        bytes,
+    } = aged_snapshots();
+    runner.w.remote_recorder.note_rejected(newer);
+    delete_held(&mut runner, newer);
+    tick_begins(&mut runner);
+    delete_unanswered(&runner, &aged);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[newer])).unwrap();
+    put_bytes(&runner.w.remote, newer, &bytes);
+    runner.note_late_sent();
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    cuts_restores(&runner, merged);
+}
+
+/// Sent under a copy the store rejected again: nothing sound stood.
+#[test]
+fn a_late_retention_delete_under_a_copy_rejected_again_still_cuts_restores() {
+    let Aged {
+        mut runner,
+        aged,
+        merged,
+        newer,
+        bytes,
+    } = aged_snapshots();
+    write_newer_again(&mut runner, newer, &bytes, true);
+    runner.w.remote_recorder.doubt_newest_put(&newer);
+    request_held(&mut runner, &aged);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    cuts_restores(&runner, merged);
+}
+
+/// A merged file written again after its own delete was sent is the engine's mistake.
+#[test]
+fn a_merged_file_written_again_after_its_delete_still_cuts_restores() {
+    let Aged {
+        mut runner,
+        aged,
+        merged,
+        newer,
+        bytes,
+    } = aged_snapshots();
+    let content = crate::world::read_all(&runner.w.remote, &merged).unwrap();
+    write_newer_again(&mut runner, newer, &bytes, true);
+    request_held(&mut runner, &aged);
+    lsr_core::conformance::block_on(runner.w.remote.delete(&[merged])).unwrap();
+    put_bytes(&runner.w.remote, merged, &content);
+    for _ in 0..2 {
+        assert!(runner.land_late(0).unwrap());
+    }
+    cuts_restores(&runner, merged);
 }
 
 /// The meta directory is deleted under a running engine whose put of 2 is still open; its answer
