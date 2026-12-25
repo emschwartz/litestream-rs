@@ -531,15 +531,15 @@ fn with_no_merged_file_past_the_two_only_deleting_them_lets_merges_go_on() {
     round(&mut r, 100_000, 10);
     assert!(maintenance(&r).is_some() && held(&r, 6) && held(&r, 7));
     let two = [6, 7].map(|id| crate::testkit::fkey(0, id, id));
+    // The same process goes on: no restart is needed once the two are gone.
     r.w.remote_delete(&two).unwrap();
-    apply(&mut r, &[Op::Restart]);
     for _ in 0..20 {
         round(&mut r, 100_000, 5);
         if !held(&r, 8) {
             break;
         }
     }
-    assert_eq!(maintenance(&r), None);
+    assert_eq!(maintenance(&r), None, "the report ends without a restart");
     assert!(!held(&r, 8), "retention deletes level 0 again");
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
     apply(&mut r, &[Op::Restore]);
