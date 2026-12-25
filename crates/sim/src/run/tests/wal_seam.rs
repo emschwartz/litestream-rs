@@ -413,16 +413,15 @@ fn before_the_first_snapshot(new_wal: bool) -> Runner {
     );
     let l0 = FileKey::new(Level::ZERO, lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN));
     let raw = crate::world::read_all(&r.w.remote_raw, &snap).unwrap();
+    // Listed with the time in its header: a restore to an instant refuses a file whose two differ.
+    let header = lsr_ltx::Header::decode(raw.first_chunk().unwrap()).unwrap();
+    let written = header.fields().timestamp;
     lsr_core::conformance::block_on(async {
         use lsr_core::{ObjectStore, Upload};
         r.w.remote_raw.delete(&[snap]).await.unwrap();
         let mut up =
             r.w.remote_raw
-                .begin_upload(
-                    &l0,
-                    lsr_ltx::Timestamp::from_unix_millis(1),
-                    lsr_core::WriteMode::Replace,
-                )
+                .begin_upload(&l0, written, lsr_core::WriteMode::Replace)
                 .await
                 .unwrap();
         up.write(&raw).await.unwrap();
