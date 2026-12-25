@@ -338,6 +338,8 @@ pub struct World {
     lost_at: BTreeMap<Txid, usize>,
     /// The keys a late delete took after they were written again ([`World::late_delete_took`]).
     rewritten_gone: Vec<RewrittenGone>,
+    /// The keys a later late delete took from under one of them, for the retention judge.
+    sent_under: Vec<crate::oracle::SentUnder>,
     /// The newest staged files an outside hand deleted while the engine ran
     /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
     /// may still land. Deleting the engine's staged files is an accepted limit
@@ -570,6 +572,7 @@ impl World {
             lost: BTreeSet::new(),
             lost_at: BTreeMap::new(),
             rewritten_gone: Vec::new(),
+            sent_under: Vec::new(),
             staged_deleted: Vec::new(),
             torn_replaced: Vec::new(),
             foreign: Vec::new(),
@@ -1456,6 +1459,9 @@ impl World {
     /// copy was written, in the tick that wrote it, or after it was gone excuses nothing: the engine
     /// may have deleted the file with no good one above it. Nor does a copy the store reported failed
     /// or wrong, or a file put again after its own delete was sent.
+    ///
+    /// The retention judge reads the same answer ([`crate::oracle::SentUnder`]): it judges each such
+    /// file with the copy still held, as it was when the request was sent.
     pub fn late_delete_took(
         &mut self,
         sent: std::ops::Range<usize>,
@@ -1475,19 +1481,19 @@ impl World {
             let (over, range) = (over.range(), key.range());
             over.min() <= range.min() && range.max() <= over.max()
         };
-        let removed: Vec<FileKey> = events
-            .get(landed.clone())
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|event| match event {
-                crate::RecorderEvent::Delete { keys, .. } => keys.clone(),
+        let removed: Vec<(usize, FileKey)> = (landed.clone())
+            .zip(events.get(landed.clone()).unwrap_or_default())
+            .flat_map(|(place, event)| match event {
+                crate::RecorderEvent::Delete { keys, .. } => {
+                    keys.iter().map(|key| (place, *key)).collect::<Vec<_>>()
+                }
                 crate::RecorderEvent::Put { .. } => Vec::new(),
             })
             .collect();
         let rewritten: Vec<RewrittenGone> = removed
             .iter()
-            .filter(|key| distrusted.contains(key))
-            .filter_map(|key| {
+            .filter(|(_, key)| distrusted.contains(key))
+            .filter_map(|(_, key)| {
                 let (put, _) = puts(sent.end).rfind(|(_, put)| put == key)?;
                 Some(RewrittenGone {
                     key: *key,
@@ -1496,26 +1502,31 @@ impl World {
                 })
             })
             .collect();
-        let under: Vec<FileKey> = removed
+        let under: Vec<crate::oracle::SentUnder> = removed
             .iter()
-            .filter(|key| rewritten.iter().all(|one| one.key != **key))
-            .filter(|key| !puts(sent.start).any(|(_, put)| put == **key))
-            .filter(|key| {
-                self.rewritten_gone.iter().any(|one| {
+            .filter(|(_, key)| rewritten.iter().all(|one| one.key != *key))
+            .filter(|(_, key)| !puts(sent.start).any(|(_, put)| put == *key))
+            .filter_map(|(place, key)| {
+                let stood = self.rewritten_gone.iter().rfind(|one| {
                     one.put < sent.start
                         && sent.end <= one.gone
                         && covers(&one.key, key)
                         && !puts(one.gone).any(|(_, put)| covers(&put, &one.key))
+                })?;
+                Some(crate::oracle::SentUnder {
+                    place: *place,
+                    key: *key,
+                    copy: stood.key,
                 })
             })
-            .copied()
             .collect();
         let took = LateTook {
             rewritten: rewritten.len(),
             under: under.len(),
         };
         let mut gone: Vec<FileKey> = rewritten.iter().map(|one| one.key).collect();
-        gone.extend(under);
+        gone.extend(under.iter().map(|one| one.key));
+        self.sent_under.extend(under);
         if !gone.is_empty() {
             let held = self.remote_raw.stored();
             self.lose_uncovered(&gone, &held);
@@ -2093,6 +2104,7 @@ impl World {
             retention,
             exempt: &exempt,
             over: &self.dated_over,
+            under: &self.sent_under,
             lost: &self.lost,
             still_lost: &still_lost,
             taint: Some(&self.taint),
@@ -2123,6 +2135,7 @@ impl World {
             retention,
             &self.deletable(),
             &self.dated_over,
+            &self.sent_under,
         )
     }
 
