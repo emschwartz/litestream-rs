@@ -336,6 +336,10 @@ pub struct World {
     pub lost: BTreeSet<Txid>,
     /// For each of them, how many events the replica's recorder held when it was last taken.
     lost_at: BTreeMap<Txid, usize>,
+    /// The keys a late delete took after they were written again ([`World::late_delete_took`]).
+    rewritten_gone: Vec<RewrittenGone>,
+    /// The keys a later late delete took from under one of them, for the retention judge.
+    sent_under: Vec<crate::oracle::SentUnder>,
     /// The newest staged files an outside hand deleted while the engine ran
     /// (`MetaOp::DeleteNewest`) whose put had been sent before, and answered with a failure that
     /// may still land. Deleting the engine's staged files is an accepted limit
@@ -464,6 +468,27 @@ impl World {
     }
 }
 
+/// A key the engine distrusted and wrote again, and a late delete then took
+/// ([`World::late_delete_took`]). Both places are in the replica recorder's events.
+#[derive(Clone, Copy, Debug)]
+struct RewrittenGone {
+    key: FileKey,
+    /// Where the good copy was put.
+    put: usize,
+    /// Where the late delete took it.
+    gone: usize,
+}
+
+/// How many keys one late request took as the loss `docs/decisions/D388.md` accepts
+/// ([`World::late_delete_took`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LateTook {
+    /// Keys distrusted when it was sent and written again since.
+    pub rewritten: usize,
+    /// Files under such a key that an earlier landing had taken.
+    pub under: usize,
+}
+
 /// The first instant of a run's clock.
 pub const EPOCH_MILLIS: i64 = 1_700_000_000_000;
 
@@ -546,6 +571,8 @@ impl World {
             restores: crate::restores::Restores::default(),
             lost: BTreeSet::new(),
             lost_at: BTreeMap::new(),
+            rewritten_gone: Vec::new(),
+            sent_under: Vec::new(),
             staged_deleted: Vec::new(),
             torn_replaced: Vec::new(),
             foreign: Vec::new(),
@@ -1417,39 +1444,108 @@ impl World {
 
     /// The late request whose events the replica's recorder holds at `landed` removed keys.
     /// Each one of `distrusted`, the keys distrusted when the request was sent, that was put
-    /// again after it, when the recorder held `sent` events, is the loss
+    /// again after it is the loss
     /// `docs/decisions/D388.md` accepts: the old delete took the good copy. What no file the
     /// replica holds now covers is lost, as after a rollback, so a restore that needs it may
-    /// refuse (`docs/decisions/D446.md`). Returns how many keys it took.
+    /// refuse (`docs/decisions/D446.md`).
+    ///
+    /// `sent` is what the recorder held before and after the tick that sent the request: each rule
+    /// reads the end that excuses less.
+    ///
+    /// The same loss can come in two landings: the good copy goes first, while an older file still
+    /// covers its transactions, and then a request sent while that copy was held takes the older
+    /// file (`docs/decisions/D784.md`). A file such a request takes from under the lost copy is
+    /// lost with it, unless something put since, sound or not, covers the copy's transactions. One sent before the
+    /// copy was written, in the tick that wrote it, or after it was gone excuses nothing: the engine
+    /// may have deleted the file with no good one above it. Nor does a copy the store reported failed
+    /// or wrong, or a file put again after its own delete was sent.
+    ///
+    /// The retention judge reads the same answer ([`crate::oracle::SentUnder`]): it judges each such
+    /// file by the snapshots held before that tick and by `told`, the latest time the engine had
+    /// been told by its end. `files` is what the replica listed after that tick, other writers'
+    /// files included: a merged one the tick did not put covered a level-0 file at the send.
     pub fn late_delete_took(
         &mut self,
-        sent: usize,
+        sent: std::ops::Range<usize>,
+        told: Timestamp,
         distrusted: &[FileKey],
+        files: &[lsr_core::FileInfo],
         landed: std::ops::Range<usize>,
-    ) -> usize {
+    ) -> LateTook {
         let events = self.remote_recorder.events();
-        let put_since_sent = |key: &FileKey| {
-            events
-                .get(sent..landed.start)
-                .unwrap_or_default()
-                .iter()
-                .any(|event| matches!(event, crate::RecorderEvent::Put { key: put, .. } if put == key))
+        let puts = |from: usize| {
+            (events.iter().enumerate().take(landed.start).skip(from)).filter_map(|(at, event)| {
+                match event {
+                    crate::RecorderEvent::Put { key, .. } => Some((at, *key)),
+                    crate::RecorderEvent::Delete { .. } => None,
+                }
+            })
         };
-        let took: Vec<FileKey> = events
-            .get(landed.clone())
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|event| match event {
-                crate::RecorderEvent::Delete { keys, .. } => keys.clone(),
+        let covers = |over: &FileKey, key: &FileKey| {
+            let (over, range) = (over.range(), key.range());
+            over.min() <= range.min() && range.max() <= over.max()
+        };
+        let removed: Vec<(usize, FileKey)> = (landed.clone())
+            .zip(events.get(landed.clone()).unwrap_or_default())
+            .flat_map(|(place, event)| match event {
+                crate::RecorderEvent::Delete { keys, .. } => {
+                    keys.iter().map(|key| (place, *key)).collect::<Vec<_>>()
+                }
                 crate::RecorderEvent::Put { .. } => Vec::new(),
             })
-            .filter(|key| distrusted.contains(key) && put_since_sent(key))
             .collect();
-        if !took.is_empty() {
+        let rewritten: Vec<RewrittenGone> = removed
+            .iter()
+            .filter(|(_, key)| distrusted.contains(key))
+            .filter_map(|(_, key)| {
+                let (put, _) = puts(sent.end).rfind(|(_, put)| put == key)?;
+                Some(RewrittenGone {
+                    key: *key,
+                    put,
+                    gone: landed.start,
+                })
+            })
+            .collect();
+        let under: Vec<crate::oracle::SentUnder> = removed
+            .iter()
+            .filter(|(_, key)| rewritten.iter().all(|one| one.key != *key))
+            .filter(|(_, key)| !puts(sent.start).any(|(_, put)| put == *key))
+            .filter(|(_, key)| {
+                self.rewritten_gone.iter().any(|one| {
+                    one.put < sent.start
+                        && sent.end <= one.gone
+                        && covers(&one.key, key)
+                        && !puts(one.gone).any(|(_, put)| covers(&put, &one.key))
+                })
+            })
+            .map(|(place, key)| crate::oracle::SentUnder {
+                place: *place,
+                key: *key,
+                sent: sent.start,
+                told,
+                merged: files.iter().any(|file| {
+                    (1..=8).contains(&file.key.level().get())
+                        && covers(&file.key, key)
+                        && !puts(sent.start).any(|(at, put)| at < sent.end && put == file.key)
+                }),
+            })
+            .collect();
+        let took = LateTook {
+            rewritten: rewritten.len(),
+            under: under.len(),
+        };
+        let mut gone: Vec<FileKey> = rewritten.iter().map(|one| one.key).collect();
+        gone.extend(under.iter().map(|one| one.key));
+        self.sent_under.extend(under);
+        if !gone.is_empty() {
             let held = self.remote_raw.stored();
-            self.lose_uncovered(&took, &held);
+            self.lose_uncovered(&gone, &held);
         }
-        took.len()
+        let doubted = self.remote_recorder.doubted_puts();
+        let sound = |one: &RewrittenGone| !doubted.contains(&one.put);
+        self.rewritten_gone
+            .extend(rewritten.into_iter().filter(sound));
+        took
     }
 
     /// Makes the store forget the stored created-at time of the newest-ending
@@ -2018,6 +2114,7 @@ impl World {
             retention,
             exempt: &exempt,
             over: &self.dated_over,
+            under: &self.sent_under,
             lost: &self.lost,
             still_lost: &still_lost,
             taint: Some(&self.taint),
@@ -2048,6 +2145,7 @@ impl World {
             retention,
             &self.deletable(),
             &self.dated_over,
+            &self.sent_under,
         )
     }
 
