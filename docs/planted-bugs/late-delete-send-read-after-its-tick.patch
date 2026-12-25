@@ -1,0 +1,13 @@
+diff --git a/crates/sim/src/world.rs b/crates/sim/src/world.rs
+index ab906f96e..715959bee 100644
+--- a/crates/sim/src/world.rs
++++ b/crates/sim/src/world.rs
+@@ -1502,7 +1502,7 @@ impl World {
+             .filter(|key| !puts(sent.start).any(|(_, put)| put == **key))
+             .filter(|key| {
+                 self.rewritten_gone.iter().any(|one| {
+-                    one.put < sent.start
++                    one.put < sent.end
+                         && sent.end <= one.gone
+                         && covers(&one.key, key)
+                         && !puts(one.gone).any(|(_, put)| covers(&put, &one.key))

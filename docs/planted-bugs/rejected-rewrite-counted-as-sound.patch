@@ -1,0 +1,15 @@
+diff --git a/crates/sim/src/world.rs b/crates/sim/src/world.rs
+index ab906f96e..10c9b5bef 100644
+--- a/crates/sim/src/world.rs
++++ b/crates/sim/src/world.rs
+@@ -1520,10 +1520,7 @@ impl World {
+             let held = self.remote_raw.stored();
+             self.lose_uncovered(&gone, &held);
+         }
+-        let doubted = self.remote_recorder.doubted_puts();
+-        let sound = |one: &RewrittenGone| !doubted.contains(&one.put);
+-        self.rewritten_gone
+-            .extend(rewritten.into_iter().filter(sound));
++        self.rewritten_gone.extend(rewritten);
+         took
+     }

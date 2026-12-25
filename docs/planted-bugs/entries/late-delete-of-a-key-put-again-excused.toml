@@ -1,0 +1,9 @@
+# The judge of two late deletes excuses the loss of a snapshot the engine wrote again after
+# retention had deleted it (docs/decisions/D784.md).
+name = "late-delete-of-a-key-put-again-excused"
+fix = "claude/no-snapshot-seed"
+package = "lsr-sim"
+tests = [
+    "run::tests::late::a_retention_deleted_snapshot_written_again_is_not_excused",
+]
+unaided_miss = "It loosens a check, so a swarm over a sound engine cannot fail on it; only the named test plants what the check must catch."

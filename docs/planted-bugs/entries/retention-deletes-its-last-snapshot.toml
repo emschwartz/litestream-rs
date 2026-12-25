@@ -1,7 +1,8 @@
 # Retention deletes the newest snapshot too once it is past the retention period, and the check
 # that a delete leaves the latest state restorable is not heeded: a replica whose next snapshot is
-# late is left with none. The simulator's judge excuses a lost snapshot only for deletes the store
-# carried out late (docs/decisions/D784.md), and this engine must stay outside that.
+# late is left with none. Its tests are the planner's own and run no simulator judge; the plants
+# rejected-rewrite-counted-as-sound, late-delete-send-read-after-its-tick and
+# late-delete-of-a-key-put-again-excused loosen the judge (docs/decisions/D784.md).
 name = "retention-deletes-its-last-snapshot"
 fix = "plant"
 package = "lsr-core"
