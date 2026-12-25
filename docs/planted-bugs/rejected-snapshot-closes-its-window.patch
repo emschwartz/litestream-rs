@@ -1,8 +1,16 @@
 diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
-index c4f64b274..d40f6607d 100644
 --- a/crates/core/src/maintain.rs
 +++ b/crates/core/src/maintain.rs
-@@ -897,8 +897,7 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
+@@ -866,7 +866,7 @@ fn plan_snapshot(
+     let after = snap.key.range().max();
+     // A rejected snapshot is sent again even with nothing new to hold: one more upload than Go's
+     // (`docs/decisions/D783.md`).
+-    if pos <= after && !state.snapshot_rejected() {
++    if pos <= after {
+         return Step::Idle;
+     }
+     let (start, next) = state.window(now, config.snapshot_interval());
+@@ -899,8 +899,7 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
  /// closed: the newest one listed may be that one (`docs/decisions/D783.md`). A level's window is
  /// Go's strict test ([`created_after`]), where a second compaction takes only what the first left.
  fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Wall) -> bool {
