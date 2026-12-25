@@ -398,8 +398,8 @@ fn a_forced_snapshot_clears_the_refused_restore_at_once() {
     assert_eq!(gives(&r, RestoreTarget::Latest), Gives::AState);
 }
 
-/// A store without create-only writes whose replica has no snapshot yet, with the new 2, 3 and 4 on
-/// it and the old put of 2 still on its way.
+/// A store without create-only writes whose replica has no snapshot yet, with the new 2 and
+/// the files after it, and the old put of 2 still on its way.
 fn before_the_first_snapshot(new_wal: bool) -> Runner {
     let ladder =
         crate::ladder::Ladder::new(vec![2525, 26_090], 277_039, 400_000, Some(16_256), 1000);
@@ -510,11 +510,20 @@ fn where_the_next_file_starts_a_wal_the_first_snapshot_takes_the_old_file_in() {
 fn a_snapshot_before_the_landing_leaves_the_instants_up_to_its_own_wrong() {
     let mut r = before_the_first_snapshot(true);
     apply(&mut r, &[Op::ClockJump(1000), Op::ShutdownWithSnapshot]);
+    // The engine's own checkpoints commit too, so the snapshot ends where the replica does.
     let files = crate::oracle::replica_files(&r.w.remote_raw);
-    let snapshot = files
+    let newest = files.iter().map(|f| f.key.range().max()).max();
+    let snapshots: Vec<_> = files
         .iter()
-        .find(|f| f.key.level().is_snapshot() && f.key.range().max().get() == 4)
-        .expect("the stop wrote a snapshot of 1 to 4");
+        .filter(|f| f.key.level().is_snapshot())
+        .collect();
+    let [snapshot] = snapshots.as_slice() else {
+        panic!(
+            "one snapshot, from the stop: {:?}, of {files:?}",
+            r.report.final_snapshots
+        );
+    };
+    assert_eq!(Some(snapshot.key.range().max()), newest, "{files:?}");
     let taken = snapshot.created_at().unwrap().at();
     let after = lsr_ltx::Timestamp::from_unix_millis(taken.unix_millis() + 1);
     assert_eq!(gives(&r, RestoreTarget::AsOf(taken)), Gives::AState);
