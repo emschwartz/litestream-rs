@@ -102,6 +102,8 @@ pub struct SentUnder {
     /// The latest time the engine had been told by the end of that tick: no earlier than the time
     /// it planned the request at, so the judge is never stricter than the engine's own rule.
     pub told: Timestamp,
+    /// Whether a file at levels 1 to 8, the engine's or another writer's, covered the key then.
+    pub merged: bool,
 }
 
 /// What a [`SentUnder`] key is judged by.
@@ -109,7 +111,7 @@ struct AtSend {
     told: Timestamp,
     /// [`Snapshots::unpromised_upto`] then.
     unpromised: Option<Txid>,
-    /// Whether files at levels 1 to 8 covered the key then.
+    /// [`SentUnder::merged`].
     merged: bool,
 }
 
@@ -143,18 +145,6 @@ impl Snapshots {
         let (kept, _) = in_window.or_else(|| self.held.last_key_value())?;
         self.ends.range(..*kept).next_back().copied()
     }
-}
-
-/// Whether `held` files at levels 1 to 8 cover every transaction of `key`.
-fn merged<'a>(held: impl Iterator<Item = &'a FileKey> + Clone, key: &FileKey) -> bool {
-    let range = key.range();
-    (range.min().get()..=range.max().get()).all(|id| {
-        held.clone().any(|file| {
-            let over = file.range();
-            (1..=8).contains(&file.level().get())
-                && (over.min().get()..=over.max().get()).contains(&id)
-        })
-    })
 }
 
 /// Judges every delete the replica took. `over` is each put another hand made, in order: an
@@ -191,7 +181,7 @@ pub fn deletes(
             let then = AtSend {
                 told: one.told,
                 unpromised: snapshots.unpromised_upto(before(one.told, windows.snapshots)),
-                merged: merged(created.keys(), &one.key),
+                merged: one.merged,
             };
             at_send.insert((one.place, one.key), then);
         }

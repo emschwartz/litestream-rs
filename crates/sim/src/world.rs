@@ -1462,12 +1462,14 @@ impl World {
     ///
     /// The retention judge reads the same answer ([`crate::oracle::SentUnder`]): it judges each such
     /// file by the snapshots held before that tick and by `told`, the latest time the engine had
-    /// been told by its end.
+    /// been told by its end. `files` is what the replica listed after that tick, other writers'
+    /// files included: a merged one the tick did not put covered a level-0 file at the send.
     pub fn late_delete_took(
         &mut self,
         sent: std::ops::Range<usize>,
         told: Timestamp,
         distrusted: &[FileKey],
+        files: &[lsr_core::FileInfo],
         landed: std::ops::Range<usize>,
     ) -> LateTook {
         let events = self.remote_recorder.events();
@@ -1521,6 +1523,11 @@ impl World {
                 key: *key,
                 sent: sent.start,
                 told,
+                merged: files.iter().any(|file| {
+                    (1..=8).contains(&file.key.level().get())
+                        && covers(&file.key, key)
+                        && !puts(sent.start).any(|(at, put)| at < sent.end && put == file.key)
+                }),
             })
             .collect();
         let took = LateTook {

@@ -711,6 +711,7 @@ impl Runner {
                 sent.before..sent.events,
                 sent.told,
                 &sent.distrusted,
+                &sent.files,
                 from..events.len(),
             );
             self.report.reach.add(
