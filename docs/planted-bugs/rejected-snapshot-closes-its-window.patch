@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/maintain.rs b/crates/core/src/maintain.rs
+index c4f64b274..d40f6607d 100644
+--- a/crates/core/src/maintain.rs
++++ b/crates/core/src/maintain.rs
+@@ -897,8 +897,7 @@ fn level_zero_from_one(inventory: &Inventory) -> Option<CompactionInputs> {
+ /// closed: the newest one listed may be that one (`docs/decisions/D783.md`). A level's window is
+ /// Go's strict test ([`created_after`]), where a second compaction takes only what the first left.
+ fn snapshot_closed(state: &MaintainState, newest: &FileInfo, start: Wall) -> bool {
+-    !state.snapshot_rejected()
+-        && (state.drained_since(Level::SNAPSHOT, start) || Wall(newest.listed_at().at()) >= start)
++    state.drained_since(Level::SNAPSHOT, start) || Wall(newest.listed_at().at()) >= start
+ }
+ 
+ /// Whether the listing dates the file after `start`.
