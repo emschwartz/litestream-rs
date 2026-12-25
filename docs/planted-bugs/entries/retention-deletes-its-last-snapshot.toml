@@ -1,0 +1,13 @@
+# Retention deletes the newest snapshot too once it is past the retention period, and the check
+# that a delete leaves the latest state restorable is not heeded: a replica whose next snapshot is
+# late is left with none. Its tests are the planner's own and run no simulator judge; the plants
+# rejected-rewrite-counted-as-sound, late-delete-send-read-after-its-tick and
+# late-delete-of-a-key-put-again-excused loosen the judge (docs/decisions/D784.md).
+name = "retention-deletes-its-last-snapshot"
+fix = "plant"
+package = "lsr-core"
+tests = [
+    "maintain::retain::tests::the_last_snapshot_stays_when_it_is_past_retention",
+    "maintain::retain::tests::a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check",
+]
+unaided_miss = "Not measured. The next snapshot is planned before any delete, so it needs a snapshot that keeps failing past the retention period while commits go on."
