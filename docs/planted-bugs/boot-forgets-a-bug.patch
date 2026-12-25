@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/actor/state.rs b/crates/core/src/actor/state.rs
+index 64f8014f4..8a1ba260c 100644
+--- a/crates/core/src/actor/state.rs
++++ b/crates/core/src/actor/state.rs
+@@ -334,6 +334,7 @@ impl Tasks {
+     /// Starts the clean run that ends a bug's degradation: a boot succeeded.
+     pub(super) fn booted(&mut self, now: Timestamp) {
+         self.clean_at = self.bug.map(|_| now.saturating_add(MAX_BACKOFF));
++        self.bug = None;
+     }
+ 
+     /// Lets every passed wait go (W1: a passed deadline is work, not a wait).

@@ -11,7 +11,9 @@
 //! SQLite connections are dropped, since the panic may have unwound through either; under
 //! a fresh engine boots again after the retry wait (doubling, at
 //! most once per wait), with the connections reopened. A panic outside that catch ends the thread; its exit guard then
-//! reports `Gone::ThreadDied` to every waiter.
+//! reports `Gone::ThreadDied` to every waiter. A boot that succeeds does not start the doubling
+//! over: the panic is forgotten, and health stops saying `Bug`, only after [`MAX_BACKOFF`] without
+//! another (`docs/decisions/D771.md`), as the engine does for a bug it reports itself.
 //!
 //! What a fresh engine must not forget is the engine's own to keep: the fresh one is built
 //! from the dropped one (`Actor::rebuilt`), which carries over a stop's deadline, an
@@ -51,8 +53,8 @@ use std::sync::atomic::Ordering;
 
 use lsr_core::{
     Actor, AppCheckpoints, AppGate, Degraded, DegradedCause, Did, Env, Event as EngineEvent,
-    Phase as EnginePhase, StopCause, TakeoverRecord, Task, Tick, Unfinished, WalSource, WhyBlocked,
-    blocks_writes, retry_wait, staged_past,
+    MAX_BACKOFF, Phase as EnginePhase, StopCause, TakeoverRecord, Task, Tick, Unfinished,
+    WalSource, WhyBlocked, blocks_writes, retry_wait, staged_past,
 };
 use lsr_ltx::{Timestamp, Txid};
 use lsr_sqlite::{DatabaseFile, Sqlite, WriteGate};
@@ -85,7 +87,8 @@ enum Turn {
     Done(StopOutcome),
 }
 
-/// The engine is gone (a panic dropped it) and a fresh one waits before booting.
+/// The engine is gone (a panic dropped it) and a fresh one waits before booting; after a
+/// panic it stays once that one has booted, until it has run [`MAX_BACKOFF`] without another.
 #[derive(Clone, Copy, Debug)]
 struct Rebuilt {
     /// Why it waits: `Bug` after a panic, `WalUnlinked` once the path names another file.
@@ -93,6 +96,8 @@ struct Rebuilt {
     attempts: NonZeroU32,
     since: Timestamp,
     until: Timestamp,
+    /// Set by the boot that ended the wait: when this is forgotten if no other panic comes.
+    clean_at: Option<Timestamp>,
 }
 
 /// Why the connections did not reopen.
@@ -429,9 +434,19 @@ impl Worker {
             self.sink = Some(sink);
         }
         if let Some(deadline) = commands.stop {
+            let first = self.stop.is_none();
+            // A stop does not sit out a rebuild's wait: one boot is tried for the drain.
+            if first && let Some(rebuilt) = self.rebuilt.as_mut() {
+                rebuilt.until = Timestamp::from_unix_millis(0);
+            }
             let deadline = self.stop.map_or(deadline, |was| was.min(deadline));
             self.stop = Some(deadline);
             actor.begin_shutdown(deadline);
+            // The next tick may be a slow boot, and a stop cut off inside it reports what health
+            // holds: count the staged files now that a stop asks for them.
+            if first && booted(&self.actor).is_none() {
+                self.observe(self.runtime.clock.now());
+            }
         }
     }
 
@@ -464,6 +479,7 @@ impl Worker {
             let back = |at: Timestamp| at.checked_sub(step).unwrap_or(now);
             if let Some(rebuilt) = self.rebuilt.as_mut() {
                 rebuilt.until = back(rebuilt.until);
+                rebuilt.clean_at = rebuilt.clean_at.map(back);
             }
             self.next_poll = back(self.next_poll);
             self.last_sync = None;
@@ -477,13 +493,19 @@ impl Worker {
     fn turn(&mut self, now: Timestamp) -> Turn {
         self.follow_clock(now);
         self.sync_gate(now);
-        if let Some(rebuilt) = self.rebuilt {
+        if self
+            .rebuilt
+            .is_some_and(|rebuilt| rebuilt.clean_at.is_some_and(|at| now >= at))
+        {
+            self.rebuilt = None;
+        }
+        if let Some(rebuilt) = self.rebuilt.filter(|rebuilt| rebuilt.clean_at.is_none()) {
             // No engine runs to see the deadline pass: it ends here.
             if self.stop.is_some_and(|deadline| now >= deadline) {
                 return Turn::Done(StopOutcome::DeadlineReached(self.counted_high()));
             }
             if rebuilt.until > now {
-                return self.park_until(Some(rebuilt.until), false);
+                return self.wait_to_rebuild(rebuilt.until, now);
             }
         }
         if let Some(scheduled) = self.scheduled.as_mut() {
@@ -570,7 +592,7 @@ impl Worker {
                 self.last_sync = Some(now);
             }
             if let EngineEvent::Booted { .. } = event {
-                self.booted();
+                self.booted(now);
             }
         }
         let verified = self
@@ -606,8 +628,16 @@ impl Worker {
         }
     }
 
-    fn booted(&mut self) {
-        self.rebuilt = None;
+    fn booted(&mut self, now: Timestamp) {
+        // A panic that comes back after the boot waits longer than the last, and health keeps
+        // saying `Bug` (`docs/decisions/D771.md`). A replaced database that is back is over.
+        self.rebuilt = self
+            .rebuilt
+            .filter(|was| was.cause == DegradedCause::Bug)
+            .map(|was| Rebuilt {
+                clean_at: Some(later(now, MAX_BACKOFF)),
+                ..was
+            });
         self.shared.update(|state| state.booted = true);
     }
 
@@ -720,10 +750,6 @@ impl Worker {
         }
     }
 
-    const fn app_ran_total(&self) -> u64 {
-        self.actor.app_checkpoints_ran()
-    }
-
     const fn app_total(&self) -> AppCheckpoints {
         self.actor.app_checkpoints()
     }
@@ -775,9 +801,22 @@ impl Worker {
         self.emit(&Event::Panicked);
         // The dropped engine's reports and what was asked of it go to the fresh one.
         self.actor = self.actor.rebuilt();
+        self.actor.note_boot_panicked(now);
         let until = self.schedule_rebuild(DegradedCause::Bug, now);
         self.end_one_try(now);
         self.observe(now);
+        self.wait_to_rebuild(until, now)
+    }
+
+    /// The wait before a rebuild. No engine ticks in it, so it wakes at the bound on a failing
+    /// boot too, where held writes are let go (`docs/decisions/D775.md`).
+    fn wait_to_rebuild(&mut self, until: Timestamp, now: Timestamp) -> Turn {
+        let judged = self.actor.boot_judged();
+        let left = self.actor.judge_waiting_boot(now);
+        if !judged && self.actor.boot_judged() {
+            self.observe(now);
+        }
+        let until = left.map_or(until, |left| until.min(later(now, left)));
         self.park_until(Some(until), false)
     }
 
@@ -796,6 +835,7 @@ impl Worker {
             attempts,
             since,
             until,
+            clean_at: None,
         });
         until
     }
@@ -824,7 +864,7 @@ impl Worker {
             self.emit(&Event::Engine(event));
         }
         self.observe(now);
-        self.park_until(Some(until), false)
+        self.wait_to_rebuild(until, now)
     }
 
     fn observe(&mut self, now: Timestamp) {
@@ -861,7 +901,6 @@ impl Worker {
         let final_snapshot = self.actor.final_snapshot();
         let read_lock_violations = self.actor.read_lock_violations();
         let scratch_sweeps_denied = u64::from(self.actor.scratch_sweep_denied());
-        let ran = self.app_ran_total();
         let app = self.app_total();
         let verification = self
             .scheduled
@@ -889,7 +928,6 @@ impl Worker {
             health.wal_bytes = wal_bytes;
             health.db_bytes = db_bytes;
             health.resnapshot = resnapshot;
-            health.app_checkpoints_ran = ran;
             health.app_checkpoints = app;
             health.wal_synced_offset = wal_synced_offset;
             health.counters = Counters {
@@ -1044,7 +1082,10 @@ impl Worker {
 
     fn degraded(&self) -> [Option<Degraded>; 5] {
         let mut tasks = Task::ALL.map(|task| self.actor.degraded(task));
-        if let (Some(rebuilt), Some(sync)) = (self.rebuilt, tasks.first_mut()) {
+        // Once booted, the engine's own report of its sync task goes first.
+        if let (Some(rebuilt), Some(sync)) = (self.rebuilt, tasks.first_mut())
+            && (rebuilt.clean_at.is_none() || sync.is_none())
+        {
             *sync = Some(Degraded {
                 cause: rebuilt.cause,
                 since: rebuilt.since,

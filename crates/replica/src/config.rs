@@ -199,7 +199,6 @@ impl Config {
             upload: self.upload(),
             maintenance: self.maintenance.clone(),
             retry_interval: self.retry_interval.get(),
-            shutdown_grace: self.shutdown_grace,
         }
     }
 }

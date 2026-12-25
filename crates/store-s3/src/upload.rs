@@ -90,7 +90,9 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_types::body::SdkBody;
 
 use crate::classify::{invalid_data, transient_other};
-use crate::multipart::{PAYLOAD_TOO_LARGE, Sent, completed_etag_fits, judge_part, part_retry_wait};
+use crate::multipart::{
+    PAYLOAD_TOO_LARGE, Sent, completed_etag_fits, judge_part, part_retry_wait, refuse_unsupported,
+};
 use crate::part_plan::{MAX_OBJECT, plan_part_size};
 use crate::payload::PayloadHash;
 use crate::request::{CREATED_AT_KEY, Precondition, UploadId};
@@ -656,7 +658,7 @@ impl<T: Transport> Inner<T> {
         let (sent, wrote) = bytes.send_with(self, &go, target).await?;
         if let Err(failed) = sent {
             if let Failure::Answer(answer) = &failed {
-                self.refuse_unsupported_or_tally(precondition, key, answer)?;
+                refuse_unsupported(precondition, key, answer)?;
             }
             return Err(judge(StoreOp::Upload, Some(key), None, failed));
         }

@@ -4,7 +4,7 @@
 //! of the wal-index and the WAL header saw it, and at the replica's newest
 //! transaction, and says whether to continue where the newest staged file ended, continue in a
 //! restarted WAL, snapshot, or stop. It reads nothing: the reads are done by
-//! [`NewestStagedFile::load`] (or, with nothing staged, [`NewestStagedFile::load_remote`], which
+//! [`NewestStagedFile::load`] (or, with nothing staged, `NewestStagedFile::load_remote_in`, which
 //! reads the same newest staged file back from the replica) and [`Probes::read`], so every rule
 //! below can be driven from a table of inputs. Go answers the same question in
 //! `verifyWithExecutor` (`db.go:1782-1925`) with a heuristic per branch; the rules here replace two

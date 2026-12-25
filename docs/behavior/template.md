@@ -365,7 +365,7 @@ What the engine does about a cause is fixed (`DegradedCause::action`, `core/src/
 | `WalUnlinked` | keep trying | Retries | Never by itself: the file is gone. An operator restarts the application and the replicator |
 | `WalSyncFailed` | keep trying | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
 | `PageSizeChanged` | keep trying | Retries. Never writes the new page size | The page size returns, or a restart onto a new prefix |
-| `Bug` | keep trying | Drops all engine state and boots again after the wait | The fresh boot succeeds |
+| `Bug` | keep trying | Drops all engine state and boots again after a wait that doubles with each bug (`docs/decisions/D771.md`) | The engine has run for 5 minutes after a boot with no other bug |
 | `Stalled(<fault>)` | keep trying, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
 
 While any task is degraded, retention pins the newest transaction the replica held when the first degradation began, and keeps its whole restore chain (`core/src/actor.rs`, `maintain/retain.rs`).

@@ -256,6 +256,7 @@ impl LtxRead {
     }
 
     /// Bytes held: the current chunk.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.chunk.len()
     }
