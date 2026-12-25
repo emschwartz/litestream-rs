@@ -122,6 +122,7 @@ pub fn op(op: &Op) -> Result<String, Unprintable> {
         ),
         Op::EnvFault(fault) => format!("Op::EnvFault({})", env(*fault)?),
         Op::ClockJump(millis) => format!("Op::ClockJump({millis})"),
+        Op::WallStep(millis) => format!("Op::WallStep({millis})"),
         Op::Pause { read, millis } => format!("Op::Pause {{ read: {read}, millis: {millis} }}"),
         Op::Tick => "Op::Tick".to_owned(),
         Op::Settle => "Op::Settle".to_owned(),

@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
+index d27b73789..78e36a2bf 100644
+--- a/crates/core/src/maintain/state.rs
++++ b/crates/core/src/maintain/state.rs
+@@ -313,7 +313,7 @@ impl MaintainState {
+                 // A run shorter than the most one job takes ended where the sources did. A
+                 // full one may have left a backlog, which drains inside the window.
+                 if job.inputs().files().len() < MAX_INPUTS {
+-                    let at = self.wall(now);
++                    let at = Wall(now);
+                     self.drained.insert(level, at);
+                 }
+             }

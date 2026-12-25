@@ -300,6 +300,10 @@ mod fake {
         fn now(&self) -> Timestamp {
             self.clock.now()
         }
+
+        fn wall(&self) -> Timestamp {
+            self.clock.wall()
+        }
     }
 
     impl Park for FakeTime {

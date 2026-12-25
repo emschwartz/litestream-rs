@@ -14,6 +14,10 @@
 //!   ends the driver's clock catches up with the last read ([`SimClock::settle`]), so time never
 //!   runs back across ticks unless a jump moves it.
 //!
+//! The driver's clock is the wall clock: the stores date files by it and the application commits
+//! on it. The engine's timers run on it too, until the wall clock steps alone
+//! ([`SimClock::hold_timers`]), as it does when a machine is suspended or its clock is corrected.
+//!
 //! Every read is noted in the [`HighWater`] the recorders keep, so the oracle's bound on a
 //! stamp (between the driver's clock when the store took the file and the latest time the
 //! code under test read) holds under either law.
@@ -87,6 +91,8 @@ pub struct SimClock {
     // Milliseconds the each-read law's steps moved the driver on at the ends of ticks, since
     // the clock was made.
     stepped: Mutex<u64>,
+    // How far the engine's timers are behind the driver's clock, in milliseconds.
+    timers_behind: Mutex<i64>,
 }
 
 impl SimClock {
@@ -110,7 +116,35 @@ impl SimClock {
             pause: Mutex::new(None),
             paused: Mutex::new(0),
             stepped: Mutex::new(0),
+            timers_behind: Mutex::new(0),
         }
+    }
+
+    /// The wall clock moved by `millis` and the timers did not (`Op::WallStep`): from now on
+    /// [`Clock::now`] is that much further behind [`Clock::wall`].
+    pub fn hold_timers(&self, millis: i64) {
+        let mut behind = self
+            .timers_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *behind = behind.saturating_add(millis);
+    }
+
+    /// A process starts: its timers' clock begins at the wall clock.
+    pub fn process_began(&self) {
+        *self
+            .timers_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 0;
+    }
+
+    /// How far the timers are behind the driver's clock, in milliseconds (below zero: ahead).
+    #[must_use]
+    pub fn timers_behind(&self) -> i64 {
+        *self
+            .timers_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The process stops for `millis` milliseconds just before the tick's `read`th clock
@@ -196,6 +230,11 @@ impl SimClock {
 
 impl Clock for SimClock {
     fn now(&self) -> Timestamp {
+        let wall = self.wall().unix_millis();
+        Timestamp::from_unix_millis(wall.saturating_sub(self.timers_behind()))
+    }
+
+    fn wall(&self) -> Timestamp {
         self.count_read();
         let now = match self.law {
             ClockLaw::PerTick => self.stalled_now(),
@@ -211,6 +250,12 @@ impl Clock for SimClock {
         };
         self.high.note(now);
         now
+    }
+
+    /// No reading, so no time passes: a run whose clocks never part goes as it would if the
+    /// engine did not ask.
+    fn wall_ahead(&self) -> i64 {
+        self.timers_behind()
     }
 }
 

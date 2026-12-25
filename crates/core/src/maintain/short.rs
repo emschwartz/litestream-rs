@@ -77,8 +77,7 @@ use lsr_ltx::{Timestamp, Txid, TxidRange};
 use super::retain::short_level_zero;
 use super::{
     Decided, DeleteJob, Due, Job, MaintainState, Maintenance, RetentionMode, Step, View, absorb,
-    created_after, is_snapshot_start, next_window, plan_level, snapshot_closed, snapshot_step,
-    soonest,
+    created_after, is_snapshot_start, plan_level, snapshot_closed, snapshot_step, soonest,
 };
 use crate::inventory::{Inventory, InventoryError};
 use crate::layout::{FileInfo, Level, cmp_range};
@@ -390,7 +389,7 @@ impl Remembered {
         level: Level,
         now: Timestamp,
     ) -> Option<Timestamp> {
-        let (start, next) = next_window(now, config.interval(level)?);
+        let (start, next) = state.window(now, config.interval(level)?);
         let closed = state.drained_since(level, start)
             || self
                 .newest
@@ -421,7 +420,7 @@ impl Remembered {
         state: &MaintainState,
         now: Timestamp,
     ) -> Option<Timestamp> {
-        let (start, next) = next_window(now, config.snapshot_interval());
+        let (start, next) = state.window(now, config.snapshot_interval());
         self.snapshot
             .is_some_and(|newest| snapshot_closed(state, &newest, start))
             .then_some(next)

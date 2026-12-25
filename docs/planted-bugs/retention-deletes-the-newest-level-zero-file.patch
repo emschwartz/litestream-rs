@@ -6,8 +6,8 @@ index 9925d6efa..c447b5529 100644
      let Some(newest_created_at) = newest_created_at else {
          return Retention::Wait { until: None };
      };
--    let anchor = now.min(newest_created_at);
-+    let anchor = now;
+-    let anchor = state.wall(now).0.min(newest_created_at);
++    let anchor = state.wall(now).0;
      let found = match candidates(inventory, anchor, newest_created_at, config) {
          Ok(found) => found,
          Err(hold) => return Retention::Held(hold),
@@ -36,8 +36,8 @@ index 9925d6efa..c447b5529 100644
      let Some(newest_created_at) = newest else {
          return nothing;
      };
--    let anchor = now.min(newest_created_at);
-+    let anchor = now;
+-    let anchor = state.wall(now).0.min(newest_created_at);
++    let anchor = state.wall(now).0;
      // One run per level: `merged_ranges` folds each run in one ascending pass.
      let listed_levels: Vec<&[FileInfo]> = Level::COMPACTION
          .iter()
@@ -57,5 +57,5 @@ index 9925d6efa..c447b5529 100644
 -            let aged = Some(aged_at(created, age)).filter(|at| *at <= newest_created_at);
 +            let aged = Some(aged_at(created, age));
              if by_keys {
-                 wake = aged;
+                 wake = aged.map(|at| state.wake(Wall(at)));
              }

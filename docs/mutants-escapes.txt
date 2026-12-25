@@ -73,3 +73,5 @@ replace match guard reader.header\(\).page_size\(\) != page_size with false in C
 replace < with <= in boot_recover
 # core actor/boot.rs boot_recover: a vouched verdict is Continue or WalRestarted, and WalRestarted comes only from a running position (recover.rs restarted); a boot judges a PositionSource::Boot, so the guard always holds.
 replace match guard matches!\(verdict, Some\(Recovered::Continue\(_\)\)\) with true in boot_recover
+# core maintain/state.rs see_wall: where `ahead` equals `wall_ahead` the branch assigns the value already held.
+replace < with <= in MaintainState::see_wall
