@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor/maintain.rs b/crates/core/src/actor/maintain.rs
-index 2bf0f6a71..13d210085 100644
+index 2ad50d017..7ee20d0b9 100644
 --- a/crates/core/src/actor/maintain.rs
 +++ b/crates/core/src/actor/maintain.rs
-@@ -420,7 +420,7 @@ impl Actor {
-         let state = &self.engine.maintain.state;
+@@ -350,7 +350,7 @@ impl Actor {
          // A level held over a damaged input still fails when it runs again: lower levels run
-         // first, and their success is not a recovery (docs/decisions/D458.md).
--        if state.backing_off(now) || state.held_over_damage() {
-+        if state.backing_off(now) {
+         // first, and their success is not a recovery (docs/decisions/D458.md). Nor is it one of a
+         // snapshot the store keeps rejecting: only a written one is.
+-        if state.backing_off(now) || state.held_over_damage() || state.snapshot_rejected_again() {
++        if state.backing_off(now) || state.snapshot_rejected_again() {
              task.clear_wait();
          } else {
              task.succeed();

@@ -1,13 +1,13 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index a2729ef33..b6399d549 100644
+index e4c30e2bc..71bf5ad2c 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -1173,7 +1173,7 @@ impl Actor {
-             return None;
-         };
-         let failures = self.kept.tasks.get(task).failures();
--        (failures >= STALLED_AFTER.get().saturating_sub(1))
-+        (failures >= u32::MAX)
-             .then(|| Stall::of(fault))
-             .flatten()
-     }
+@@ -1108,7 +1108,7 @@ impl Actor {
+         let persists = match waiter {
+             Waiter::Task(task) => {
+                 let failures = self.kept.tasks.get(task).failures();
+-                failures >= STALLED_AFTER.get().saturating_sub(1)
++                failures >= u32::MAX
+             }
+             Waiter::Kept(_) => {
+                 fault.leaves_bad_snapshot() && self.engine.maintain.state.snapshot_rejected_again()

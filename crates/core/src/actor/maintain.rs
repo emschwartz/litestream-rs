@@ -348,8 +348,9 @@ impl Actor {
         let task = self.kept.tasks.get_mut(Task::Maintenance);
         let state = &self.engine.maintain.state;
         // A level held over a damaged input still fails when it runs again: lower levels run
-        // first, and their success is not a recovery (docs/decisions/D458.md).
-        if state.backing_off(now) || state.held_over_damage() {
+        // first, and their success is not a recovery (docs/decisions/D458.md). Nor is it one of a
+        // snapshot the store keeps rejecting: only a written one is.
+        if state.backing_off(now) || state.held_over_damage() || state.snapshot_rejected_again() {
             task.clear_wait();
         } else {
             task.succeed();

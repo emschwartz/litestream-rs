@@ -459,7 +459,9 @@ pub enum Waits {
     /// The task runs again at once, and its count of failures stays as it was.
     AtOnce(Task),
     /// A maintenance level keeps the wait (one failing level starves no other); the failure
-    /// counts toward no stall, since maintenance blocks no write's way to the replica.
+    /// counts toward no stall, since maintenance blocks no write's way to the replica. A
+    /// snapshot rejected again is a stall by its own count, and no retry event
+    /// (`docs/decisions/D783.md`).
     Level,
 }
 
@@ -1101,15 +1103,21 @@ impl Actor {
 
     /// The stall a retried fault makes of its task on this failure: the
     /// [`STALLED_AFTER`]th in a row, or any later one. A wait a maintenance level
-    /// keeps never stalls: maintenance blocks no write's way to the replica.
+    /// keeps never stalls, since maintenance blocks no write's way to the replica, but for a
+    /// snapshot the store rejected again: each retry sends the whole database, and a rejected
+    /// one still listed stops restores of the latest state (`docs/decisions/D783.md`).
     fn stalled(&self, waiter: Waiter, fault: &Fault) -> Option<Stall> {
-        let Waiter::Task(task) = waiter else {
-            return None;
+        let persists = match waiter {
+            Waiter::Task(task) => {
+                let failures = self.kept.tasks.get(task).failures();
+                failures >= STALLED_AFTER.get().saturating_sub(1)
+            }
+            Waiter::Kept(_) => {
+                fault.leaves_bad_snapshot() && self.engine.maintain.state.snapshot_rejected_again()
+            }
+            Waiter::AtOnce(_) => false,
         };
-        let failures = self.kept.tasks.get(task).failures();
-        (failures >= STALLED_AFTER.get().saturating_sub(1))
-            .then(|| Stall::of(fault))
-            .flatten()
+        persists.then(|| Stall::of(fault)).flatten()
     }
 
     /// Counts a failure where its wait is kept; returns when the wait ends.

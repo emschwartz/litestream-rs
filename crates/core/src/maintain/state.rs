@@ -183,11 +183,11 @@ pub struct MaintainState {
     /// A snapshot built from level-0 files failed: until a restart, the first snapshot is read
     /// from the database, which does not depend on those files.
     seed_refused: bool,
-    /// The store took a snapshot at a size, or with a number of parts, other than the one sent,
-    /// and none was written since. The bad object may still be listed: until one is written, a
-    /// listed snapshot neither closes its window nor reaches the newest transaction
+    /// How many snapshots the store took at a size, or with a number of parts, other than the
+    /// one sent, since one was last written. The bad object may still be listed: until one is
+    /// written, a listed snapshot neither closes its window nor reaches the newest transaction
     /// (`docs/decisions/D783.md`).
-    snapshot_rejected: bool,
+    snapshots_rejected: u32,
     /// By level, when this engine last compacted into it everything its sources held; in the
     /// snapshot's slot, when the last snapshot it wrote began ([`Self::drained_since`]).
     drained: BTreeMap<Level, Wall>,
@@ -255,7 +255,14 @@ impl MaintainState {
     /// Whether the last snapshot this engine wrote was rejected and none was written since.
     #[must_use]
     pub(crate) const fn snapshot_rejected(&self) -> bool {
-        self.snapshot_rejected
+        self.snapshots_rejected > 0
+    }
+
+    /// Whether the store rejected the snapshot again after a retry, and none was written since:
+    /// the failure persists, and health reports it.
+    #[must_use]
+    pub(crate) const fn snapshot_rejected_again(&self) -> bool {
+        self.snapshots_rejected > 1
     }
 
     /// Whether a job of this engine closed `level`'s window that began at `start`: a
@@ -299,7 +306,7 @@ impl MaintainState {
         match failed {
             None => {
                 self.retries.remove(&Level::SNAPSHOT);
-                self.snapshot_rejected = false;
+                self.snapshots_rejected = 0;
                 let began = self.snapshot_began.take().unwrap_or(self.wall(now));
                 self.drained.insert(Level::SNAPSHOT, began);
             }
@@ -310,7 +317,9 @@ impl MaintainState {
                     None
                 };
                 self.fail(Level::SNAPSHOT, now, hint);
-                self.snapshot_rejected |= fault.leaves_bad_snapshot();
+                if fault.leaves_bad_snapshot() {
+                    self.snapshots_rejected = self.snapshots_rejected.saturating_add(1);
+                }
             }
         }
     }

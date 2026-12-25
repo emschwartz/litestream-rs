@@ -164,6 +164,63 @@ fn a_rejected_snapshot_whose_delete_failed_is_written_again() {
     assert_eq!(restored(&rig), 1);
 }
 
+/// A store that rejects a second snapshot, with none written since the first, is reported on the
+/// maintenance task, and only a written snapshot ends that: another job's success does not
+/// (`docs/decisions/D783.md`).
+#[test]
+fn a_snapshot_rejected_twice_is_reported_until_one_is_written() {
+    let reject = |rig: &Rig| {
+        rig.remote
+            .inner
+            .inject_failure_after_publish(StoreError::Corrupt {
+                key: None,
+                cause: CorruptCause::PartCountMismatch { sent: 2 },
+            });
+    };
+    let cause = |actor: &Actor| actor.degraded(Task::Maintenance).map(|was| was.cause);
+    let stalled = DegradedCause::Stalled(Stall::UploadAmbiguous);
+    let (mut rig, mut actor) = before_first_snapshot();
+    reject(&rig);
+    let tick = rig.tick(&mut actor, T0);
+    assert!(
+        matches!(
+            event(&tick),
+            Some(Event::Retrying {
+                fault: Fault::UploadAmbiguous,
+                ..
+            })
+        ),
+        "{tick:?}"
+    );
+    assert_eq!(cause(&actor), None, "the first rejection is only retried");
+    reject(&rig);
+    let after_wait = T0 + 10_000;
+    let mut seen = Vec::new();
+    while cause(&actor).is_none() && seen.len() < 50 {
+        seen.push(rig.tick(&mut actor, after_wait));
+    }
+    assert_eq!(cause(&actor), Some(stalled), "{seen:?}");
+    let last = seen.last().and_then(event);
+    assert!(
+        matches!(
+            last,
+            Some(Event::Degraded {
+                task: Task::Maintenance,
+                cause,
+                ..
+            }) if *cause == stalled
+        ),
+        "{last:?}"
+    );
+    // Past the snapshot's wait, another job's success.
+    actor.maintained(ts(T0 + 3_600_000));
+    assert_eq!(cause(&actor), Some(stalled));
+    let seen = rig.follow(&mut actor, after_wait, 200);
+    no_stop(&seen);
+    assert_eq!(Rig::files(&rig.remote, Level::SNAPSHOT).len(), 1);
+    assert_eq!(cause(&actor), None, "{seen:?}");
+}
+
 /// A snapshot that fails before its commit published nothing, so nothing is
 /// deleted: the key may hold an earlier good object. A part the store refused against its
 /// checksum is such a failure, and so is a file a directory store found short before its rename.

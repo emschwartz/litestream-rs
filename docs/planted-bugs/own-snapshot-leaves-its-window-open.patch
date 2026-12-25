@@ -1,10 +1,10 @@
 diff --git a/crates/core/src/maintain/state.rs b/crates/core/src/maintain/state.rs
-index 8eae3c75f..3fa18a7df 100644
+index 187ead469..7824a15bb 100644
 --- a/crates/core/src/maintain/state.rs
 +++ b/crates/core/src/maintain/state.rs
-@@ -301,7 +301,7 @@ impl MaintainState {
+@@ -308,7 +308,7 @@ impl MaintainState {
                  self.retries.remove(&Level::SNAPSHOT);
-                 self.snapshot_rejected = false;
+                 self.snapshots_rejected = 0;
                  let began = self.snapshot_began.take().unwrap_or(self.wall(now));
 -                self.drained.insert(Level::SNAPSHOT, began);
 +                let _ = began;
