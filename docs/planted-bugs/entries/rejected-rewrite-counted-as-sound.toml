@@ -1,7 +1,7 @@
 # The judge of two late deletes counts a rewritten snapshot the store rejected again as the good
 # copy, so it excuses retention for deleting the only sound snapshot (docs/decisions/D784.md).
 name = "rejected-rewrite-counted-as-sound"
-fix = "claude/no-snapshot-seed"
+fix = "claude/late-loss-judge"
 package = "lsr-sim"
 tests = [
     "run::tests::late::a_retention_delete_under_a_rewritten_snapshot_rejected_again_is_not_excused",
