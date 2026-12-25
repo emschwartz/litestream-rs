@@ -1,7 +1,7 @@
 //! The retrying store: the one place core waits and tries again.
 //!
 //! [`Retrying`] wraps an [`ObjectStore`] and retries `list`, `read`,
-//! `delete` and `begin_upload` on the errors [`classify`] calls retryable.
+//! `delete` and `begin_sized_upload` on the errors [`classify`] calls retryable.
 //! Waits are full jitter (uniform up to an exponentially growing, capped
 //! bound), so many replicas that fail together do not retry together.
 //!

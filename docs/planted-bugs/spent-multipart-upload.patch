@@ -1,11 +1,11 @@
 diff --git a/crates/store-s3/src/multipart.rs b/crates/store-s3/src/multipart.rs
-index 5e2e5a792..9fcf8b8f9 100644
+index 8767d6b18..70aebf04a 100644
 --- a/crates/store-s3/src/multipart.rs
 +++ b/crates/store-s3/src/multipart.rs
-@@ -214,9 +214,6 @@ impl<T: Transport> Inner<T> {
+@@ -231,9 +231,6 @@ impl<T: Transport> Inner<T> {
                      Ok(out) => Ok(Some(out)),
                      Err(Failure::Answer(answer)) => {
-                         self.refuse_unsupported_or_tally(precondition, key, &answer)?;
+                         refuse_unsupported(precondition, key, &answer)?;
 -                        if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
 -                            return Ok(None);
 -                        }

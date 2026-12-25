@@ -9,9 +9,7 @@
 //! land after the caller wrote the key again, and take the good object with no error. The
 //! short object makes a restore that needs it stop with a typed error until the caller writes
 //! it again, having read it twice, or removes it under a [`Removal`] reason. `removed: false`
-//! tells the caller not to trust a listing of that key. A commit that holds is a [`Published`], which says whether
-//! the write created the object or replaced one; [`ours`] makes the third kind, a key a read
-//! showed already holds our bytes.
+//! tells the caller not to trust a listing of that key. A commit that holds is a [`Published`].
 //!
 //! **No delete after a rejected write.** A store that says the bytes are not the bytes sent
 //! ([`CorruptCause::ChecksumMismatch`]) is never answered with a delete of the key, in either
@@ -54,15 +52,6 @@ pub(crate) struct Writer<U> {
 /// the next boot, as a crash does.
 pub(crate) type Open = Writer<Box<dyn DynUpload>>;
 
-/// Where an upload's parts stand ([`Writer::parts`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Parts {
-    /// None is in flight and none failed: aborting the upload loses no answer.
-    Settled,
-    /// A part is in flight: the task is woken when it ends.
-    Busy,
-}
-
 /// The send half of a sliced upload, shared by the snapshot's and the compaction's slice
 /// loops: what was handed over, and whether the last slice stopped for the upload's parts
 /// (`docs/decisions/D233.md`).
@@ -73,7 +62,7 @@ pub(crate) struct Handoff {
     /// The last slice stopped for the upload's parts.
     pub(crate) waits: bool,
     /// The last slice asked the store for more than where its upload's parts stand: it read
-    /// inputs, began or began again an upload, or handed bytes over. Only a slice that did none
+    /// inputs, began an upload, or handed bytes over. Only a slice that did none
     /// of this is idle ([`Self::idle`]), so a step that asks the store sets it before it asks.
     /// A question about the parts does not count, though the last one may start a part: the
     /// part is owed, no other request is made for it, and the tick goes on to the engine's other
@@ -146,13 +135,6 @@ impl Handoff {
     }
 }
 
-impl<U> Writer<U> {
-    /// The mode the store fixed when the upload began.
-    pub(crate) const fn mode(&self) -> WriteMode {
-        self.mode
-    }
-}
-
 impl<U> std::fmt::Debug for Writer<U> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writer")
@@ -163,21 +145,11 @@ impl<U> std::fmt::Debug for Writer<U> {
     }
 }
 
-/// How a key came to hold the engine's bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HowPublished {
-    /// A create-only write the store accepted: the key was free.
-    Created,
-    /// A write that may have replaced an object under the key.
-    Replaced,
-}
-
 /// A key that holds the engine's bytes, as a commit checked against the bytes
 /// written showed. Only this module makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Published {
     info: FileInfo,
-    how: HowPublished,
 }
 
 impl Published {
@@ -295,18 +267,6 @@ impl<U: Upload> Writer<U> {
         self.written = self.written.saturating_add(len);
     }
 
-    /// Whether the upload's parts are all answered, without starting its last part.
-    ///
-    /// # Errors
-    /// The failure of a part that ended ([`Upload::flight`]): the caller reports it as the
-    /// upload's own.
-    pub(crate) async fn parts(&mut self) -> Result<Parts, StoreError> {
-        Ok(match self.upload.flight(Rest::More).await? {
-            Flight::Idle => Parts::Settled,
-            Flight::Room | Flight::Full => Parts::Busy,
-        })
-    }
-
     /// Discards the written bytes.
     ///
     /// # Errors
@@ -331,11 +291,7 @@ impl<U: Upload> Writer<U> {
             Err(err) => return Err(unpublished(err, key, mode)),
         };
         let info = settle(info, key, written).map_err(Unpublished::Failed)?;
-        let how = match mode {
-            WriteMode::New => HowPublished::Created,
-            WriteMode::Replace => HowPublished::Replaced,
-        };
-        Ok(Published { info, how })
+        Ok(Published { info })
     }
 }
 

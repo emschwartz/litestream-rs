@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/boot.rs b/crates/core/src/actor/boot.rs
-index 98a604577..004665a88 100644
+index 0d27a33cb..ad9eb8f16 100644
 --- a/crates/core/src/actor/boot.rs
 +++ b/crates/core/src/actor/boot.rs
-@@ -999,7 +999,7 @@ impl Actor {
+@@ -825,7 +825,7 @@ impl Actor {
          // The boot listing found nothing to confirm: maintenance plans its first job from what
          // this engine puts, not from listing again what the boot just listed.
          if self.engine.reach.confirmed().is_none() {
@@ -10,4 +10,4 @@ index 98a604577..004665a88 100644
 +            self.engine.maintain.remembered.end_first_start();
          }
          self.kept.tasks.get_mut(task).succeed();
-         self.ran(Event::Booted { cause }, now)
+         self.kept.tasks.booted(now);

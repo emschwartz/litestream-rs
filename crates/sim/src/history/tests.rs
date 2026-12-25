@@ -2,9 +2,9 @@ use lsr_core::MemStore;
 use lsr_ltx::{PageNo, Timestamp};
 
 use super::*;
-use crate::oracle::OlderHeld;
+use crate::oracle::{OlderHeld, Snapshot};
 use crate::sqlite::AppCommit;
-use crate::testkit::{PAGE, SALTS, fkey, ltx_pages, origin, pgno, ps, put, txid, wal_end};
+use crate::testkit::{PAGE, SALTS, fkey, ltx_pages, origin, pgno, ps, put, put_at, txid, wal_end};
 
 fn page(fill: u8) -> Vec<u8> {
     vec![fill; usize::try_from(PAGE).unwrap()]
@@ -116,7 +116,7 @@ fn older_two(three: &[(u32, u8)]) -> (History, crate::remote::Bucket, OlderHeld)
         key: fkey(0, 2, 2),
         held: crate::store::content_digest(&ltx_pages(2, 2, commits[0], Some(origin(1, 1)))),
         newer: Some(std::sync::Arc::new(newer)),
-        until: None,
+        snapshots: Vec::new(),
     };
     (history, crate::remote::Bucket::Mem(remote), held)
 }
@@ -156,6 +156,41 @@ fn a_concurrent_as_of_past_a_key_holding_its_older_content_is_judged_with_the_ne
         .judge_as_of(&remote, vec![held], instant, digest, reached)
         .unwrap();
     assert_eq!((history.past_older, history.through_older), (1, 1));
+}
+
+/// A snapshot of 1 to 3 ends the limit only for a restore that can use it: one to an instant no
+/// later than its created-at time still goes through key 2 and is judged with the newer content put
+/// back, and the same answer to a later instant is wrong (docs/decisions/D782.md).
+#[test]
+fn an_as_of_is_judged_with_the_newer_content_only_where_it_cannot_use_the_snapshot() {
+    let instant = NOW.unix_millis().saturating_add(1);
+    let (mut history, remote, mut held) = older_two(&[(1, 12)]);
+    let crate::remote::Bucket::Mem(raw) = &remote else {
+        panic!("the replica is a memory store");
+    };
+    let sound = ltx_pages(1, 3, &[(1, 12), (2, 21)], None);
+    put_at(raw, fkey(9, 1, 3), instant, &sound);
+    held.snapshots.push(Snapshot {
+        end: txid(3),
+        created: Timestamp::from_unix_millis(instant),
+    });
+    let (digest, reached) = as_of(&remote, instant);
+    assert_eq!(reached, txid(3));
+    history
+        .judge_as_of(&remote, vec![held.clone()], instant, digest, reached)
+        .unwrap();
+    assert_eq!((history.past_older, history.through_older), (1, 1));
+    let later = instant.saturating_add(1);
+    let got = history
+        .judge_as_of(&remote, vec![held], later, digest, reached)
+        .unwrap_err();
+    assert!(
+        matches!(
+            got,
+            Violation::History(lsr_history::Anomaly::NotInHistory { .. })
+        ),
+        "{got:?}"
+    );
 }
 
 /// With the newer content of key 2 put back, a wrong file later on the same path still fails.

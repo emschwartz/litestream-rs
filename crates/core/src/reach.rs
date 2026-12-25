@@ -57,10 +57,15 @@ pub(crate) struct ReplicaReach {
 impl ReplicaReach {
     /// Before a boot: nothing known, a listing first.
     pub(crate) const fn unknown() -> Self {
-        Self::at(UploadState::Unknown)
+        Self {
+            upload: UploadState::Unknown,
+            sent: None,
+            vouched: None,
+        }
     }
 
     /// From `upload` alone, with nothing sent or vouched for: an uploader run outside an engine.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) const fn at(upload: UploadState) -> Self {
         Self {
             upload,
