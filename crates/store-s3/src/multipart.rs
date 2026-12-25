@@ -116,6 +116,23 @@ pub(crate) fn judge_part(
         })
 }
 
+/// What a write's refusal says about its precondition: a store that does not implement
+/// create-only publishes nothing and checks nothing, and the caller decides whether to
+/// replace (D79; the store never drops the condition itself).
+pub(crate) fn refuse_unsupported(
+    precondition: Precondition,
+    key: &FileKey,
+    response: &HttpResponse,
+) -> Result<(), StoreError> {
+    if precondition == Precondition::KeyIsFree && is_not_implemented(response) {
+        return Err(StoreError::CreateOnlyUnsupported {
+            op: StoreOp::Upload,
+            key: *key,
+        });
+    }
+    Ok(())
+}
+
 impl<T: Transport> Inner<T> {
     /// Sends `once` again while [`part_retry_wait`] gives it a wait: without this one 503 on a
     /// create or a complete costs every byte of the object.
@@ -213,7 +230,7 @@ impl<T: Transport> Inner<T> {
                 match answered {
                     Ok(out) => Ok(Some(out)),
                     Err(Failure::Answer(answer)) => {
-                        self.refuse_unsupported_or_tally(precondition, key, &answer)?;
+                        refuse_unsupported(precondition, key, &answer)?;
                         if S3Code::from_body(answer.body()) == Some(S3Code::NoSuchUpload) {
                             return Ok(None);
                         }
@@ -229,28 +246,6 @@ impl<T: Transport> Inner<T> {
         out.e_tag()
             .map(str::to_owned)
             .ok_or_else(|| invalid_data(op))
-    }
-
-    /// What a write's refusal says about its precondition: a store that does not implement
-    /// create-only publishes nothing and checks nothing, and the caller decides whether to
-    /// replace (D79; the store never drops the condition itself); a 412 is a taken key,
-    /// counted. A response is one or the other, never both.
-    pub(crate) fn refuse_unsupported_or_tally(
-        &self,
-        precondition: Precondition,
-        key: &FileKey,
-        response: &HttpResponse,
-    ) -> Result<(), StoreError> {
-        if precondition == Precondition::KeyIsFree && is_not_implemented(response) {
-            return Err(StoreError::CreateOnlyUnsupported {
-                op: StoreOp::Upload,
-                key: *key,
-            });
-        }
-        if response.status() == 412 {
-            self.tally_taken();
-        }
-        Ok(())
     }
 
     /// The upload id is spent: a HEAD that matches what was sent returns its ETag; anything

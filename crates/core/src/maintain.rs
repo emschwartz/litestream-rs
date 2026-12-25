@@ -108,7 +108,7 @@ use crate::fault::role::Role;
 use crate::inventory::{Inventory, is_snapshot_start};
 use crate::layout::{FileInfo, FileKey, Level};
 use crate::plan::PlanOutcome;
-use crate::publish::{Handoff, Parts};
+use crate::publish::Handoff;
 use crate::store::{CorruptCause, ObjectStore, ReadLen, StoreError, WriteMode};
 use retain::{Retention, retention};
 
@@ -385,18 +385,6 @@ pub enum RetentionHold {
     NoCreatedAt {
         /// The file.
         key: FileKey,
-    },
-    /// Snapshots whose created-at times run backwards, so age means nothing. A copied
-    /// replica whose stored times were reset lands here: the stored times no
-    /// longer follow the headers.
-    #[error(
-        "{later} is recorded as created before {earlier}: the stored times no longer follow the headers"
-    )]
-    SnapshotCreatedAtBackwards {
-        /// The snapshot with the lower transactions.
-        earlier: FileKey,
-        /// The snapshot with the higher transactions and the older created-at time.
-        later: FileKey,
     },
     /// The restore point pinned while a task is degraded does not plan, on
     /// the listing or without the planned delete.
@@ -1057,7 +1045,8 @@ impl Merging {
     /// inputs that turn out missing or unreadable start it again from the replica's copies, from
     /// its first page. An output not begun yet is written under `mode`, the engine's guard
     /// now: a store can say it cannot make create-only writes after the merge was planned
-    /// ([`Compacting::slice`]).
+    /// ([`Compacting::slice`]). One begun create-only before that is sent whole and its commit
+    /// refused, and the next run replaces (`docs/decisions/D769.md`).
     ///
     /// # Errors
     /// How the merge ended.
@@ -1070,43 +1059,6 @@ impl Merging {
     ) -> Result<Self, Outcome> {
         let output = FileKey::new(self.level, self.inputs.range());
         self.job.handoff.begin_slice();
-        if mode == WriteMode::Replace && self.job.begun_as() == Some(WriteMode::New) {
-            // The store said it cannot make create-only writes after this output began as one,
-            // so it would refuse the output once every byte of it was sent. Once its parts are
-            // answered it begins again under the replace mode (`docs/decisions/D479.md`); until
-            // then it encodes nothing more and waits for them (asking may start the one part
-            // already waiting, on S3). A part that failed ends the merge as
-            // a slice would have. The cost is one abort and the inputs opened again (one
-            // read each), which the refused output would have cost too, as a later run of the
-            // same merge; the saving is the rest of the output, its parts and the commit the
-            // store would refuse.
-            match self.job.parts().await {
-                Ok(Parts::Busy) => {
-                    self.job.handoff.waits = true;
-                    return Ok(self);
-                }
-                Err(err) => {
-                    self.job.abort().await;
-                    return Err(judge(Err(err), output, replica).await);
-                }
-                Ok(Parts::Settled) => {
-                    let reopened = open(self.staged, &self.inputs, self.level, (local, replica));
-                    let refused = match reopened.await {
-                        Ok((job, staged)) => {
-                            self.staged = staged;
-                            let refused = std::mem::replace(&mut self.job, job);
-                            self.job.handoff.work();
-                            refused
-                        }
-                        Err(err) => {
-                            self.job.abort().await;
-                            return Err(judge(Err(err), output, replica).await);
-                        }
-                    };
-                    refused.abort().await;
-                }
-            }
-        }
         let budget = budget.saturating_sub(std::mem::take(&mut self.checked));
         let sliced = if self.staged {
             self.job.slice(local, replica, budget, patient, mode).await

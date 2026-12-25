@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/plan.rs b/crates/core/src/plan.rs
+index 011546752..a1e6d77b4 100644
+--- a/crates/core/src/plan.rs
++++ b/crates/core/src/plan.rs
+@@ -855,7 +855,7 @@ impl<'a> AsOfPlanner<'a> {
+             .iter()
+             .filter(|info| is_snapshot_start(info))
+             .collect();
+-        starts.sort_unstable_by(|a, b| counted(base_order(b).cmp(&base_order(a))));
++        starts.sort_unstable_by(|a, b| counted(base_order(a).cmp(&base_order(b))));
+         let mut sweep: Vec<&FileInfo> = inventory
+             .files()
+             .iter()

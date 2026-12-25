@@ -392,7 +392,7 @@ impl Judge<'_> {
         want: lsr_history::Digest,
     ) -> Result<bool, Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
-        for one in older.iter().filter(|o| o.passes(reached)) {
+        for one in older.iter().filter(|o| o.passes(target, reached)) {
             if let Some(built) = one.repaired(self.remote, self.files, target)?
                 && built.reached == reached
                 && built.digest == want
@@ -448,10 +448,10 @@ impl Judge<'_> {
         out.restores_refused_older = self.refused_older.get();
     }
 
-    /// Counts a restore that reached `reached` past a key holding its older content.
-    fn count_past_older(&self, reached: Txid) -> Result<(), Violation> {
+    /// Counts a restore of `target` that reached `reached` past a key holding its older content.
+    fn count_past_older(&self, target: RestoreTarget, reached: Txid) -> Result<(), Violation> {
         let older = super::paths::older_held(self.remote, self.files, self.sent_twice)?;
-        if older.iter().any(|o| o.passes(reached)) {
+        if older.iter().any(|o| o.passes(target, reached)) {
             self.past_older.set(self.past_older.get().saturating_add(1));
         }
         Ok(())
@@ -533,7 +533,7 @@ impl Judge<'_> {
             .ok_or_else(|| {
                 bug_fault(format!("no commit known for transaction {}", reached.get()))
             })?;
-        self.count_past_older(reached)?;
+        self.count_past_older(target, reached)?;
         // Equal digests are equal images. Unequal ones are compared page by page, on a database
         // the restore builds again, to name the first page that differs; an image that differs
         // only in what the comparison ignores (the page size) passes, as it always has.

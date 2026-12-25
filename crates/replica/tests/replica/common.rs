@@ -247,6 +247,8 @@ pub struct Faulty {
     pub panics: AtomicU32,
     /// Every call panics, before any other fault.
     pub panic_always: AtomicBool,
+    /// The next this many uploads panic: a bug an engine meets only once it has booted.
+    pub upload_panics: AtomicU32,
     /// A listing waits while the test holds this.
     pub stall_lists: Mutex<()>,
     /// A listing has begun.
@@ -264,6 +266,7 @@ impl Faulty {
             refuse: AtomicBool::new(false),
             panics: AtomicU32::new(0),
             panic_always: AtomicBool::new(false),
+            upload_panics: AtomicU32::new(0),
             stall_lists: Mutex::new(()),
             listing: AtomicBool::new(false),
             no_create_only: AtomicBool::new(false),
@@ -287,9 +290,9 @@ impl Faulty {
         }
     }
 
-    fn maybe_panic(&self) {
-        let armed = self
-            .panics
+    /// Panics while `left` counts down.
+    fn maybe_panic(left: &AtomicU32) {
+        let armed = left
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if armed {
@@ -315,7 +318,7 @@ impl ObjectStore for Faulty {
         self.listing.store(true, Ordering::SeqCst);
         drop(self.stall_lists.lock());
         self.gate(StoreOp::List)?;
-        self.maybe_panic();
+        Self::maybe_panic(&self.panics);
         self.inner.list(level, after, limit).await
     }
 
@@ -346,6 +349,7 @@ impl ObjectStore for Faulty {
         len: Option<u64>,
     ) -> Result<Self::Upload, StoreError> {
         self.gate(StoreOp::Upload)?;
+        Self::maybe_panic(&self.upload_panics);
         if self.no_create_only.load(Ordering::SeqCst) && mode == WriteMode::New {
             return Err(StoreError::CreateOnlyUnsupported {
                 op: StoreOp::Upload,

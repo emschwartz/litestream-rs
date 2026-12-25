@@ -263,7 +263,6 @@ impl Rig {
             },
             maintenance: Maintenance::go_default(),
             retry_interval: Duration::from_secs(1),
-            shutdown_grace: Duration::from_secs(10),
         };
         let reads = Arc::new(AtomicU64::new(0));
         Self {

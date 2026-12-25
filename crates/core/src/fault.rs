@@ -589,6 +589,7 @@ impl DegradedCause {
     /// Whether this cause stops the engine: only another writer does. Every other cause keeps
     /// trying in a degraded state, as Go does (`docs/decisions/D610.md`).
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub const fn stops(self) -> bool {
         matches!(self.action(), Action::Stop)
     }
@@ -645,7 +646,7 @@ pub enum Backoff {
 pub enum Policy {
     /// Try again after a wait.
     Retry(Backoff),
-    /// Keep trying in a degraded state, or stop: [`DegradedCause::stops`]
+    /// Keep trying in a degraded state, or stop: `DegradedCause::stops`
     /// says which.
     Persistent(DegradedCause),
     /// Stop: a drain's deadline passed with work left. Not configurable.
@@ -982,10 +983,10 @@ impl Next {
     }
 }
 
-/// The clock read earlier than its last reading. Engine time keeps its value
-/// and advances at half the wall clock's rate until the wall clock catches up,
-/// so no timer stops; each step back is reported once. An event, not a fault:
-/// nothing is retried.
+/// The clock read earlier than its last reading, which only a test or simulated clock
+/// does. Engine time keeps its value and runs on at the clock's full rate, so no timer
+/// stops (`docs/decisions/D617.md`); each step back is reported once. An event, not a
+/// fault: nothing is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clamped {
     /// Engine time at the step, which it keeps.

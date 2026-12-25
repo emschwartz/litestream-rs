@@ -95,8 +95,6 @@ pub enum Expected {
     Unsigned32,
     /// A Go duration (`10s`, `1h30m`), or a bare integer read as nanoseconds.
     Duration,
-    /// A byte size (`5MiB`, `5MB`, `5242880`).
-    ByteSize,
     /// A list of scalars.
     List,
     /// A mapping of keys.
@@ -113,7 +111,6 @@ impl fmt::Display for Expected {
             Self::Integer => "a whole number",
             Self::Unsigned32 => "a whole number from 0 to 4294967295",
             Self::Duration => "a duration such as 10s or 1h30m",
-            Self::ByteSize => "a byte size such as 5MiB",
             Self::List => "a list",
             Self::Mapping => "a mapping of keys",
             Self::ListOfMappings => "a list of mappings",

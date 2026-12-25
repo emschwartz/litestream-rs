@@ -25,8 +25,8 @@
 //!    newest staged file.
 //! 4. Maintenance. Its first listing after a
 //!    boot is read back first: the newest file of each level must verify.
-//!    Every listing must also show what this process watched since the last
-//!    one (`crate::regression_watch`); a watched file a read finds gone is a regression.
+//!    A listing that ends below the transaction the engine confirmed is a regression:
+//!    the replica lost its newest files.
 //!    A snapshot read from the database begins from its own sync step's proof, whatever that
 //!    step staged, and is published only once the replica holds that transaction at level 0,
 //!    so its last transaction is at most what was published (`docs/decisions/D757.md`). It goes
@@ -134,7 +134,7 @@ use crate::env::Clock;
 use crate::fault::role::{Replica, Role, Staging};
 use crate::fault::{
     Action, Backoff, Clamped, DegradedCause, Fault, Next, Policy, STALLED_AFTER, SnapshotCause,
-    SnapshotCounts, Stall, StopCause, backoff_wait, policy,
+    SnapshotCounts, Stall, StopCause, backoff_wait, policy, retry_wait,
 };
 use crate::identity::{self, ByCounter};
 use crate::inventory::{EmptyLevels, Inventory};
@@ -229,10 +229,6 @@ pub struct ActorConfig {
     /// The first retry wait; each further failure doubles it, up to
     /// [`crate::MAX_BACKOFF`] (Go's sync interval, `replica.go:440-457`).
     pub retry_interval: Duration,
-    /// How long a drain may take when the caller has no deadline of its own
-    /// ([`Actor::shutdown_deadline`]); [`Actor::begin_shutdown`] takes the
-    /// deadline itself.
-    pub shutdown_grace: Duration,
 }
 
 /// What a maintenance tick did.
@@ -640,6 +636,7 @@ impl Actor {
     /// not wait on that waker asks here, and steps again instead of waiting for the WAL. A
     /// snapshot that waits for its transaction's level-0 file waits for no part.
     #[must_use]
+    #[cfg(any(test, feature = "testing"))]
     pub fn awaits_parts(&self) -> bool {
         self.engine.in_flight.waits()
             || (!self.engine.snapshot_held()
@@ -688,7 +685,7 @@ impl Actor {
     /// The task's degraded state, if a persistent failure left it in one.
     #[must_use]
     pub fn degraded(&self, task: Task) -> Option<Degraded> {
-        let own = self.kept.tasks.get(task).degraded();
+        let own = self.kept.tasks.degraded(task);
         // Blocked TRUNCATEs are a report too: replication goes on, so they keep no restore point
         // and end with the state that counts them (`docs/decisions/D391.md`).
         if task == Task::Checkpoint
@@ -785,12 +782,6 @@ impl Actor {
         }
     }
 
-    /// Checkpoints someone else ran on the database since this actor began.
-    #[must_use]
-    pub const fn app_checkpoints_ran(&self) -> u64 {
-        self.kept.app.counts().ran()
-    }
-
     /// What the application's checkpoints did since this actor began.
     #[must_use]
     pub const fn app_checkpoints(&self) -> AppCheckpoints {
@@ -854,17 +845,14 @@ impl Actor {
             .snapshot_for(SnapshotCause::OperatorRequested, true);
     }
 
-    /// The deadline of a drain begun at `now` by a caller with none of its
-    /// own: `now` plus the configured shutdown grace.
-    #[must_use]
-    pub fn shutdown_deadline(&self, now: Timestamp) -> Timestamp {
-        now.saturating_add(self.kept.cfg.shutdown_grace)
-    }
-
     /// Starts a drain that must finish by `deadline`. A drain already begun
     /// keeps the earlier of the two deadlines, so a second call can shorten
     /// it and never lengthen it.
     pub fn begin_shutdown(&mut self, deadline: Timestamp) {
+        // The drain gets one boot now rather than after a bug's wait (`docs/decisions/D771.md`).
+        if self.drain_deadline().is_none() && !self.booted() {
+            self.kept.tasks.release_bug_wait();
+        }
         self.kept.stop = self.kept.stop.drain(deadline);
     }
 
@@ -1186,8 +1174,21 @@ impl Actor {
                 waiter
             }
             Action::Rebuild => {
+                // Counted and waited apart from the sync task's failures, which a success ends
+                // and the stall count reads.
                 self.rebuild();
-                Waiter::Task(Task::Sync)
+                let bug = self.kept.tasks.bug(now);
+                let attempt = NonZeroU32::new(bug.retries).unwrap_or(NonZeroU32::MIN);
+                let wait = retry_wait(attempt, self.kept.cfg.retry_interval);
+                let until = now.saturating_add(wait);
+                self.kept.tasks.get_mut(Task::Sync).hold(until);
+                let event = Event::Degraded {
+                    task: Task::Sync,
+                    cause,
+                    since: bug.since,
+                    until,
+                };
+                return self.ran(event, now);
             }
         };
         let task = match waiter {

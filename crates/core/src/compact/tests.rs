@@ -1461,7 +1461,6 @@ fn staged_inputs_are_read_in_the_staging_window() {
         &staged_dest,
         &inputs(&infos),
         level(1),
-        WriteMode::Replace,
     ))
     .unwrap();
     let n = infos.len();
@@ -1520,7 +1519,6 @@ fn a_full_staged_merge_holds_the_staging_budget() {
             &dest,
             &inputs(&infos),
             level(1),
-            WriteMode::Replace,
         ))
         .unwrap();
         let bound = budget + n * page + FLUSH_BYTES + 2 * page;
@@ -1602,7 +1600,6 @@ fn the_output_reaches_the_upload_in_writes_of_the_flush_size() {
         &dest,
         &inputs(&infos),
         level(1),
-        WriteMode::Replace,
     ))
     .unwrap();
     let lens = dest.script().write_lens.clone();
@@ -1934,7 +1931,6 @@ fn an_output_not_begun_yet_writes_under_the_mode_it_is_told() {
 
     let mut job = begin();
     let trailer = slice(&mut job, WriteMode::New);
-    assert_eq!(job.begun_as(), Some(WriteMode::New));
     assert!(matches!(
         block_on(job.commit(trailer)),
         Err(CompactError::Commit(

@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Config, DynStore, Event, EventSink, Gate, IfReplicationStops, Phase, Readiness, Replicator,
-    Trip, WhyBlocked, Writes,
+    Config, DynStore, Event, EventSink, Gate, IfReplicationStops, NonZeroDuration, Phase,
+    Readiness, Replicator, Trip, WhyBlocked, Writes,
 };
 use rusqlite::Connection;
 
@@ -219,6 +219,42 @@ fn writes_are_held_while_the_boot_is_pending() {
             Event::WritesAllowed,
         ]
     );
+}
+
+/// A boot that panics releases held writes as one that fails does: once it has gone on for 15
+/// seconds (`BOOT_UNDECIDED_BOUND`), and not before, however long the wait before the next
+/// try.
+#[test]
+fn a_boot_that_keeps_panicking_releases_held_writes_at_the_bound() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    faulty.panic_always.store(true, Ordering::SeqCst);
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: Config {
+                retry_interval: NonZeroDuration::new(Duration::from_secs(60)).unwrap(),
+                ..config()
+            },
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    let probe = probe(&site);
+    wait(&replicator, |h| h.counters.panics == 1);
+    clock.advance(Duration::from_secs(14));
+    let early = crate::waiting::seen_or(&replicator, &clock, &|h| h.writes == Writes::Allowed);
+    assert!(early.unwrap().is_none(), "released before the bound");
+    let err = insert(&probe).unwrap_err();
+    assert!(locked(&err), "{err}");
+    clock.advance(POLL);
+    let released = wait(&replicator, |h| h.writes == Writes::Allowed);
+    assert_eq!(released.counters.panics, 1, "{released:?}");
+    insert(&probe).unwrap();
 }
 
 /// Holds the replicator's thread in the event sink on the engine's `Booted` event, the moment

@@ -38,6 +38,11 @@ fn ts(n: i64) -> Timestamp {
     Timestamp::from_unix_millis(n)
 }
 
+/// The deadline of a drain the test begins at `now`.
+fn drain_deadline(now: Timestamp) -> Timestamp {
+    now.saturating_add(Duration::from_secs(10))
+}
+
 /// A key, which of its reads from the start (counting from 1), and the bytes that read returns.
 type OtherBytes = (FileKey, usize, Vec<u8>);
 
@@ -720,7 +725,6 @@ fn cfg() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: Duration::from_secs(10),
     }
 }
 
@@ -1452,7 +1456,7 @@ fn engine_time_stays_ahead_by_the_step_after_a_step_back() {
 fn drain_finishes_uploads() {
     let (mut rig, mut actor) = caught_up();
     rig.commit(2);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 20);
     assert!(
         matches!(seen.last(), Some(Tick::Drained { txid: Some(_) })),
@@ -1483,7 +1487,7 @@ fn drain_deadline_stops() {
             .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
     }
     rig.commit(2);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     // Transaction 2 is synced and staged, not uploaded: no WAL bytes left,
     // one staged file.
@@ -1797,17 +1801,17 @@ fn an_app_checkpoint_is_counted_and_its_own_is_not() {
     let (mut rig, mut actor) = caught_up();
     rig.commit(2);
     rig.settle(&mut actor, T0 + 10);
-    assert_eq!(actor.app_checkpoints_ran(), 0);
+    assert_eq!(actor.app_checkpoints().ran(), 0);
     let frames = rig.wal.committed_end().frame_count();
     assert!(rig.wal.backfill(frames) > 0);
     rig.commit(3);
     rig.settle(&mut actor, T0 + 20);
-    assert_eq!(actor.app_checkpoints_ran(), 1);
+    assert_eq!(actor.app_checkpoints().ran(), 1);
     // A restart nobody here asked for is a second one.
     rig.wal.force_restart();
     rig.commit(4);
     rig.settle(&mut actor, T0 + 30);
-    assert_eq!(actor.app_checkpoints_ran(), 2);
+    assert_eq!(actor.app_checkpoints().ran(), 2);
 }
 
 #[test]
@@ -1832,7 +1836,7 @@ fn the_actor_s_own_checkpoint_is_not_an_app_checkpoint() {
             .any(|t| matches!(event(t), Some(Event::Checkpointed { .. }))),
         "{seen:?}"
     );
-    assert_eq!(actor.app_checkpoints_ran(), 0, "{seen:?}");
+    assert_eq!(actor.app_checkpoints().ran(), 0, "{seen:?}");
 }
 
 /// A drain whose upload fails a few times retries inside the deadline and
@@ -1846,7 +1850,7 @@ fn a_drain_retries_a_transient_upload_and_drains() {
             .inject_failure(StoreOp::Upload, transient(StoreOp::Upload));
     }
     rig.commit(2);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert_eq!(
         seen.last(),
@@ -1876,7 +1880,7 @@ fn a_drain_waits_out_a_throttled_upload_and_drains() {
             .inject_failure(StoreOp::Upload, throttled(StoreOp::Upload, 2_000));
     }
     rig.commit(2);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert_eq!(
         seen.last(),
@@ -2203,7 +2207,7 @@ proptest::proptest! {
         };
         actor.engine.maintain.until = maintain.map(at);
         if draining {
-            actor.begin_shutdown(actor.shutdown_deadline(ts(now)));
+            actor.begin_shutdown(drain_deadline(ts(now)));
         }
         let soonest = held(&actor).into_iter().min();
         match actor.next(ts(now)) {
@@ -2720,6 +2724,7 @@ mod levels_above_top;
 mod listing;
 mod live;
 mod local;
+mod merge_reads;
 mod newest_replica_file;
 mod no_wal_yet;
 mod once;

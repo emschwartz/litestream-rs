@@ -9,12 +9,11 @@
 //! Trust gate. Before any rule runs the listing must be trustworthy; the first
 //! failure is a [`RetentionHold`] and nothing is deleted. A name this code cannot
 //! parse, a malformed snapshot, a listing missing a file this process knows it
-//! wrote, a hole after the newest snapshot, a history that does not plan, a
-//! snapshot or level-0 file without a non-zero created-at time, and snapshots whose created-at times
-//! run backwards all mean the listing cannot be read as a history. The first
-//! group is judged on names alone; the created-at time holds look at the listed times (see "Time base"). A hole
-//! further back than the newest snapshot does not hold: it is history already
-//! lost, the rules never widen it, and holding on it would pin every delete
+//! wrote, a hole after the newest snapshot, a history that does not plan, and a
+//! snapshot or level-0 file without a non-zero created-at time all mean the listing cannot
+//! be read as a history. Only the last looks at the listed times (see "Time base"); the
+//! rest are judged on names alone. A hole further back than the newest snapshot does not
+//! hold: it is history already lost, the rules never widen it, and holding on it would pin every delete
 //! after one Go-era loss.
 //!
 //! Time base. Ages come from the time the listing gives each file
@@ -50,8 +49,10 @@
 //! Rules, in the order they are computed:
 //! 1. Snapshots (ascending): the first retained one is the first not created
 //!    before `anchor - snapshot_retention`, or the last one when all are older.
-//!    Earlier snapshots are deleted. The floor is the max TXID of the snapshot
-//!    just before the first retained one (Go: `db.go:3122-3185`, fix 2b34013),
+//!    Earlier snapshots are deleted. The listed times need not rise with the
+//!    transactions (a copied replica): an old snapshot after a young one stays
+//!    until the young one ages out (`docs/decisions/D776.md`). The floor is the
+//!    max TXID of the snapshot just before the first retained one (Go: `db.go:3713-3775`, fix 2b34013),
 //!    so a restore that planned on that snapshot still finds its files.
 //! 2. Levels 1 to 8: a prefix of each level, the files whose max is below the
 //!    floor, never the level's last file. The bound is also held to what the next
@@ -153,7 +154,7 @@ pub(super) fn retention(
             newest_created_at = Some(newest_created_at.map_or(at, |newest| newest.max(at)));
         }
     }
-    if let Some(hold) = without_created_at(anchors.iter()).or(created_at_backwards(inventory)) {
+    if let Some(hold) = without_created_at(anchors.iter()) {
         return Retention::Held(hold);
     }
     // Every anchor without a created-at time and none held: no snapshot, so nothing to age.
@@ -323,20 +324,6 @@ fn without_created_at<'a>(files: impl Iterator<Item = &'a FileInfo>) -> Option<R
         .filter(|info| aged(info))
         .find(|info| created_at_of(info).is_none())
         .map(|info| RetentionHold::NoCreatedAt { key: info.key })
-}
-
-fn created_at_backwards(inventory: &Inventory) -> Option<RetentionHold> {
-    for pair in snapshots(inventory).windows(2) {
-        if let [earlier, later] = pair
-            && created_at_of(earlier) > created_at_of(later)
-        {
-            return Some(RetentionHold::SnapshotCreatedAtBackwards {
-                earlier: earlier.key,
-                later: later.key,
-            });
-        }
-    }
-    None
 }
 
 /// What the rules chose, before the cut and the self-check.
@@ -639,10 +626,7 @@ pub(super) fn short_level_zero(
             newest = Some(newest.map_or(at, |newest| newest.max(at)));
         }
     }
-    if without_created_at(anchors.iter())
-        .or(created_at_backwards(listed))
-        .is_some()
-    {
+    if without_created_at(anchors.iter()).is_some() {
         return nothing;
     }
     let Some(newest_created_at) = newest else {

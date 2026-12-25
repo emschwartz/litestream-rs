@@ -53,7 +53,7 @@ fn snapshot_ends(rig: &Rig) -> Vec<u64> {
 
 fn drain_with_retention(rig: &mut Rig, actor: &mut Actor, at: i64) -> Vec<Tick> {
     actor.request_final_retention();
-    actor.begin_shutdown(actor.shutdown_deadline(ts(at)));
+    actor.begin_shutdown(drain_deadline(ts(at)));
     rig.follow(actor, at, 200)
 }
 
@@ -102,7 +102,7 @@ fn an_idle_replica_keeps_snapshots_go_would_delete() {
 fn a_plain_drain_deletes_nothing() {
     let (mut rig, mut actor) = four_snapshots(RetentionMode::Enforce);
     let before = snapshot_ends(&rig);
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 6 * HOUR + 60_000)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 6 * HOUR + 60_000)));
     rig.follow(&mut actor, T0 + 6 * HOUR + 60_000, 200);
     assert_eq!(snapshot_ends(&rig), before);
     assert_eq!(actor.final_retention(), FinalRetention::NotAsked);
@@ -178,7 +178,7 @@ fn a_passed_deadline_does_not_cut_the_pass() {
     let before = snapshot_ends(&rig);
     let at = T0 + 6 * HOUR + 60_000;
     actor.request_final_retention();
-    actor.begin_shutdown(actor.shutdown_deadline(ts(at)));
+    actor.begin_shutdown(drain_deadline(ts(at)));
     let boot = rig.tick(&mut actor, at);
     assert!(
         matches!(event(&boot), Some(Event::Booted { .. })),
@@ -234,7 +234,7 @@ fn a_snapshot_not_written_skips_the_pass() {
     let at = T0 + 6 * HOUR + 60_000;
     actor.request_final_snapshot();
     actor.request_final_retention();
-    actor.begin_shutdown(actor.shutdown_deadline(ts(at)));
+    actor.begin_shutdown(drain_deadline(ts(at)));
     let boot = rig.tick(&mut actor, at);
     assert!(
         matches!(event(&boot), Some(Event::Booted { .. })),

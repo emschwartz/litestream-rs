@@ -599,11 +599,6 @@ pub(super) fn boot_course(
     }
 }
 
-/// The boot's recovery proved the staged position: the engine continues from it.
-pub(super) fn boot_continues(position: Position) -> Result<Position, SnapshotCause> {
-    Ok(position)
-}
-
 /// Why a boot's first sync is a snapshot.
 ///
 /// Staged files that diverged from the replica's newest file are a snapshot
@@ -797,7 +792,7 @@ impl Actor {
             return tick;
         }
         let from = match recovered {
-            Recovered::Continue(at) | Recovered::WalRestarted(at) => boot_continues(at),
+            Recovered::Continue(at) | Recovered::WalRestarted(at) => Ok(at),
             Recovered::Snapshot { cause, .. } => Err(cause),
             Recovered::Fail(cause) => {
                 self.kept.refused_through = refused_through;
@@ -828,6 +823,7 @@ impl Actor {
             self.engine.maintain.remembered.begin_first_start();
         }
         self.kept.tasks.get_mut(task).succeed();
+        self.kept.tasks.booted(now);
         self.ran(Event::Booted { cause }, now)
     }
 }

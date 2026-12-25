@@ -231,8 +231,8 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "the healthy tail's process sent an upload a store without conditional writes refused: needs that store and a tail process that had not uploaded before (docs/decisions/D440.md); the scenario `create_only::the_first_refused_upload_of_the_tail_process_is_no_waste` holds it",
     ),
     (
-        "tail.create_only_in_flight_abort_excused",
-        "an upload of the tail's process in flight when the store answered its first create-only refusal, aborted to begin again as a replace: needs that store and two uploads in flight at its first answer (docs/decisions/D472.md, docs/decisions/D479.md); no fixed scenario holds it: the shortened history that reached it before the engine aborted such uploads (`create_only::an_upload_in_flight_at_the_first_refusal_sends_nothing_the_store_refuses`) now meets its refusal before the tail, and the swarm draws the overlap about once in several thousand fresh seeds",
+        "tail.create_only_refusal_in_flight_excused",
+        "a refused upload of the tail's process begun before the store answered that process's first create-only refusal: needs that store and two uploads in flight at its first answer (docs/decisions/D769.md); the scenario `create_only::an_upload_in_flight_at_the_first_refusal_is_refused_too_and_is_no_waste` holds it",
     ),
     (
         "later_windows.judged_behind",
@@ -241,6 +241,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
     (
         "liveness.clean_attempt_create_only_refused",
         "an attempt with every request answered met its process's first create-only refusal, which the next attempt answers: needs a store without conditional writes and a permanent tail under failing requests whose process had not uploaded before (docs/decisions/D450.md); the scenario `permanent_tail::a_first_create_only_refusal_in_a_clean_attempt_is_no_livelock` holds it",
+    ),
+    (
+        "liveness.clean_attempt_create_only_refused_in_flight",
+        "an attempt with every request answered met the refusal of a level-0 file begun before the store answered its process's first, a merge output's (docs/decisions/D769.md): needs what `liveness.clean_attempt_create_only_refused` needs and a merge in flight beside the file; the unit test `run::tail::tests::a_clean_attempt_may_end_on_a_refusal_in_flight_at_the_first` holds the judge",
     ),
     (
         "second_writer.remote_corrupt_excused",

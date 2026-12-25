@@ -111,6 +111,8 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 const PART_STEP: Duration = Duration::from_millis(1);
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
+/// How long a drain the run begins may take.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Frames at which the engine truncates.
 const TRUNCATE_PAGES: u32 = 32;
 /// Frames at which the engine runs a passive checkpoint.
@@ -384,7 +386,6 @@ pub fn actor_config() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: Duration::from_secs(10),
     }
 }
 
@@ -502,6 +503,8 @@ struct Runner {
     slow_staging: Option<u16>,
     // What the write barrier was held across (`crate::barrier`).
     barrier: crate::barrier::BarrierWatch,
+    // The WAL's end at the engine's last read of it in the last tick; `None` when it read none.
+    wal_read: Option<crate::barrier::WalEnd>,
     // The healthy tail is running (`run::tail`): every tick is charged.
     tail: bool,
     // How the S3 replica sends in parts, when it does ([`Opts::remote_parts`]).
@@ -835,6 +838,7 @@ impl Runner {
             latency: None,
             slow_staging: None,
             barrier: crate::barrier::BarrierWatch::default(),
+            wal_read: None,
             tail: false,
             parts: None,
             turns: SendTurns::default(),
@@ -1034,6 +1038,8 @@ impl Runner {
 
     fn run_one(&mut self, plan: Option<CrashPlan>) -> TickEnd<Tick> {
         let (side, watch) = (self.w.sqlite.clone(), self.barrier.clone());
+        let read = std::rc::Rc::new(std::cell::Cell::new(None));
+        let noted = std::rc::Rc::clone(&read);
         let staging = self.w.staging_recorder.clone();
         let mut wal = self
             .w
@@ -1041,7 +1047,9 @@ impl Runner {
             .source()
             .with_modified(self.w.modified())
             .on_committed_read(Box::new(move || {
-                watch.committed_read((side.wal_header_salts(), side.mx_frame()), staging.counts());
+                let end = (side.wal_header_salts(), side.mx_frame());
+                noted.set(Some(end));
+                watch.committed_read(end, staging.counts());
             }));
         let mut db = self.w.sqlite.pages();
         let sqlite = self.w.sqlite.clone();
@@ -1095,6 +1103,10 @@ impl Runner {
             std::collections::BTreeSet::new()
         };
         self.w.sim_clock.settle();
+        self.wal_read = read.get();
+        if self.wal_read.is_some() {
+            self.forcings.committed_read();
+        }
         self.app_in_tick_seen();
         ended
     }
@@ -1367,6 +1379,8 @@ impl Runner {
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
+        // Before any judge: the tick a judge fails is the one a replay is read for.
+        self.trace_tick(&ended);
         self.attempt_reads
             .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
@@ -1397,9 +1411,6 @@ impl Runner {
         self.judge_fail_stop(began, fired0)?;
         self.judge_denials(&ended)?;
         self.note_tick(began, remote0);
-        if self.trace {
-            self.report.trace.push(format!("    tick: {ended:?}"));
-        }
         let (step, event) = match ended {
             TickEnd::Done(Tick::Ran { event, next }) => {
                 let step = self.ran(&event, next, began)?;
@@ -1975,7 +1986,9 @@ impl Runner {
         if crashed {
             self.forcings.see_wal(wal, pinned);
         } else {
-            self.forcings.see_wal_after_tick(wal, pinned);
+            let met = self.wal_read.is_some_and(|(header, _)| header == wal)
+                && !self.w.committed_in_tick();
+            self.forcings.see_wal_after_tick(wal, pinned, met);
         }
         Ok(())
     }
@@ -2414,7 +2427,7 @@ impl Runner {
     /// drain then ends at its deadline, as a stop for that fault would end it.
     fn drain(&mut self) -> Result<(), Violation> {
         self.actor
-            .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
+            .begin_shutdown(self.timers_now().saturating_add(SHUTDOWN_GRACE));
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
         // A tick that sends a slice past the furthest byte of the file in flight moves the
@@ -2486,7 +2499,7 @@ impl Runner {
                         self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
+                        .begin_shutdown(self.timers_now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Degraded(cause) => {
                     self.degraded_expected(cause)?;
@@ -2502,7 +2515,7 @@ impl Runner {
                 // up an engine that was never asked to drain.
                 Step::Crashed => {
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.timers_now()));
+                        .begin_shutdown(self.timers_now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Ran => {}
             }

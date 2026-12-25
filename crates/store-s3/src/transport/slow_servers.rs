@@ -43,14 +43,24 @@ fn listen_with_a_small_buffer() -> TcpListener {
     })
 }
 
-/// A server that reads the body of one request steadily, `pause` after each 64 KiB, and then
-/// answers 200. Hands back how many body bytes it read. It sleeps between reads because it is
-/// the slow peer; the test thread waits on the request.
+/// A server that reads the first `paced` bytes of one request's body steadily, `pause` before
+/// each 64 KiB, then the rest of its `want` bytes without a pause, and answers 200. Hands back
+/// how many body bytes it read. It sleeps between reads because it is the slow peer; the test
+/// thread waits on the request.
+///
+/// The end is read without a pause for a test of a request that keeps moving: the client hands
+/// over its last piece while the socket buffers still hold some of the body, and from there it
+/// sees no progress until the answer. Read at the paced speed, that rest takes as long as the
+/// timer makes it, and a slow timer on a loaded runner has made it longer than the stall bound.
 #[expect(
     clippy::disallowed_methods,
     reason = "the server is the slow peer: it paces its reads on the real clock"
 )]
-pub(crate) fn serve_paced_reader(want: usize, pause: Duration) -> (String, JoinHandle<usize>) {
+pub(crate) fn serve_paced_reader(
+    want: usize,
+    paced: usize,
+    pause: Duration,
+) -> (String, JoinHandle<usize>) {
     let listener = listen_with_a_small_buffer();
     let addr = listener.local_addr().expect("addr");
     let served = thread::spawn(move || {
@@ -73,7 +83,9 @@ pub(crate) fn serve_paced_reader(want: usize, pause: Duration) -> (String, JoinH
         // A whole 64 KiB then a pause, whatever size the kernel hands a read: with a small
         // receive buffer (Linux's smallest is a few KiB) a pause per read would be far slower.
         while body < want {
-            thread::sleep(pause);
+            if body < paced {
+                thread::sleep(pause);
+            }
             let take = CHUNK.min(want.saturating_sub(body));
             if stream.read_exact(&mut buf[..take]).is_err() {
                 return body;

@@ -1,0 +1,13 @@
+# The same plant as merge-output-keeps-its-planned-mode, against the simulator: the healthy tail's
+# waste bound counts the refused output's bytes, since its upload began after the store's first
+# refusal was answered.
+# The unaided budget is the core entry's, which shares the patch. It was measured on the engine that
+# still began a refused upload in flight again (before docs/decisions/D769.md), and only the nightly
+# unaided run checks it.
+name = "merge-output-keeps-its-planned-mode-sim"
+fix = "claude/bytes-untaken"
+package = "lsr-sim"
+patch = "merge-output-keeps-its-planned-mode"
+test_bin = "sim"
+tests = ["create_only::a_merge_planned_before_a_refused_upload_begins_its_output_as_a_replace"]
+unaided = 52

@@ -487,6 +487,123 @@ fn a_fresh_wal_header_over_the_empty_generation_a_restart_left_justifies_a_snaps
     );
 }
 
+/// The same two changes of the WAL's header as above, a restart whose writer rolls back and then
+/// a fresh header from a connection that never restarted the WAL, with a tick between them that
+/// only sends a slice of a staged file: a file part-way sent goes ahead of the WAL step
+/// (docs/decisions/D217.md), so that tick never reads the WAL. The engine meets both changes at
+/// once in its next WAL step, as if no tick had run between them, and snapshots for
+/// `GenerationChanged`. A tick follows the changes before it only if it read the WAL.
+#[test]
+fn two_wal_header_changes_around_a_tick_that_only_uploads_justify_a_snapshot() {
+    use lsr_sim::OtherProcessMode;
+    let ops = [
+        // Every frame is in the database, so the read transaction the next process begins sits
+        // on mark 0, which lets a writer restart the WAL once.
+        Op::OtherProcessCheckpoint(OtherProcessMode::Passive),
+        Op::Shutdown,
+        Op::RequestSnapshot,
+        // The boot, the requested snapshot staged, and its first slice sent.
+        Op::Tick,
+        Op::Tick,
+        Op::Tick,
+        // The first change: the write restarts the WAL.
+        Op::Spill,
+        // Another slice of the file goes up, and the WAL is not read.
+        Op::Tick,
+        Op::Rollback,
+        // The second change: a fresh header with random salts over the empty generation.
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        trace: true,
+        // Smaller than the staged snapshot, so sending it takes more than one tick.
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "step {}: {}\n{:#?}",
+            failure.step, failure.violation, failure.trace
+        ),
+    };
+    let trace = &report.trace;
+    assert!(only_sent(trace, "7: Tick"), "{trace:#?}");
+    assert!(
+        report
+            .reach
+            .get("needless_snapshot.forced.GenerationChanged")
+            > 0,
+        "{trace:#?}"
+    );
+    assert_eq!(
+        report.reach.get("snapshot.GenerationChanged"),
+        1,
+        "{trace:#?}"
+    );
+}
+
+/// Whether the tick that is operation `step` of a traced run only sent a slice of a staged file.
+fn only_sent(trace: &[String], step: &str) -> bool {
+    trace
+        .iter()
+        .skip_while(|line| line.as_str() != step)
+        .nth(1)
+        .is_some_and(|line| line.contains("event: Sending {"))
+}
+
+/// One change of the WAL's header between two ticks that only send a slice of a staged file. The
+/// change before it, a restart whose writer rolled back, came before the tick that staged the
+/// file, which read the WAL and followed it to a generation with no frame. The engine must follow
+/// the fresh header the next commit writes, whatever its salts: one change forces no snapshot,
+/// however many ticks pass before the WAL is read. An engine that snapshots here
+/// (docs/planted-bugs/entries/mark-zero-empty-generation-sending.toml) must fail the run, which
+/// it does only if the check forgot the change the engine had followed.
+#[test]
+fn one_wal_header_change_between_ticks_that_only_upload_is_followed() {
+    use lsr_sim::OtherProcessMode;
+    let ops = [
+        // Every frame is in the database, so the read transaction the next process begins sits
+        // on mark 0, which lets a writer restart the WAL once.
+        Op::OtherProcessCheckpoint(OtherProcessMode::Passive),
+        Op::Shutdown,
+        Op::Tick,
+        // The write restarts the WAL and rolls back: the new generation holds no frame.
+        Op::Spill,
+        Op::Rollback,
+        // The requested snapshot is staged from the new generation, and its first slice sent.
+        Op::RequestSnapshot,
+        Op::Tick,
+        Op::Tick,
+        // The one change: a fresh header with random salts over the empty generation.
+        Op::OtherConnectionCommit { pages: 1 },
+        Op::Tick,
+        Op::Restore,
+    ];
+    let opts = Opts {
+        trace: true,
+        slice_bytes: std::num::NonZeroU64::new(256),
+        ..Opts::default()
+    };
+    let report = match run_ops(Seed::new(1), &ops, &opts) {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "step {}: {}\n{:#?}",
+            failure.step, failure.violation, failure.trace
+        ),
+    };
+    let trace = &report.trace;
+    assert!(only_sent(trace, "7: Tick"), "{trace:#?}");
+    assert!(only_sent(trace, "9: Tick"), "{trace:#?}");
+    assert_eq!(
+        report.reach.get("snapshot.GenerationChanged"),
+        0,
+        "{trace:#?}"
+    );
+}
+
 /// The application restarts the WAL while a boot reads it: the engine reads the WAL header and
 /// the wal-index of the old generation, and the commit that restarts the WAL overwrites the
 /// frames it reads after. The staged range no longer reads back, which is what a power loss

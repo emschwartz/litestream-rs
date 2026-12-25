@@ -237,9 +237,10 @@ impl History {
     }
 
     /// The keys whose replica copy now holds the older of two contents an outside deletion of
-    /// staging let be sent, until the next call: a restore past one of them, up to the next
-    /// snapshot, may build a state no commit made (`docs/decisions/D435.md`), and such a state is
-    /// judged as the same restore with the newer content put back.
+    /// staging let be sent, until the next call: a restore past one of them that
+    /// cannot start from a later snapshot may build a state no commit made
+    /// (`docs/decisions/D435.md`), and such a state is judged as the same restore with the newer
+    /// content put back.
     pub fn older_held(&mut self, older: Vec<crate::oracle::OlderHeld>) {
         self.older = older;
     }
@@ -351,7 +352,7 @@ impl History {
         let Restored::Content(digest, reached) = restored else {
             return Ok(restored);
         };
-        if !self.older.iter().any(|o| o.passes(reached)) {
+        if !self.older.iter().any(|o| o.passes(target, reached)) {
             return Ok(restored);
         }
         self.past_older = self.past_older.saturating_add(1);
@@ -359,7 +360,7 @@ impl History {
             return Ok(restored);
         }
         let files = crate::oracle::replica_files(remote);
-        for one in self.older.iter().filter(|o| o.passes(reached)) {
+        for one in self.older.iter().filter(|o| o.passes(target, reached)) {
             if let Some(built) = one.repaired(remote, &files, target)?
                 && built.reached == reached
             {

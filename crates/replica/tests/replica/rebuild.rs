@@ -46,6 +46,86 @@ fn ended(sync: StopFuture) -> Option<StopOutcome> {
     rx.recv_timeout(BOUND).ok()
 }
 
+/// A stop does not sit out the wait before a rebuild: one boot is tried, and the drain gets the
+/// commits through.
+#[test]
+fn a_stop_during_a_rebuild_wait_boots_and_drains() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: retrying_every(Duration::from_secs(60)),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    // The panic comes after a boot: one before the replica was first listed keeps the
+    // application's writes held through the wait (`hold-start`).
+    moved_until(&replicator, &clock, (POLL, 240), caught_up);
+    faulty.upload_panics.store(1, Ordering::SeqCst);
+    site.commit(1);
+    moved_until(&replicator, &clock, (POLL, 30), |h| h.counters.panics == 1);
+    site.commit(1);
+    let stop = replicator.stop(Duration::from_secs(30));
+    for _ in 0..10 {
+        clock.advance(POLL);
+    }
+    let stopped = ended(stop);
+    assert!(
+        matches!(stopped, Some(StopOutcome::Drained { .. })),
+        "{stopped:?}"
+    );
+    site.assert_restores(&*site.store());
+}
+
+/// A stop cut off inside the boot it released, here one stuck in its listing, still counts the
+/// staged files the replica lacks: the wait before it had no stop to count them for.
+#[test]
+fn a_stop_cut_off_inside_the_boot_it_released_still_counts_the_staged_files() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    faulty.fail_uploads.store(true, Ordering::SeqCst);
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let retry = Duration::from_secs(60);
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: retrying_every(retry),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    wait(&replicator, |h| {
+        h.synced.is_some() && h.counters.retries > 0
+    });
+    faulty.upload_panics.store(1, Ordering::SeqCst);
+    clock.advance(retry);
+    wait(&replicator, |h| h.counters.panics == 1);
+    let stall = faulty.stall_lists.lock().unwrap();
+    faulty.listing.store(false, Ordering::SeqCst);
+    let stop = replicator.stop(Duration::from_secs(5));
+    wait(&replicator, |_| faulty.listing.load(Ordering::SeqCst));
+    clock.advance(Duration::from_secs(5));
+    let stopped = ended(stop);
+    drop(stall);
+    let Some(StopOutcome::DeadlineReached(Unfinished {
+        staged_not_uploaded,
+        ..
+    })) = stopped
+    else {
+        panic!("{stopped:?}");
+    };
+    assert!(staged_not_uploaded >= Some(1), "{stopped:?}");
+}
+
 /// While a fresh engine waits to boot, health keeps what the engine the panic dropped knew:
 /// a staged file the replica lacks is still behind, and a stop whose deadline passes in that
 /// wait reports it, as the engine itself counts what it cannot read: high, never low.
@@ -104,6 +184,71 @@ fn a_panic_keeps_what_is_left_in_health_and_the_deadline_report() {
         panic!("{stopped:?}");
     };
     assert!(staged_not_uploaded >= Some(1), "{stopped:?}");
+}
+
+/// A panic that recurs after each boot waits longer each time, to the cap, and health keeps
+/// saying `Bug` while the booted engine runs, until it has run for `MAX_BACKOFF` without one.
+/// The next panic then waits as a first one.
+#[test]
+fn a_panic_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
+    let site = Site::new();
+    let faulty = site.faulty();
+    let store: Arc<dyn DynStore> = Arc::<common::Faulty>::clone(&faulty);
+    let (runtime, clock) = fake();
+    let replicator = Replicator::start(
+        &site.db,
+        store,
+        StartOptions {
+            config: retrying_every(Duration::from_secs(10)),
+            runtime: Some(runtime),
+            ..StartOptions::default()
+        },
+    )
+    .unwrap();
+    moved_until(&replicator, &clock, (POLL, 240), caught_up);
+    // The report of the first tick that saw more than `seen` panics is stamped with that tick's
+    // own time: a reading of the clock taken here can be a step later.
+    let next_panic = |seen: u64| {
+        moved_until(&replicator, &clock, (POLL, 400), |h| {
+            h.counters.panics > seen
+        })
+        .reported_at
+    };
+    // The fresh engine boots when `want` seconds are up and not before: a second short of it the
+    // thread only waits, and at it the thread ticks with no further move of the clock.
+    let boots_after = |from: lsr_ltx::Timestamp, want: u64| {
+        let due = from.saturating_add(Duration::from_secs(want));
+        let left = due.saturating_duration_since(clock.now());
+        clock.advance(left.saturating_sub(POLL));
+        let early = crate::waiting::seen_or(&replicator, &clock, &|h| h.reported_at > from);
+        assert!(early.unwrap().is_none(), "booted before {want} s were up");
+        clock.advance(POLL);
+        wait(&replicator, |h| h.reported_at >= due);
+    };
+    faulty.upload_panics.store(7, Ordering::SeqCst);
+    site.commit(1);
+    let mut panicked = next_panic(0);
+    for (seen, want) in (1..).zip([10, 20, 40, 80, 160, 300]) {
+        boots_after(panicked, want);
+        panicked = next_panic(seen);
+    }
+    boots_after(panicked, 300);
+    // The eighth upload goes through: the engine booted and runs, and still says why it waited.
+    let running = moved_until(&replicator, &clock, (POLL, 400), caught_up);
+    assert_eq!(
+        running.task(Task::Sync).map(|d| d.cause),
+        Some(DegradedCause::Bug),
+        "{running:?}"
+    );
+    clock.advance(lsr_core::MAX_BACKOFF);
+    wait(&replicator, |h| !h.is_degraded());
+    faulty.upload_panics.store(2, Ordering::SeqCst);
+    site.commit(1);
+    boots_after(next_panic(7), 10);
+    assert!(matches!(
+        stopped(&replicator, &clock),
+        StopOutcome::Drained { .. }
+    ));
 }
 
 /// The deadline report while a fresh engine waits counts every staged file past the
@@ -443,7 +588,8 @@ fn a_degraded_task_is_still_reported_while_the_engine_is_rebuilt() {
     faulty.panic_always.store(false, Ordering::SeqCst);
     faulty.refuse.store(false, Ordering::SeqCst);
     clock.release();
-    moved_until(&replicator, &clock, (POLL, 240), |h| {
+    // The panic's `Bug` outlasts the boot by `MAX_BACKOFF`.
+    moved_until(&replicator, &clock, (POLL, 400), |h| {
         caught_up(h) && !h.is_degraded()
     });
     assert!(matches!(
