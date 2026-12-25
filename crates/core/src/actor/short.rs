@@ -231,8 +231,8 @@ impl Actor {
                     self.engine.maintain.until = until;
                 }
             }
-            // Nothing to learn: a snapshot or a repair leaves the remembered files as they are,
-            // and a delete cut at the limit leaves more to plan.
+            // Nothing to learn: a snapshot leaves the remembered files as they are, and a delete
+            // cut at the limit leaves more to plan.
             (
                 MaintainedEvent::Snapshot(_)
                 | MaintainedEvent::Deleted(_)

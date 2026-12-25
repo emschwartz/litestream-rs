@@ -1251,7 +1251,9 @@ proptest! {
 
     /// Whatever files are missing from whatever levels: every compaction starts at the first
     /// source file above its level's newest file, so none is written under that file to close
-    /// a hole, and no level with an open window waits because of one.
+    /// a hole, and no level with an open window waits because of one. The planner is asked with
+    /// no memory here. In the engine a run that ends at a hole closes the window, so each
+    /// further hole costs that level one window.
     #[test]
     fn no_compaction_ever_goes_into_a_hole_and_none_waits_on_one(
         newest in 8u64..60,
