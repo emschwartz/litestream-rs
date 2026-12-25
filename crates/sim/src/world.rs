@@ -1441,20 +1441,24 @@ impl World {
 
     /// The late request whose events the replica's recorder holds at `landed` removed keys.
     /// Each one of `distrusted`, the keys distrusted when the request was sent, that was put
-    /// again after it, when the recorder held `sent` events, is the loss
+    /// again after it is the loss
     /// `docs/decisions/D388.md` accepts: the old delete took the good copy. What no file the
     /// replica holds now covers is lost, as after a rollback, so a restore that needs it may
     /// refuse (`docs/decisions/D446.md`).
+    ///
+    /// `sent` is what the recorder held before and after the tick that sent the request: each rule
+    /// reads the end that excuses less.
     ///
     /// The same loss can come in two landings: the good copy goes first, while an older file still
     /// covers its transactions, and then a request sent while that copy was held takes the older
     /// file (`docs/decisions/D784.md`). A file such a request takes from under the lost copy is
     /// lost with it, unless something put since covers the copy's transactions. One sent before the
-    /// copy was written or after it was gone excuses nothing: the engine then deleted the file with
-    /// no good one above it.
+    /// copy was written, in the tick that wrote it, or after it was gone excuses nothing: the engine
+    /// may have deleted the file with no good one above it. Nor does a copy the store reported failed
+    /// or wrong, or a file put again after its own delete was sent.
     pub fn late_delete_took(
         &mut self,
-        sent: usize,
+        sent: std::ops::Range<usize>,
         distrusted: &[FileKey],
         landed: std::ops::Range<usize>,
     ) -> LateTook {
@@ -1484,7 +1488,7 @@ impl World {
             .iter()
             .filter(|key| distrusted.contains(key))
             .filter_map(|key| {
-                let (put, _) = puts(sent).rfind(|(_, put)| put == key)?;
+                let (put, _) = puts(sent.end).rfind(|(_, put)| put == key)?;
                 Some(RewrittenGone {
                     key: *key,
                     put,
@@ -1495,10 +1499,11 @@ impl World {
         let under: Vec<FileKey> = removed
             .iter()
             .filter(|key| rewritten.iter().all(|one| one.key != **key))
+            .filter(|key| !puts(sent.start).any(|(_, put)| put == **key))
             .filter(|key| {
                 self.rewritten_gone.iter().any(|one| {
-                    one.put < sent
-                        && sent <= one.gone
+                    one.put < sent.start
+                        && sent.end <= one.gone
                         && covers(&one.key, key)
                         && !puts(one.gone).any(|(_, put)| covers(&put, &one.key))
                 })
@@ -1515,7 +1520,10 @@ impl World {
             let held = self.remote_raw.stored();
             self.lose_uncovered(&gone, &held);
         }
-        self.rewritten_gone.extend(rewritten);
+        let doubted = self.remote_recorder.doubted_puts();
+        let sound = |one: &RewrittenGone| !doubted.contains(&one.put);
+        self.rewritten_gone
+            .extend(rewritten.into_iter().filter(sound));
         took
     }
 
