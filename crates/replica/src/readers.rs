@@ -8,9 +8,7 @@
 //! when it reads holds a [`ReaderGuard`] for each long read: a TRUNCATE asked for while one lives
 //! is refused without calling SQLite, as `SourceError::ReadersHeld` and not as busy (SQLite was
 //! never asked), so the engine waits its backoff and asks again, and the PASSIVE ahead of it does
-//! not wait for the reader either. A FULL checkpoint (the cure after a failed WAL sync runs one) is
-//! blocked by readers on older snapshots the same way, also reports busy without waiting, and
-//! is guarded alike. PASSIVE checkpoints never wait on readers and are unaffected.
+//! not wait for the reader either. PASSIVE checkpoints never wait on readers and are unaffected.
 //!
 //! The same checkpointer stands down while fail-stop holds the application's writes
 //! ([`WritesHeld`]): every step that writes or checkpoints (the barrier, a checkpoint of any
@@ -48,7 +46,7 @@ impl Drop for ReaderGuard {
     }
 }
 
-/// The backend's checkpointer, refusing TRUNCATE and FULL while a reader guard lives,
+/// The backend's checkpointer, refusing TRUNCATE while a reader guard lives,
 /// and every write while the application's writes are held.
 #[derive(Clone, Debug)]
 pub(crate) struct Guarded {
@@ -92,16 +90,13 @@ impl Checkpointer for Guarded {
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
         self.writes_allowed()?;
         match mode {
-            CheckpointMode::Truncate | CheckpointMode::Full if !self.may_wait() => {
-                Err(SourceError::ReadersHeld)
-            }
+            CheckpointMode::Truncate if !self.may_wait() => Err(SourceError::ReadersHeld),
             // The TRUNCATE after it will be refused: a PASSIVE that waited for the long reader
             // would hold the application's writes for nothing.
             CheckpointMode::PassiveWaiting if !self.may_wait() => {
                 self.sqlite.checkpoint(CheckpointMode::Passive)
             }
             CheckpointMode::Truncate
-            | CheckpointMode::Full
             | CheckpointMode::Passive
             | CheckpointMode::PassiveWaiting
             | CheckpointMode::Backlog => self.sqlite.checkpoint(mode),

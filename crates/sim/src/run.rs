@@ -111,6 +111,8 @@ const SPIN_STEP: Duration = Duration::from_millis(50);
 const PART_STEP: Duration = Duration::from_millis(1);
 /// The WAL bytes a sync step stops at: small, so a step often splits a backlog.
 const SYNC_CAP: u64 = 1 << 14;
+/// How long a drain the run begins may take.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Frames at which the engine truncates.
 const TRUNCATE_PAGES: u32 = 32;
 /// Frames at which the engine runs a passive checkpoint.
@@ -384,7 +386,6 @@ pub fn actor_config() -> ActorConfig {
         upload: UploadConfig::default(),
         maintenance: Maintenance::go_default(),
         retry_interval: Duration::from_secs(1),
-        shutdown_grace: Duration::from_secs(10),
     }
 }
 
@@ -502,6 +503,8 @@ struct Runner {
     slow_staging: Option<u16>,
     // What the write barrier was held across (`crate::barrier`).
     barrier: crate::barrier::BarrierWatch,
+    // The WAL's end at the engine's last read of it in the last tick; `None` when it read none.
+    wal_read: Option<crate::barrier::WalEnd>,
     // The healthy tail is running (`run::tail`): every tick is charged.
     tail: bool,
     // How the S3 replica sends in parts, when it does ([`Opts::remote_parts`]).
@@ -626,7 +629,7 @@ struct Runner {
     app_before: AppCheckpoints,
     /// Persistent causes an operation the history drew makes legitimate: a
     /// stop or a degraded task for one of them is not a bug.
-    expected: Vec<StopCause>,
+    expected: Vec<DegradedCause>,
     /// A drawn step that has nothing to act on is skipped, not a failure.
     lenient: bool,
     // Parts the network delivered late to an upload that had ended. One sent after the end too
@@ -835,6 +838,7 @@ impl Runner {
             latency: None,
             slow_staging: None,
             barrier: crate::barrier::BarrierWatch::default(),
+            wal_read: None,
             tail: false,
             parts: None,
             turns: SendTurns::default(),
@@ -1027,6 +1031,8 @@ impl Runner {
 
     fn run_one(&mut self, plan: Option<CrashPlan>) -> TickEnd<Tick> {
         let (side, watch) = (self.w.sqlite.clone(), self.barrier.clone());
+        let read = std::rc::Rc::new(std::cell::Cell::new(None));
+        let noted = std::rc::Rc::clone(&read);
         let staging = self.w.staging_recorder.clone();
         let mut wal = self
             .w
@@ -1034,7 +1040,9 @@ impl Runner {
             .source()
             .with_modified(self.w.modified())
             .on_committed_read(Box::new(move || {
-                watch.committed_read((side.wal_header_salts(), side.mx_frame()), staging.counts());
+                let end = (side.wal_header_salts(), side.mx_frame());
+                noted.set(Some(end));
+                watch.committed_read(end, staging.counts());
             }));
         let mut db = self.w.sqlite.pages();
         let sqlite = self.w.sqlite.clone();
@@ -1089,6 +1097,10 @@ impl Runner {
             std::collections::BTreeSet::new()
         };
         self.w.sim_clock.settle();
+        self.wal_read = read.get();
+        if self.wal_read.is_some() {
+            self.forcings.committed_read();
+        }
         self.app_in_tick_seen();
         ended
     }
@@ -1358,6 +1370,8 @@ impl Runner {
         drop(self.w.remote_recorder.take_listed());
         drop(self.w.remote_recorder.take_whole_reads());
         let ended = self.run_one(plan);
+        // Before any judge: the tick a judge fails is the one a replay is read for.
+        self.trace_tick(&ended);
         self.attempt_reads
             .extend(self.w.remote_recorder.take_whole_reads());
         let mut shown = self.w.remote_recorder.take_listed();
@@ -1388,9 +1402,6 @@ impl Runner {
         self.judge_fail_stop(began, fired0)?;
         self.judge_denials(&ended)?;
         self.note_tick(began, remote0);
-        if self.trace {
-            self.report.trace.push(format!("    tick: {ended:?}"));
-        }
         let (step, event) = match ended {
             TickEnd::Done(Tick::Ran { event, next }) => {
                 let step = self.ran(&event, next, began)?;
@@ -1643,6 +1654,8 @@ impl Runner {
     fn stopped(&mut self, cause: StopCause) -> Step {
         self.report.reach.bump(format!("stop.{}", variant(&cause)));
         if cause == StopCause::OtherWriter {
+            // The one stop that reports a loss.
+            self.w.history.signal();
             self.w.taint.signal();
             if !self.late_stop_excused && self.late_from_earlier_stands() {
                 self.late_stop_excused = true;
@@ -1650,9 +1663,6 @@ impl Runner {
                     .reach
                     .bump("stop.other_writer.late_from_earlier");
             }
-        }
-        if stop_reports_loss(cause) {
-            self.w.history.signal();
         }
         if self.record {
             self.report.seen.push(Seen::Stop(cause));
@@ -1967,7 +1977,9 @@ impl Runner {
         if crashed {
             self.forcings.see_wal(wal, pinned);
         } else {
-            self.forcings.see_wal_after_tick(wal, pinned);
+            let met = self.wal_read.is_some_and(|(header, _)| header == wal)
+                && !self.w.committed_in_tick();
+            self.forcings.see_wal_after_tick(wal, pinned, met);
         }
         Ok(())
     }
@@ -2137,7 +2149,11 @@ impl Runner {
     /// retried fault that kept failing: as expected as the retries were before
     /// they were reported as a stall.
     fn degraded_expected(&self, cause: DegradedCause) -> Result<(), Violation> {
-        let expected = cause.stop().is_none_or(|stop| self.stop_expected(stop))
+        // A stall and a hole in the replica are states no scenario or draw has to declare.
+        let expected = matches!(
+            cause,
+            DegradedCause::Stalled(_) | DegradedCause::ReplicaHole
+        ) || self.cause_expected(cause)
             || self.foreign_input_refused(cause)
             || self.replaced_input_refused(cause)?;
         if cause != DegradedCause::Bug && expected {
@@ -2402,7 +2418,7 @@ impl Runner {
     /// drain then ends at its deadline, as a stop for that fault would end it.
     fn drain(&mut self) -> Result<(), Violation> {
         self.actor
-            .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+            .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
         let (mut degraded, mut restarts) = (false, 0_u64);
         let mut owed: Vec<FileKey> = Vec::new();
         // A tick that sends a slice past the furthest byte of the file in flight moves the
@@ -2474,7 +2490,7 @@ impl Runner {
                         self.report.reach.bump("drain.damaged_tip_held_above");
                     }
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Degraded(cause) => {
                     self.degraded_expected(cause)?;
@@ -2490,7 +2506,7 @@ impl Runner {
                 // up an engine that was never asked to drain.
                 Step::Crashed => {
                     self.actor
-                        .begin_shutdown(self.actor.shutdown_deadline(self.now()));
+                        .begin_shutdown(self.now().saturating_add(SHUTDOWN_GRACE));
                 }
                 Step::Ran => {}
             }
@@ -2749,10 +2765,21 @@ impl Runner {
         Ok(())
     }
 
-    /// Whether a stop is one the run expects: a scenario's, or a page-size
-    /// change between the files staged or published and the database.
+    /// Whether a stop is one the run expects: another writer's, as its cause is, or a
+    /// drain's deadline where the scenario's fault is expected.
     fn stop_expected(&self, cause: StopCause) -> bool {
-        if let StopCause::PageSizeChanged { was, now } = cause {
+        if cause == StopCause::OtherWriter {
+            self.cause_expected(DegradedCause::OtherWriter)
+        } else {
+            self.allow_stop
+        }
+    }
+
+    /// Whether a persistent cause is one the run expects: a scenario's, a drawn
+    /// operation's, or a page-size change between the files staged or published and the
+    /// database.
+    fn cause_expected(&self, cause: DegradedCause) -> bool {
+        if let DegradedCause::PageSizeChanged { was, now } = cause {
             // The files of the old size may all be gone (a bucket rollback, a
             // wiped staging directory) while the engine still remembers it.
             let remembered = self.expected_sizes.contains(&was);
@@ -2763,8 +2790,8 @@ impl Runner {
         // An object a size mismatch left short and a delete could not remove
         // is real damage in the replica, as a corrupted publish is.
         self.allow_stop
-            || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
-            || (cause == StopCause::OtherWriter && self.late_stop_excused)
+            || (cause == DegradedCause::RemoteCorrupt && self.remote_damage_stands())
+            || (cause == DegradedCause::OtherWriter && self.late_stop_excused)
             || self
                 .expected
                 .iter()
@@ -3057,7 +3084,7 @@ impl Runner {
             .map(|rec| std::rc::Rc::clone(&rec.image))
     }
 
-    fn expect(&mut self, cause: StopCause) {
+    fn expect(&mut self, cause: DegradedCause) {
         if !self.expected.contains(&cause) {
             self.expected.push(cause);
         }
@@ -3114,7 +3141,7 @@ impl Runner {
             .go_start()
             .map_err(|err| bug_fault(format!("the second writer could not list: {err}")))?;
         self.report.reach.bump("remote.second_writer");
-        self.expect(StopCause::OtherWriter);
+        self.expect(DegradedCause::OtherWriter);
         // Only an engine that was running when the writer started, and has not booted since,
         // owes the stop: a boot's listing is recovery's to judge.
         self.go_watch = self.actor.booted();
@@ -3434,7 +3461,7 @@ impl Runner {
                     | crate::FaultShape::FlipByteOnRead { .. }
             )
         {
-            self.expect(StopCause::RemoteCorrupt);
+            self.expect(DegradedCause::RemoteCorrupt);
         }
         if matches!(
             shape,
@@ -3481,7 +3508,7 @@ impl Runner {
                     .go_start()
                     .map_err(|err| bug_fault(format!("the second writer could not list: {err}")))?;
                 self.report.reach.bump("remote.second_writer");
-                self.expect(StopCause::OtherWriter);
+                self.expect(DegradedCause::OtherWriter);
                 self.go_watch = self.actor.booted();
                 Ok(true)
             }
@@ -3527,9 +3554,9 @@ impl Runner {
                 // The engine may upload past the hole before it lists again, so the replica's
                 // chain has a gap until a snapshot: a restore of its newest confirmed state is
                 // damage, truthfully.
-                self.expect(StopCause::RemoteCorrupt);
+                self.expect(DegradedCause::RemoteCorrupt);
             }
-            self.expect(StopCause::RemoteRegressed);
+            self.expect(DegradedCause::RemoteRegressed);
         }
         self.step_done(&format!("{op:?}"), done.map_err(StagedEditError::from))
     }
@@ -3586,7 +3613,7 @@ impl Runner {
             EnvFault::UnlinkWal => {
                 let done = self.w.sqlite.unlink_wal();
                 if done {
-                    self.expect(StopCause::WalUnlinked);
+                    self.expect(DegradedCause::WalUnlinked);
                 }
                 self.scenario_bool("UnlinkWal", done)?;
             }
@@ -4034,8 +4061,8 @@ impl Runner {
                 sqlite.flip_bit(start.get().saturating_add(34).saturating_mul(8))
             }
         };
-        self.expect(StopCause::WalCorrupt);
-        self.expect(StopCause::WalTruncated);
+        self.expect(DegradedCause::WalCorrupt);
+        self.expect(DegradedCause::WalTruncated);
         self.step_done(&format!("{op:?}"), Ok(applied))?;
         match (op, heal) {
             // A flipped bit is no commit: the model follows it, and no restore may give it.
@@ -5016,9 +5043,8 @@ const fn snapshot_reports_loss(cause: &lsr_core::SnapshotCause, over_files: bool
     }
 }
 
-/// Whether a degraded state reports that the replica or the local history went back: as
-/// [`stop_reports_loss`] for the cause of the same name; a stall (a retried fault that kept
-/// failing) says nothing about history.
+/// Whether a degraded state reports that the replica or the local history went back; a stall
+/// (a retried fault that kept failing) says nothing about history.
 const fn persistent_reports_loss(cause: DegradedCause) -> bool {
     match cause {
         DegradedCause::RemoteRegressed
@@ -5036,27 +5062,6 @@ const fn persistent_reports_loss(cause: DegradedCause) -> bool {
         | DegradedCause::ConditionalWritesUnsupported
         | DegradedCause::Bug
         | DegradedCause::Stalled(_) => false,
-    }
-}
-
-/// Whether a stop (or the degraded state of the same cause) reports that the replica or the
-/// local history went back.
-const fn stop_reports_loss(cause: StopCause) -> bool {
-    match cause {
-        StopCause::RemoteRegressed
-        | StopCause::OtherWriter
-        | StopCause::WalCorrupt
-        | StopCause::WalTruncated
-        | StopCause::WalUnlinked
-        | StopCause::WalSyncFailed => true,
-        StopCause::StoreDenied
-        | StopCause::StoreRefused
-        | StopCause::RemoteCorrupt
-        | StopCause::RootRefused(_)
-        | StopCause::PageSizeChanged { .. }
-        | StopCause::ConditionalWritesUnsupported
-        | StopCause::Shutdown
-        | StopCause::Bug => false,
     }
 }
 

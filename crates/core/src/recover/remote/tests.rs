@@ -109,7 +109,7 @@ fn the_replicas_newest_staged_file_decides_as_the_same_file_staged_would() {
     assert!(matches!(causes[1], Recovered::Continue(_)), "{causes:?}");
     let cause = |at: usize| match causes[at] {
         Recovered::Snapshot { cause, .. } => Some(cause),
-        Recovered::Continue(_) | Recovered::WalRestarted(_) | Recovered::Stop(_) => None,
+        Recovered::Continue(_) | Recovered::WalRestarted(_) | Recovered::Fail(_) => None,
     };
     assert_eq!(cause(2), Some(SnapshotCause::LastPageMismatch));
     assert_eq!(cause(3), Some(SnapshotCause::GenerationChanged));

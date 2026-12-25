@@ -626,12 +626,6 @@ impl Resolved {
         &self.credentials
     }
 
-    /// The credentials, for a store to take.
-    #[must_use]
-    pub fn into_credentials(self) -> S3Credentials {
-        self.credentials
-    }
-
     /// Where they came from, for a log line.
     #[must_use]
     pub fn source(&self) -> &Source {

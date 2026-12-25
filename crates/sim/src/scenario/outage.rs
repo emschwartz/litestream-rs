@@ -6,7 +6,7 @@
 //! with the WAL damaged since the course staged from it; and one for a course that runs its own
 //! TRUNCATE.
 
-use lsr_core::{CheckpointMode, Event, StopCause, StoreError, StoreOp};
+use lsr_core::{CheckpointMode, DegradedCause, Event, StopCause, StoreError, StoreOp};
 
 use super::{EventMatch, Expect, SETTLE, Scenario, build, commit, ticks};
 use crate::generate::{Op, RemoteOp, Target, WalOp};
@@ -272,7 +272,7 @@ pub fn store_returns_with_another_writers_file() -> Scenario {
             ticks(SETTLE),
             vec![Op::Restore],
         ],
-        vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle],
+        vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle],
     );
     s.check = Some(|report| {
         ran_from_local_state(report)?;
@@ -330,7 +330,7 @@ pub fn store_returns_refusing() -> Scenario {
         "store_returns_refusing",
         vec![ops, vec![Op::Heal], ticks(SETTLE), vec![Op::Restore]],
         vec![
-            Expect::Stopped(StopCause::StoreDenied),
+            Expect::Stopped(DegradedCause::StoreDenied),
             Expect::Event(EventMatch::Booted(None)),
             Expect::Oracle,
         ],
@@ -358,7 +358,7 @@ pub fn store_returns_after_a_course_began_behind_the_replica() -> Scenario {
     let mut s = build(
         "store_returns_after_a_course_began_behind_the_replica",
         vec![ops, vec![Op::Heal], ticks(SETTLE)],
-        vec![Expect::Stopped(StopCause::OtherWriter)],
+        vec![Expect::Stopped(DegradedCause::OtherWriter)],
     );
     s.check = Some(course_then_other_writer_stop);
     s

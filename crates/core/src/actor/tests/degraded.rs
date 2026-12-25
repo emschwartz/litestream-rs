@@ -2,7 +2,7 @@
 //! trying with the capped backoff and the others run, or the actor stops.
 
 use super::*;
-use crate::fault::BugSite;
+use crate::fault::{BugSite, MAX_BACKOFF};
 
 fn degraded(tick: &Tick) -> Option<(Task, DegradedCause, Timestamp)> {
     match event(tick) {
@@ -332,11 +332,126 @@ fn a_bug_rebuilds_the_actor_and_boots_again_after_the_wait() {
         matches!(event(&boot), Some(Event::Booted { .. })),
         "{boot:?}"
     );
-    assert_eq!(actor.degraded(Task::Sync), None);
+    // The boot alone does not say the bug is gone (the next test).
+    let state = actor.degraded(Task::Sync).map(|state| state.cause);
+    assert_eq!(state, Some(DegradedCause::Bug));
     assert_eq!(actor.phase(), Phase::Running);
     rig.commit(2);
     rig.settle(&mut actor, until.unix_millis() + 1);
     assert_eq!(newest_replica_file(&rig), Some(2));
+}
+
+/// A bug met at `now`, and the boot when its wait ends: how long that wait was, and when the
+/// actor booted again.
+fn bug_then_boot(rig: &mut Rig, actor: &mut Actor, now: i64) -> (i64, i64) {
+    let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(now));
+    let Some((_, DegradedCause::Bug, until)) = degraded(&failed) else {
+        panic!("{failed:?}");
+    };
+    let until = until.unix_millis();
+    let boot = rig.tick(actor, until);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    (until.saturating_sub(now), until)
+}
+
+/// A boot that succeeds says nothing about a bug met after it: the wait before the next rebuild
+/// goes on doubling, to the cap, and health keeps saying `Bug`, until the engine has run for
+/// [`MAX_BACKOFF`] without one.
+#[test]
+fn a_bug_that_recurs_after_each_boot_waits_longer_until_a_clean_run() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    let mut booted = T0 + 10;
+    let mut waits = Vec::new();
+    for _ in 0..11 {
+        let (wait, at) = bug_then_boot(&mut rig, &mut actor, booted.saturating_add(1));
+        waits.push(wait / 1_000);
+        booted = at;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+    let clean = i64::try_from(MAX_BACKOFF.as_millis()).unwrap();
+    let clean_at = booted.saturating_add(clean);
+    // Work that succeeds after the boot neither ends the clean run nor restarts it.
+    rig.commit(2);
+    rig.settle(&mut actor, booted.saturating_add(1));
+    assert_eq!(newest_replica_file(&rig), Some(2));
+    rig.settle(&mut actor, clean_at.saturating_sub(1));
+    assert!(actor.kept_restore_point().is_some());
+    let state = actor.degraded(Task::Sync).unwrap();
+    assert_eq!((state.cause, state.retries), (DegradedCause::Bug, 11));
+    rig.settle(&mut actor, clean_at);
+    assert_eq!(actor.degraded(Task::Sync), None);
+    let (wait, _) = bug_then_boot(&mut rig, &mut actor, clean_at.saturating_add(1));
+    assert_eq!(wait, 1_000);
+}
+
+/// A failure with another cause between bugs, here a store error at the boot, does not start
+/// their count over, and the bugs do not make a stall of it.
+#[test]
+fn another_failure_between_bugs_does_not_start_their_wait_over() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    let mut now = T0 + 10;
+    for _ in 0..7 {
+        now = bug_then_boot(&mut rig, &mut actor, now).1.saturating_add(1);
+    }
+    let failed = actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(now));
+    let Some((_, DegradedCause::Bug, until)) = degraded(&failed) else {
+        panic!("{failed:?}");
+    };
+    rig.remote
+        .inner
+        .inject_failure(StoreOp::List, transient(StoreOp::List));
+    let retried = rig.tick(&mut actor, until.unix_millis());
+    let Some(&Event::Retrying { until, .. }) = event(&retried) else {
+        panic!("{retried:?}");
+    };
+    now = until.unix_millis();
+    let boot = rig.tick(&mut actor, now);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    let state = actor.degraded(Task::Sync).map(|state| state.cause);
+    assert_eq!(state, Some(DegradedCause::Bug));
+    let (wait, _) = bug_then_boot(&mut rig, &mut actor, now.saturating_add(1));
+    assert_eq!(wait, 256_000);
+}
+
+/// A stop does not sit out a bug's wait: one boot is tried, and the drain gets the commits
+/// through. Here the bug is in maintenance, which a drain does not run.
+#[test]
+fn a_stop_during_a_bugs_wait_boots_once_and_drains() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    actor.fault(Task::Maintenance, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
+    rig.commit(2);
+    actor.begin_shutdown(ts(T0 + 500));
+    let boot = rig.tick(&mut actor, T0 + 11);
+    assert!(
+        matches!(event(&boot), Some(Event::Booted { .. })),
+        "{boot:?}"
+    );
+    // A driver ticks again at once after a drain's progress (the replica thread's `ran`),
+    // whatever wake the engine names: after a boot that is the drain's deadline.
+    let seen = rig.follow(&mut actor, T0 + 11, 50);
+    assert!(
+        matches!(seen.last(), Some(Tick::Drained { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(newest_replica_file(&rig), Some(2));
+}
+
+/// The release is once: a bug met in a drain waits its wait, however often the stop is asked
+/// again.
+#[test]
+fn a_stop_asked_again_does_not_release_a_bugs_wait_again() {
+    let (mut rig, mut actor) = caught_up_cfg();
+    actor.begin_shutdown(ts(T0 + 5_000));
+    actor.fault(Task::Upload, Fault::Bug(BugSite::PageMap), ts(T0 + 10));
+    actor.begin_shutdown(ts(T0 + 5_000));
+    rig.tick(&mut actor, T0 + 11);
+    assert!(!actor.booted(), "the second stop tried a boot early");
 }
 
 /// Another writer stops uploads and maintenance under the default
@@ -451,7 +566,7 @@ fn a_drain_whose_boot_stays_degraded_ends_at_its_deadline() {
     let (mut rig, _) = caught_up();
     resize(&mut rig, big());
     let mut actor = Actor::new(cfg());
-    actor.begin_shutdown(actor.shutdown_deadline(ts(T0 + 10)));
+    actor.begin_shutdown(drain_deadline(ts(T0 + 10)));
     let seen = rig.follow(&mut actor, T0 + 10, 50);
     assert!(seen.iter().any(|t| degraded(t).is_some()), "{seen:?}");
     assert!(
@@ -619,7 +734,7 @@ fn a_rebuilt_actor_keeps_what_was_asked_and_reported_and_boots_again() {
         fresh.pending_snapshot(),
         Some(SnapshotCause::OperatorRequested)
     );
-    assert_eq!(fresh.app_checkpoints_ran(), actor.app_checkpoints_ran());
+    assert_eq!(fresh.app_checkpoints().ran(), actor.app_checkpoints().ran());
 
     let seen = rig.follow(&mut fresh, T0 + 20, 50);
     assert!(fresh.booted(), "{seen:?}");

@@ -108,7 +108,8 @@ fn check_config(lsr: &Path, config: &Path) {
 
 /// One daemon's turn over every fixture: it comes up with every database, each database commits
 /// [`COMMITS`] transactions, each staged before the next, and the replicas end holding them
-/// all, and a snapshot when `snapshot` says the daemon writes one this soon. Returns each
+/// all, and a snapshot when `snapshot` says the daemon writes one this soon. A database with
+/// no previous position gets its first commit only after its first staged file. Returns each
 /// database's boot file when it had a previous position.
 fn turn(
     process: &mut Replicator,
@@ -119,7 +120,18 @@ fn turn(
     process
         .wait_up_all(fixtures.len(), UP)
         .expect("the daemon comes up with every database");
-    let mut at = previous.to_vec();
+    // With no previous position, the first commit waits for the first staged file. These
+    // fixtures start with an empty WAL, and Go before v0.5.4 stalls for good when its first
+    // sync meets a commit SQLite has not finished writing to it: it stages transaction 1 with
+    // no frames, and every later sync fails "prev WAL offset is less than the header size"
+    // (upstream #900, fixed by #901).
+    let mut at: Vec<Option<Txid>> = previous
+        .iter()
+        .zip(fixtures.iter())
+        .map(|(prev, fixture)| {
+            prev.or_else(|| Some(wait_staged_past(process, fixture, None).expect("the first file")))
+        })
+        .collect();
     let mut boots: Vec<Option<Summary>> = fixtures.iter().map(|_| None).collect();
     for i in 0..COMMITS {
         for (k, fixture) in fixtures.iter_mut().enumerate() {

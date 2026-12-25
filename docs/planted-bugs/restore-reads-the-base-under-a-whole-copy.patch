@@ -8,6 +8,6 @@ index 5ac94b60e..62176717c 100644
          .and_then(|index| Some((index, chain.files().get(index)?)));
 -    if let Some((index, info)) = candidate {
 +    if let Some((index, info)) = candidate.filter(|_| false) {
-         if let Some(verified) = apply_whole(store, info, before, sink, bytes_read).await? {
+         if let Some(verified) = apply_whole(store, info, before, sink, reads).await? {
              return Ok((index.saturating_add(1), index, verified));
          }

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use lsr_config::LogLevel;
+use lsr_config::{LogLevel, parse_level};
 
 use crate::goflag::{self, Def, FlagError, Scan};
 
@@ -141,18 +141,6 @@ impl From<FlagError> for UsageError {
             FlagError::BadBool { name, value } => Self::BadBool { name, value },
             FlagError::BadValue { name, value, why } => Self::BadValue { name, value, why },
         }
-    }
-}
-
-/// Go's level names, any case.
-pub(crate) fn parse_level(value: &str) -> Option<LogLevel> {
-    match value.to_ascii_uppercase().as_str() {
-        "TRACE" => Some(LogLevel::Trace),
-        "DEBUG" => Some(LogLevel::Debug),
-        "INFO" => Some(LogLevel::Info),
-        "WARN" | "WARNING" => Some(LogLevel::Warn),
-        "ERROR" => Some(LogLevel::Error),
-        _ => None,
     }
 }
 

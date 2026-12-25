@@ -20,9 +20,9 @@
 
 use lsr_core::conformance::block_on;
 use lsr_core::{
-    AsOfPlanner, Due, FakeClock, FileKey, Inventory, Job, L0Retention, Level, MAX_DELETE,
+    AsOfPlanner, Depth, Due, FakeClock, FileKey, Inventory, Job, L0Retention, Level, MAX_DELETE,
     MaintainState, MemSink, ObjectStore, Outcome, RestoreTarget, Upload, due, resolve, restore,
-    run_delete,
+    run_delete, verify,
 };
 use lsr_ltx::{Encoder, Header, HeaderFields, PageNo, PageSize, Timestamp, TxidRange};
 use lsr_store_s3::{CREATION_TIME_CONCURRENCY, PartSize, READ_CONCURRENCY, S3Store};
@@ -206,6 +206,36 @@ fn restore_reads_each_file_in_one_get() {
         tally.rounds,
         files.len()
     );
+}
+
+// `verify` of the contents reads each file as its walk does and then restores the latest state,
+// which reads it as a restore does. The walk takes a first chunk by range (with the created-at
+// time) and, when the file is longer, the rest as one stream: two GETs for the two files over a
+// chunk, one for the third. The restore is one GET per file, so 5 and 3. A dry run that reads a
+// chunk per GET sends the chunk count in place of the 3.
+#[test]
+fn verify_restores_each_file_in_one_get() {
+    let link = Link::new(fake());
+    let config = config().with_concurrency(std::num::NonZeroUsize::MIN);
+    let store = S3Store::with_transport(config, credentials(), link.clone(), FakeClock::new(now()))
+        .unwrap();
+    let files = restore_files();
+    for (key, bytes) in &files {
+        put(&store, key, bytes);
+    }
+    let longer = files
+        .iter()
+        .filter(|(_, bytes)| bytes.len() > usize::try_from(RESTORE_CHUNK).unwrap())
+        .count();
+    let walk = files.len() + longer;
+    let (report, tally) = link.measure(|| block_on(verify(&store, Depth::Contents)).unwrap());
+    assert!(report.findings().is_empty(), "{:?}", report.findings());
+    println!("verify {tally:?}");
+    assert_eq!(tally.get, walk + files.len(), "one GET per file restored");
+    assert_eq!(tally.head, 0, "Latest reads no created-at time");
+    assert_eq!(report.files_read(), 2 * files.len(), "both walks counted");
+    let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert_eq!(report.bytes_read(), 2 * u64::try_from(bytes).unwrap());
 }
 
 // At the default concurrency (five) a restore reads a file of two 8 MiB spans or more through a

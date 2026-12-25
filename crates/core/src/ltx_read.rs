@@ -237,6 +237,12 @@ impl LtxRead {
         self.offset
     }
 
+    /// Whether any read of the object was answered, one of no bytes included: the object was
+    /// there to open.
+    pub(crate) const fn opened(&self) -> bool {
+        self.offset > 0 || self.ended
+    }
+
     /// Chunks asked of the stream so far, answered or not.
     pub(crate) const fn asks(&self) -> u64 {
         self.asks
@@ -250,6 +256,7 @@ impl LtxRead {
     }
 
     /// Bytes held: the current chunk.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.chunk.len()
     }

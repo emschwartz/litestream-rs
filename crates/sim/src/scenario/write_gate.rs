@@ -5,7 +5,7 @@
 //! (`crate::run`) fails any of them in which the held lock goes away or a commit lands under
 //! it; each scenario's check says the state it is about was reached.
 
-use lsr_core::{CheckpointMode, IfReplicationStops, StopCause};
+use lsr_core::{CheckpointMode, DegradedCause, IfReplicationStops};
 
 use super::{
     EventMatch, Expect, SETTLE, Scenario, build, commit, foreign_file_while_down_stops,
@@ -157,6 +157,6 @@ fn stopped_then_commits(name: &'static str, mut s: Scenario) -> Scenario {
             commit(3, false),
         ],
     );
-    s.expect = vec![Expect::Stopped(StopCause::OtherWriter), Expect::Oracle];
+    s.expect = vec![Expect::Stopped(DegradedCause::OtherWriter), Expect::Oracle];
     s
 }

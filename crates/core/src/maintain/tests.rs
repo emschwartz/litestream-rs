@@ -1975,39 +1975,42 @@ fn a_store_without_create_only_writes_takes_no_create_only_output() {
 }
 
 /// A merge whose output began create-only before the store said it cannot make create-only
-/// writes sends no more of it: the store would refuse it once whole. The next slice, under the
-/// replace mode, begins it again from its first page and publishes it.
+/// writes is sent whole in that mode, whatever the guard says by then, and its commit is refused:
+/// nothing is published, and the next run of the job replaces (`docs/decisions/D769.md`).
 #[test]
-fn a_create_only_output_begun_before_the_refusal_is_begun_again_by_replacing() {
+fn a_create_only_output_begun_before_the_refusal_is_refused_and_the_next_run_replaces() {
     let (local, replica) = (MemStore::new(), MemStore::new());
     three_l0(&local, &replica);
     let job = l1_job(&replica);
     let (from, to) = (Staging(&local), Replica(&replica));
     let begin = Merging::begin(job.inputs(), job.level(), (&from, &to));
     let mut merging = block_on(begin).unwrap();
-    while merging.job.begun_as().is_none() {
+    while merging.handoff().sent == 0 {
         merging = block_on(merging.slice((&from, &to), 1, true, WriteMode::New)).unwrap();
     }
-    assert_eq!(merging.job.begun_as(), Some(WriteMode::New));
     replica.refuse_create_only();
     let mut out = None;
     for _ in 0..1_000 {
         match block_on(merging.slice((&from, &to), 1, true, WriteMode::Replace)) {
-            Ok(next) => {
-                assert_ne!(
-                    next.job.begun_as(),
-                    Some(WriteMode::New),
-                    "sent on create-only"
-                );
-                merging = next;
-            }
+            Ok(next) => merging = next,
             Err(ended) => {
                 out = Some(ended);
                 break;
             }
         }
     }
-    assert!(matches!(out, Some(Outcome::Compacted { .. })), "{out:?}");
+    assert!(
+        matches!(
+            &out,
+            Some(Outcome::Failed(MaintainError::Compact(
+                CompactError::Commit(StoreError::CreateOnlyUnsupported { .. })
+            )))
+        ),
+        "{out:?}"
+    );
+    assert!(listed(&replica, 1).is_empty());
+    let out = block_on(run_compact_as(&job, &from, &to, WriteMode::Replace));
+    assert!(matches!(out, Outcome::Compacted { .. }), "{out:?}");
     assert_eq!(listed(&replica, 1), vec![job.output_key()]);
 }
 

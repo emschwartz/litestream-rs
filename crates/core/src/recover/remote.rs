@@ -4,7 +4,7 @@
 //! With no staged file there is nothing to compare the WAL with. But the replica's newest
 //! level-0 file is the one the staging directory last held: its header names the WAL range it
 //! came from (offset, size, salts) and the commit size, and its pages are what the WAL held
-//! there. [`NewestStagedFile::load_remote`] reads it and runs the same checks a staged file
+//! there. `NewestStagedFile::load_remote_in` reads it and runs the same checks a staged file
 //! gets (the frame before its end, and the chain checksum it records), so `recover` continues
 //! without a snapshot exactly when it would have with the file still staged.
 //!
@@ -27,38 +27,41 @@
 use std::convert::Infallible;
 use std::io::{Read, Seek};
 
-use lsr_ltx::{Event, HEADER_LEN, Header, Txid};
+use lsr_ltx::{Event, HEADER_LEN, Header};
 
 use super::{BootWal, Compare, NEWEST_STAGED_READ, NewestStagedFile, Origin, read_header};
 use crate::fault::Fault;
-use crate::fault::role::{Replica, Role};
+use crate::fault::role::Role;
 use crate::layout::FileKey;
 use crate::ltx_read::{LtxRead, ReadFault};
-use crate::store::ObjectStore;
 
 impl NewestStagedFile {
-    /// Reads the replica's level-0 file for `newest` and checks it against `wal` as
+    /// The replica's level-0 file for `newest`, for tests.
+    ///
+    /// # Errors
+    /// As [`Self::load_remote_in`].
+    #[cfg(test)]
+    pub(crate) async fn load_remote<S: crate::store::ObjectStore, R: Read + Seek>(
+        remote: &S,
+        wal: Option<BootWal<'_, R>>,
+        newest: lsr_ltx::Txid,
+    ) -> Result<Option<Self>, Fault> {
+        let remote = crate::fault::role::Replica(remote);
+        let read = Self::load_remote_in(&remote, wal, FileKey::staged(newest), false).await?;
+        Ok(read.0)
+    }
+
+    /// Reads the replica's level-0 file `key` and checks it against `wal` as
     /// [`NewestStagedFile::load`] checks a staged file. `None` when its header names no WAL
-    /// origin: there is no position to continue from.
+    /// origin: there is no position to continue from. With `keep`, a file that one read held
+    /// whole comes back too, verified, so that a later step of the boot that needs its pages
+    /// does not download it again.
     ///
     /// # Errors
     /// [`Fault::RemoteCorrupt`] when what was read does not decode and verify or its header
     /// names another range than its key; [`Fault::StoreTransient`] when two reads of its header
     /// differ; the replica's fault for a store error, a missing file among them; a failed WAL
     /// read.
-    pub async fn load_remote<S: ObjectStore, R: Read + Seek>(
-        remote: &S,
-        wal: Option<BootWal<'_, R>>,
-        newest: Txid,
-    ) -> Result<Option<Self>, Fault> {
-        let read =
-            Self::load_remote_in(&Replica(remote), wal, FileKey::staged(newest), false).await?;
-        Ok(read.0)
-    }
-
-    /// [`Self::load_remote`] with each store as its role, for the replica's newest uploaded file
-    /// `key`. With `keep`, a file that one read held whole comes back too, verified, so that a
-    /// later step of the boot that needs its pages does not download it again.
     pub(crate) async fn load_remote_in<S: Role, R: Read + Seek>(
         remote: &S,
         wal: Option<BootWal<'_, R>>,

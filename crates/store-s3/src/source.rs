@@ -54,12 +54,6 @@ impl Expiring {
         &self.credentials
     }
 
-    /// When they stop working; `None` for never.
-    #[must_use]
-    pub fn expires(&self) -> Option<Timestamp> {
-        self.expires
-    }
-
     /// Whether they should be fetched again at `now`.
     #[must_use]
     pub fn due(&self, now: Timestamp) -> bool {

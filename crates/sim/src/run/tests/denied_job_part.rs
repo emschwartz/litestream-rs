@@ -13,14 +13,14 @@ use super::*;
 use crate::generate::{DenialCode, HttpFault, HttpShape, PartsOp};
 use crate::remote::Parts;
 
-fn apply(runner: &mut Runner, op: &Op) {
+pub(super) fn apply(runner: &mut Runner, op: &Op) {
     runner
         .apply_judged(op)
         .unwrap_or_else(|violation| panic!("{op:?}: {violation}"));
 }
 
 /// The parts started and not yet landed.
-fn started(runner: &Runner) -> usize {
+pub(super) fn started(runner: &Runner) -> usize {
     let s3 = runner.w.remote_s3.as_ref().expect("the replica on S3");
     s3.landing().expect("sent in parts").started()
 }

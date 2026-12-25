@@ -60,7 +60,7 @@ fn the_default_mode_is_hold_start() {
 /// A released application is never held again under `hold-start`.
 #[test]
 fn the_release_latches() {
-    let stop = Some(Trip::Stopped(StopCause::RemoteCorrupt));
+    let stop = Some(Trip::Stopped(StopCause::OtherWriter));
     let mut app = AppGate::default();
     assert_eq!(
         app.judge(IfReplicationStops::HoldStart, None, false),
@@ -70,7 +70,7 @@ fn the_release_latches() {
     assert!(!app.released());
     assert_eq!(
         app.judge(IfReplicationStops::HoldStart, stop, false),
-        Gate::Held(Trip::Stopped(StopCause::RemoteCorrupt))
+        Gate::Held(Trip::Stopped(StopCause::OtherWriter))
     );
     assert!(!app.released());
     assert_eq!(
@@ -84,25 +84,12 @@ fn the_release_latches() {
     );
 }
 
-/// Every stop cause but the end of a drain is a trip, and a stop wins over the others.
+/// Another writer's stop is a trip and wins over a refusal at boot; the end of a drain is not.
 #[test]
 fn a_stop_trips_and_wins() {
-    let causes = [
-        StopCause::StoreDenied,
-        StopCause::StoreRefused,
-        StopCause::RemoteCorrupt,
-        StopCause::OtherWriter,
-        StopCause::RemoteRegressed,
-        StopCause::WalCorrupt,
-        StopCause::WalTruncated,
-        StopCause::WalUnlinked,
-        StopCause::WalSyncFailed,
-        StopCause::Bug,
-    ];
-    for cause in causes {
-        assert_eq!(trip(Some(cause), true), Some(Trip::Stopped(cause)));
-        assert!(!Trip::Stopped(cause).clears_by_itself());
-    }
+    let cause = StopCause::OtherWriter;
+    assert_eq!(trip(Some(cause), true), Some(Trip::Stopped(cause)));
+    assert!(!Trip::Stopped(cause).clears_by_itself());
     assert_eq!(trip(Some(StopCause::Shutdown), false), None);
     assert_eq!(
         trip(Some(StopCause::Shutdown), true),

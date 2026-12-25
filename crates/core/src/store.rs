@@ -779,7 +779,8 @@ pub trait ObjectStore: Send + Sync {
         len: Option<u64>,
     ) -> impl Future<Output = Result<Self::Upload, StoreError>> + Send;
 
-    /// [`Self::begin_sized_upload`] for an object of unknown length.
+    /// [`Self::begin_sized_upload`] for an object of unknown length, which only tests have.
+    #[cfg(any(test, feature = "testing"))]
     fn begin_upload(
         &self,
         key: &FileKey,

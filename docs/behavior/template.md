@@ -178,7 +178,7 @@ Also in the simulator, end to end over the engine: a hold that keeps the replica
 **G5. Retention keeps a defined set of targets restorable.** Define the *retained set* of a listing at an anchor time as: the latest state; every transaction id from the last transaction of the first retained snapshot upward **that some retained file ends on**; and the restore point pinned while a task is degraded. Statement: after any delete job, or any subset of one, every target in the retained set that planned before still plans. What is *not* retained, by design: individual transactions older than the level-0 retention (5 minutes by default) once a merged file covers them. A restore to such an id refuses with `InsideFile`. So "point in time" inside the retention window means "to the granularity of the merged files that remain".
 Evidence: the planner's self-check runs on every job (`retention` in `core/src/maintain/retain.rs`, "Self-check"), which is the planner checking itself; core `a_rule_that_breaks_the_newest_restore_is_caught_by_the_self_check`, `the_planner_keeps_its_promises_over_any_write_history`. Oracle `RetentionTooEager` checks ages against windows, not restorability, at levels 0 and 9. Oracle `RetentionCutsRestores` judges levels 1 to 8 by what restores read: a file may go only if it ends at or below the last snapshot before the oldest kept one (plant `compacted-file-deleted-early`). The simulator oracle does restore every id after deletes and accepts a refusal only "inside a kept compacted file", which is the closest thing to a judged G5. No test enumerates the retained set and restores each member. Rests on A6. Mark: **D**, by the engine's own planner.
 
-**G6. A restore target is absent, as it was, or complete.** The database is built in `<target>.restore`, fsynced, hard-linked into place, and the directory fsynced. An existing target is replaced only when it is empty or `-force` is given, and only at publish: the restored file is renamed over it once complete and checked, after its journal files are removed and the directory fsynced; a restore that fails leaves it as it was (REST-2, D160). Evidence: cli `an_existing_output_exits_1_and_stays_byte_identical`, `a_gap_target_exits_1_names_the_hole_and_leaves_no_file`, `a_failed_forced_restore_keeps_the_old_database`; local `journal_removals_are_synced_before_the_rename`; local `a_target_created_during_the_restore_is_not_overwritten`, `a_failed_restore_leaves_no_target_and_no_scratch`. Power loss during publish is **untested**. Needs hard links.
+**G6. A restore target is absent, as it was, or complete.** The database is built in `<target>.restore`, fsynced, renamed into place, and the directory fsynced. An existing target is replaced only when it is empty or `-force` is given, and only at publish: the restored file is renamed over it once complete and checked, after its journal files are removed and the directory fsynced; a restore that fails leaves it as it was (REST-2, D160), except that with `-force` one that fails after removing its journal files leaves the old database without them, and says so (REST-7). Evidence: cli `an_existing_output_exits_1_and_stays_byte_identical`, `a_gap_target_exits_1_names_the_hole_and_leaves_no_file`, `a_failed_forced_restore_keeps_the_old_database`; local `journal_removals_are_synced_before_the_rename`; local `a_target_created_during_the_restore_is_not_overwritten`, `a_failed_restore_leaves_no_target_and_no_scratch`. Power loss during publish is **untested**. **Does not hold** when another process creates a database at the target between the last check and the rename, two system calls apart: its file is replaced, and a `-wal` or `-journal` it leaves can then change the restored database when SQLite opens it (REST-23).
 
 ---
 
@@ -365,7 +365,7 @@ What the engine does about a cause is fixed (`DegradedCause::action`, `core/src/
 | `WalUnlinked` | keep trying | Retries | Never by itself: the file is gone. An operator restarts the application and the replicator |
 | `WalSyncFailed` | keep trying | The step that met it stages nothing. The next sync step runs the fsync again and remembers nothing, as Go would (RUN-3, `docs/decisions/D173.md`) | An fsync succeeds |
 | `PageSizeChanged` | keep trying | Retries. Never writes the new page size | The page size returns, or a restart onto a new prefix |
-| `Bug` | keep trying | Drops all engine state and boots again after the wait | The fresh boot succeeds |
+| `Bug` | keep trying | Drops all engine state and boots again after a wait that doubles with each bug (`docs/decisions/D771.md`) | The engine has run for 5 minutes after a boot with no other bug |
 | `Stalled(<fault>)` | keep trying, never a stop | Retries on the fault's own wait. Raised at the 8th failure in a row of a retried fault on one task | The task's next success |
 
 While any task is degraded, retention pins the newest transaction the replica held when the first degradation began, and keeps its whole restore chain (`core/src/actor.rs`, `maintain/retain.rs`).
@@ -466,12 +466,17 @@ Every `SnapshotCause` variant (`core/src/fault.rs`). A snapshot reads every page
 
 Every `StopCause` variant (`core/src/fault.rs`). A stopped engine does no I/O; every later tick returns the same cause (core `stop_is_terminal`). Its replicator ends the read transaction while it holds no writes, so the WAL can restart (FS-1). `/healthz` answers 503 and `lsr_stopped` is set. Nothing but a restart of the replicator clears a stop, and a restart forgets the stop (BOOT-21).
 
-Only two causes stop the engine: `OtherWriter` and `Shutdown`. The other twelve never do (`docs/decisions/D610.md`).
+These two are the whole enum: every other persistent cause keeps the engine trying (`docs/decisions/D610.md`, `docs/decisions/D774.md`), and the table after this one says what to do about each.
 
 | `StopCause` | Stops the engine? | Why continuing is unsafe | What the operator does |
 |---|---|---|---|
 | `OtherWriter` | **Yes** | Two writers on one prefix give one transaction id two contents, and each one's retention can delete the other's files. Continuing would damage a history this engine does not own | Find the other replicator. Stop one. If this database is the right one, run `lsr trust-local <db> --replica <url>` (or remove the other's files) and start again. If the replica is the right one, restore from it with `lsr restore`. A restart alone stops again (BOOT-21, BOOT-22) |
 | `Shutdown` | **Yes** | A drain's deadline passed. The caller asked for an end | Nothing. The next start replicates what was left; the stop reported how much |
+
+Causes that keep trying. None of them stops the engine:
+
+| Cause | Stops the engine? | Why continuing is unsafe | What the operator does |
+|---|---|---|---|
 | `StoreDenied` | No | Not unsafe. Health says so | Fix what the store's words name (the keys, the policy, the host clock, the bucket name, the TLS trust); restart |
 | `StoreRefused` | No | Not unsafe | Read the status in the log; fix the request's cause; restart |
 | `RemoteCorrupt` | No | Building on a corrupt object would make files that depend on it | Remove or replace the object named in the log; restart. A snapshot follows if the chain is broken |

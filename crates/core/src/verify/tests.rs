@@ -702,6 +702,17 @@ fn a_file_that_vanishes_mid_walk_is_a_note() {
     assert_eq!(report.files_read(), 3);
 }
 
+/// An object of no bytes was there to open: both the walk and the dry run count it, as they
+/// count any damaged file.
+#[test]
+fn a_file_of_no_bytes_is_counted_by_both_walks() {
+    let store = MemStore::new();
+    put(&store, 9, 1, 1, &[]);
+    let report = contents(&store);
+    assert_eq!((report.files_read(), report.bytes_read()), (2, 0));
+    assert_eq!(report.worst(), Some(Severity::Unrestorable));
+}
+
 #[test]
 fn names_depth_reads_no_object() {
     let store = Wrapped::new(clean());

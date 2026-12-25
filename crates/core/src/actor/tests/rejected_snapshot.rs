@@ -174,8 +174,7 @@ fn created(info: &FileInfo) -> i64 {
 /// starts from the newest staged file's header, so it stamps its next file no earlier than
 /// the files the engine before it wrote. Its snapshots do not go backwards either: the next
 /// one waits until the clock's snapshot window starts after the newest snapshot's created-at
-/// time, and is stamped then, so retention meets no snapshot pair whose created-at times run
-/// backwards and holds nothing.
+/// time, and is stamped then.
 #[test]
 fn a_clock_stepped_back_across_a_restart_stamps_nothing_earlier() {
     let day: i64 = 86_400_000;
@@ -205,18 +204,6 @@ fn a_clock_stepped_back_across_a_restart_stamps_nothing_earlier() {
     );
     let seen = rig.follow(&mut actor, T0 + day + 1, 300);
     no_stop(&seen);
-    let held_backwards = seen.iter().any(|tick| {
-        matches!(
-            event(tick),
-            Some(Event::Maintained {
-                event: MaintainedEvent::Waiting {
-                    held: Some(RetentionHold::SnapshotCreatedAtBackwards { .. }),
-                },
-                ..
-            })
-        )
-    });
-    assert!(!held_backwards, "{seen:?}");
     let [second] = Rig::files(&rig.remote, Level::SNAPSHOT)[..] else {
         panic!("one snapshot after retention");
     };

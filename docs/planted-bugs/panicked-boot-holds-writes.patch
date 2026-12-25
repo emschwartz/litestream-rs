@@ -1,0 +1,12 @@
+diff --git a/crates/replica/src/thread.rs b/crates/replica/src/thread.rs
+index 98808dfc0..83961c963 100644
+--- a/crates/replica/src/thread.rs
++++ b/crates/replica/src/thread.rs
+@@ -775,7 +775,6 @@ impl Worker {
+         self.emit(&Event::Panicked);
+         // The dropped engine's reports and what was asked of it go to the fresh one.
+         self.actor = self.actor.rebuilt();
+-        self.actor.note_boot_panicked(now);
+         let until = self.schedule_rebuild(DegradedCause::Bug, now);
+         self.end_one_try(now);
+         self.observe(now);

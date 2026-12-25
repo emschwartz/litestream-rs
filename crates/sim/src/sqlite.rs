@@ -132,7 +132,6 @@ impl From<CheckpointMode> for OtherProcessMode {
                 Self::Passive
             }
             CheckpointMode::Truncate => Self::Truncate,
-            CheckpointMode::Full => Self::Full,
         }
     }
 }
@@ -2213,7 +2212,7 @@ impl PageSource for SimPages {
     }
 }
 
-/// Our checkpoint connections: [`Checkpointer`] over the shared state. PASSIVE and FULL
+/// Our checkpoint connections: [`Checkpointer`] over the shared state. PASSIVE
 /// checkpoints run on our read connection; TRUNCATE, the barrier and `bump_seq` on our writer
 /// connection.
 #[derive(Clone, Debug)]

@@ -18,7 +18,7 @@
 //! - `litestream_disk_full{db}`, gauge: 1 while the last sync step failed for a full disk.
 //! - `litestream_checkpoint_count{db,mode}`, `litestream_checkpoint_error_count{db,mode}` and
 //!   `litestream_checkpoint_seconds{db,mode}`, counters: the checkpoints the replicator asked
-//!   SQLite for, `PASSIVE`, `FULL` or `TRUNCATE`, the ones that failed, and their time
+//!   SQLite for, `PASSIVE` or `TRUNCATE`, the ones that failed, and their time
 //!   (`db.go:2808-2820`). Served for every mode from the start; Go creates each at first use.
 //! - `litestream_replica_operation_total{replica_type,operation}`, counter, and
 //!   `litestream_replica_operation_duration_seconds{replica_type,operation}`, histogram,
@@ -279,7 +279,6 @@ fn go_checkpoint_series(out: &mut Out, dbs: &[(String, &Health)]) {
         for (db, health) in dbs {
             for (mode, label) in [
                 (CheckpointMode::Passive, "PASSIVE"),
-                (CheckpointMode::Full, "FULL"),
                 (CheckpointMode::Truncate, "TRUNCATE"),
             ] {
                 let totals = health.counters.work.checkpoints(mode);

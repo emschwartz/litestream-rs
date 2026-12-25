@@ -485,8 +485,8 @@ async fn boot_recover<W: WalSource, P: PageSource, C, L: Role, R: Role>(
         Some(_) | None => (refused, None),
     };
     let recovered = match (resized, refused_through, ahead) {
-        (Some((was, now)), _, _) => Recovered::Stop(StopCause::PageSizeChanged { was, now }),
-        (None, Some(_), _) => Recovered::Stop(StopCause::OtherWriter),
+        (Some((was, now)), _, _) => Recovered::Fail(DegradedCause::PageSizeChanged { was, now }),
+        (None, Some(_), _) => Recovered::Fail(DegradedCause::OtherWriter),
         // The database's counter is the replica's or above it (or says nothing): the snapshot
         // goes above the replica's newest transaction whatever the WAL says.
         (None, None, Some(tip)) => Recovered::Snapshot {
@@ -599,11 +599,6 @@ pub(super) fn boot_course(
     }
 }
 
-/// The boot's recovery proved the staged position: the engine continues from it.
-pub(super) fn boot_continues(position: Position) -> Result<Position, SnapshotCause> {
-    Ok(position)
-}
-
 /// Why a boot's first sync is a snapshot.
 ///
 /// Staged files that diverged from the replica's newest file are a snapshot
@@ -636,7 +631,7 @@ pub(super) const fn step_of(recovered: Recovered) -> Result<Step, Stepped> {
         Recovered::Continue(position) => Ok(Step::Incremental(position)),
         Recovered::WalRestarted(position) => Ok(Step::NewGeneration(position)),
         Recovered::Snapshot { cause, .. } => Err(Stepped::Resnapshot(cause)),
-        Recovered::Stop(cause) => Err(Stepped::Stop(cause)),
+        Recovered::Fail(cause) => Err(Stepped::Fail(cause)),
     }
 }
 
@@ -662,7 +657,7 @@ impl Actor {
             BootStep::Vouch(record) => self.want_takeover(self.boot_task(), record, now),
             BootStep::Refused(through) => {
                 self.kept.refused_through = Some(through);
-                self.verdict(self.boot_task(), StopCause::OtherWriter, now)
+                self.verdict(self.boot_task(), DegradedCause::OtherWriter, now)
             }
         }
     }
@@ -797,9 +792,9 @@ impl Actor {
             return tick;
         }
         let from = match recovered {
-            Recovered::Continue(at) | Recovered::WalRestarted(at) => boot_continues(at),
+            Recovered::Continue(at) | Recovered::WalRestarted(at) => Ok(at),
             Recovered::Snapshot { cause, .. } => Err(cause),
-            Recovered::Stop(cause) => {
+            Recovered::Fail(cause) => {
                 self.kept.refused_through = refused_through;
                 return self.verdict(task, cause, now);
             }
@@ -828,6 +823,7 @@ impl Actor {
             self.engine.maintain.remembered.begin_first_start();
         }
         self.kept.tasks.get_mut(task).succeed();
+        self.kept.tasks.booted(now);
         self.ran(Event::Booted { cause }, now)
     }
 }

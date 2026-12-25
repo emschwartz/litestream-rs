@@ -417,7 +417,7 @@ impl Rig {
             &self.store,
             &CheckpointConfig::default(),
             None,
-            &crate::env::FakeClock::new(ts(5000)),
+            &mut || ts(5000),
         ))
     }
 
@@ -1149,7 +1149,7 @@ fn run_on(
         &rig.store,
         policy,
         None,
-        &crate::env::FakeClock::new(ts(5000)),
+        &mut || ts(5000),
     ))
 }
 
@@ -1188,10 +1188,7 @@ fn a_backlog_past_the_bound_is_copied_with_no_barrier_held() {
         );
         let (passive, expected) = match mode {
             CheckpointMode::Passive => (CheckpointMode::Passive, CheckpointOutcome::Restarted),
-            CheckpointMode::Truncate
-            | CheckpointMode::Full
-            | CheckpointMode::Backlog
-            | CheckpointMode::PassiveWaiting => {
+            CheckpointMode::Truncate | CheckpointMode::Backlog | CheckpointMode::PassiveWaiting => {
                 (CheckpointMode::PassiveWaiting, CheckpointOutcome::Truncated)
             }
         };

@@ -2,14 +2,14 @@ diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
 index be5cddf30..2ada883b0 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -2746,10 +2746,7 @@ impl Runner {
+@@ -2774,10 +2774,7 @@ impl Runner {
                  && (remembered
                      || matches!(self.page_sizes(), Ok(PageSizes::One(size)) if size == was));
          }
 -        // An object a size mismatch left short and a delete could not remove
 -        // is real damage in the replica, as a corrupted publish is.
          self.allow_stop
--            || (cause == StopCause::RemoteCorrupt && self.remote_damage_stands())
-             || (cause == StopCause::OtherWriter && self.late_stop_excused)
+-            || (cause == DegradedCause::RemoteCorrupt && self.remote_damage_stands())
+             || (cause == DegradedCause::OtherWriter && self.late_stop_excused)
              || self
                  .expected
