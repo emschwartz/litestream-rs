@@ -27,10 +27,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lsr_core::conformance::block_on;
 use lsr_core::{
     Entropy, FileInfo, FileKey, Level, Listing, MemStore, ObjectStore, Opened, PageLimit, ReadLen,
-    StoreError, Upload, WriteMode,
+    StoreError, StoreOp, Upload, WriteMode, parse_file_name,
 };
 use lsr_ltx::{Timestamp, TxidRange};
-use lsr_store_fs::{FsStore, FsUpload};
+use lsr_store_fs::{Fs, FsStore, FsUpload};
 
 use crate::crash_law::CrashLaw;
 use crate::memfs::{MemFs, PowerLoss};
@@ -122,6 +122,34 @@ impl StagingRaw {
             Self::Mem(store) => volatile.power_loss(store, entropy).await,
             Self::Fs(fs) => Ok(fs.power_loss(volatile)),
         }
+    }
+
+    /// The keys at `level`, ascending. Of the directory store only the names are read: a listing
+    /// also stats every file, and the judges ask this several times a tick, over thousands of files
+    /// in a long run.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn keys(&self, level: Level) -> Result<Vec<FileKey>, StoreError> {
+        let store = match self {
+            Self::Mem(store) => {
+                let listing = block_on(crate::store::list_whole(store, level))?;
+                return Ok(listing.files.into_iter().map(|info| info.key).collect());
+            }
+            Self::Fs(fs) => &fs.store,
+        };
+        let entries = match store.fs().read_dir(&store.level_dir(level)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(StoreError::from_io(StoreOp::List, None, &err)),
+        };
+        let mut keys: Vec<FileKey> = entries
+            .iter()
+            .filter_map(|entry| parse_file_name(entry.name().to_str()?).ok())
+            .map(|range| FileKey::new(level, range))
+            .collect();
+        keys.sort_unstable();
+        Ok(keys)
     }
 
     /// The contract breaks and power losses since the last call, emptied; nothing with
