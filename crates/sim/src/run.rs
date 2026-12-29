@@ -2063,21 +2063,19 @@ impl Runner {
         }
     }
 
-    /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), as
-    /// many ticks as a drain may take at most. With a `pace`, what is staged must reach the
-    /// replica within its bound. As in [`Self::drain`], a tick that sends a slice past the
-    /// furthest byte of the file in flight moves the backlog on and does not count against the
-    /// tick cap (docs/decisions/D284.md): a backlog that a long outage left (tens of megabytes
-    /// of WAL, a thousand files) takes more slices than the tick cap and is no stuck engine.
-    /// Such slices have a cap of their own ([`Self::work_cap`]).
+    /// Ticks until a tick's event is `until`'s ([`Op::Settle`], [`Op::UntilPublished`]), within
+    /// the caps the backlog gives ([`idle::TickCap`], docs/decisions/D786.md). With a
+    /// `pace`, what is staged must reach the replica within its bound. As in [`Self::drain`], a
+    /// tick that sends a slice past the furthest byte of the file in flight moves the backlog on
+    /// and is counted apart (docs/decisions/D284.md).
     fn settle(
         &mut self,
         until: fn(&Self, &Event) -> bool,
         mut pace: Option<tail::Pace>,
     ) -> Result<(), Violation> {
-        let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
-        let slice_cap = self.work_cap()?;
-        while ticks < DRAIN_TICKS {
+        let mut cap = idle::TickCap::new(self.work_ticks()?, DRAIN_TICKS);
+        loop {
+            cap.ask()?;
             let spins = self.report.spins;
             let faults0 = self.faults_fired();
             let damaged = self.staged_damage_stands();
@@ -2087,16 +2085,7 @@ impl Runner {
             let stepped = self.step(None);
             self.pacing = false;
             let (step, stats) = stepped?;
-            match stats.event {
-                Some(Event::Sending { bytes }) if bytes > reached => {
-                    (slices, reached) = (slices.saturating_add(1), bytes);
-                    within(Bound::DrainSlices, slices, slice_cap)?;
-                }
-                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
-                    (ticks, reached) = (ticks.saturating_add(1), 0);
-                }
-                _ => ticks = ticks.saturating_add(1),
-            }
+            cap.count(stats.event.as_ref());
             if let Some((timed, tick)) = pace.take().zip(tick) {
                 // A boot that finds staging's newest file unlike the WAL reads it again on its
                 // next attempt before it snapshots (docs/decisions/D168.md), after the sync
@@ -2146,11 +2135,6 @@ impl Runner {
                 return Ok(());
             }
         }
-        within(
-            Bound::DrainTicks,
-            u64::from(DRAIN_TICKS).saturating_add(1),
-            u64::from(DRAIN_TICKS),
-        )
     }
 
     /// A task degraded by a persistent fault the run does not expect is a
@@ -2435,20 +2419,15 @@ impl Runner {
         // (docs/decisions/D284.md). Such slices have their own cap, set by what is staged. A
         // slice that sends bytes again (a retry from the start, or a tick that sent nothing)
         // counts as a tick, so an upload that never finishes still fails the run.
-        let (mut ticks, mut slices, mut reached) = (0_u32, 0_u64, 0_u64);
+        let mut slices = 0_u64;
         let mut slice_cap = self.drain_slices()?;
-        while ticks < DRAIN_TICKS {
+        let mut cap = self.drain_cap()?;
+        loop {
+            cap.ask()?;
             let (step, stats) = self.step(None)?;
-            match stats.event {
-                Some(Event::Sending { bytes }) if bytes > reached => {
-                    (slices, reached) = (slices.saturating_add(1), bytes);
-                    within(Bound::DrainSlices, slices, slice_cap)?;
-                }
-                // Only a finished file starts the next; a listing is no progress through one.
-                Some(Event::Uploaded(lsr_core::Did::Put(_) | lsr_core::Did::AlreadyPut(_))) => {
-                    (ticks, reached) = (ticks.saturating_add(1), 0);
-                }
-                _ => ticks = ticks.saturating_add(1),
+            if cap.count(stats.event.as_ref()) {
+                slices = slices.saturating_add(1);
+                within(Bound::DrainSlices, slices, slice_cap)?;
             }
             match step {
                 Step::Drained(txid) => {
@@ -2485,7 +2464,8 @@ impl Runner {
                     let pace = self.backlog_pace();
                     self.settle(Self::drainable, pace)?;
                     // The new engine sends the backlog that is staged now from its start.
-                    (slices, slice_cap, reached) = (0, self.drain_slices()?, 0);
+                    (slices, slice_cap) = (0, self.drain_slices()?);
+                    cap.send_again();
                     owed = self.staged_past_damaged_tip();
                     if !owed.is_empty() {
                         self.report.reach.bump("drain.damaged_tip");
@@ -2520,11 +2500,6 @@ impl Runner {
                 Step::Ran => {}
             }
         }
-        within(
-            Bound::DrainTicks,
-            u64::from(DRAIN_TICKS).saturating_add(1),
-            u64::from(DRAIN_TICKS),
-        )
     }
 
     /// The operator stops the engine with `grace_ms` to drain in; a fresh one boots later, even
@@ -2534,8 +2509,12 @@ impl Runner {
         let grace = Duration::from_millis(grace_ms);
         self.actor
             .begin_shutdown(self.timers_now().saturating_add(grace));
-        for _ in 0..DRAIN_TICKS {
-            match self.step(None)?.0 {
+        let mut cap = self.drain_cap()?;
+        loop {
+            cap.ask()?;
+            let (step, stats) = self.step(None)?;
+            cap.count(stats.event.as_ref());
+            match step {
                 Step::Drained(txid) => {
                     self.drained(txid)?;
                     self.judge_drained()?;
@@ -2557,11 +2536,6 @@ impl Runner {
                 Step::Crashed | Step::Ran => {}
             }
         }
-        within(
-            Bound::DrainTicks,
-            u64::from(DRAIN_TICKS).saturating_add(1),
-            u64::from(DRAIN_TICKS),
-        )
     }
 
     /// A drain that says it finished names a transaction that covers every
@@ -2748,7 +2722,8 @@ impl Runner {
 
     /// The page sizes of every file staged or published: a replica prefix
     /// holds one, so a change the replica did not follow stops the engine
-    /// before it stages anything. The exception is [`Self::late_first_file`].
+    /// before it stages anything. The exceptions are [`Self::late_first_file`] and
+    /// [`Self::late_under_newer`].
     fn page_sizes(&self) -> Result<PageSizes, Violation> {
         let sizes = self.w.page_sizes(self.put_back).map_err(bug_fault)?;
         let Some((_, first)) = sizes.first() else {
@@ -2758,6 +2733,9 @@ impl Runner {
             if self.late_first_file(&sizes) {
                 return Ok(PageSizes::LateFirstFile);
             }
+            if self.late_under_newer(&sizes)? {
+                return Ok(PageSizes::LateUnderNewer);
+            }
             return Err(bug_fault(format!(
                 "{key} has page size {other:?} where the replica has {first:?}"
             )));
@@ -2765,12 +2743,13 @@ impl Runner {
         Ok(PageSizes::One(*first))
     }
 
-    /// Fails the run over files of two page sizes, and counts the one case allowed. Every caller
+    /// Fails the run over files of two page sizes, and counts the two cases allowed. Every caller
     /// has judged the restores first.
     fn judge_page_sizes(&mut self) -> Result<(), Violation> {
         match self.page_sizes()? {
             PageSizes::NoFile | PageSizes::One(_) => {}
             PageSizes::LateFirstFile => self.report.reach.bump("check.late_put.first_file"),
+            PageSizes::LateUnderNewer => self.report.reach.bump("check.late_put.under_newer"),
         }
         Ok(())
     }
@@ -4593,6 +4572,9 @@ enum PageSizes {
     /// The replica's only file has another than the staged ones, and is one the engine could not
     /// know of when it staged them ([`Runner::late_first_file`]).
     LateFirstFile,
+    /// The replica's first file holds its older content, at another size than every file built on
+    /// the newer one ([`Runner::late_under_newer`]).
+    LateUnderNewer,
 }
 
 /// A level whose merge the store's record showed failing over a damaged input in this process

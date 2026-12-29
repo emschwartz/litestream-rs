@@ -5,6 +5,7 @@
 //! its own name, and `run::tests::wal_seam` in the crate holds what each restore gives.
 
 use lsr_core::StoreOp;
+use lsr_ltx::PageSize;
 use lsr_sim::generate::{EnvFault, HttpFault, HttpShape, Target};
 use lsr_sim::ladder::Ladder;
 use lsr_sim::run::{RunReport, run_ops};
@@ -235,5 +236,64 @@ fn where_the_next_file_starts_a_wal_the_wrong_restore_is_counted_under_its_own_n
         let (refused, unseen) = counted(&report);
         assert!(unseen.iter().all(|n| *n > 0), "seed {seed}: {unseen:?}");
         assert_eq!(refused, [0, 0], "seed {seed}");
+    }
+}
+
+/// The first process's put of file 1 is held over an empty replica, its staging directory is lost
+/// and the database gets another page size, so the next process publishes its own 1, and files on it,
+/// at the new size. Then the old put lands.
+fn over_a_first_file_at_another_page_size(seed: u64, no_create_only: bool) -> RunReport {
+    // Without create-only writes the store refuses the first put, which asks for one; the next is
+    // held.
+    let mut ops = if no_create_only {
+        vec![Op::Tick, commit(), Op::Tick, Op::Tick]
+    } else {
+        vec![Op::Tick, commit()]
+    };
+    ops.extend([
+        Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+        Op::Tick,
+        Op::Tick,
+        Op::EnvFault(EnvFault::WipeStaging),
+        Op::Vacuum {
+            page_size: PageSize::new(1024),
+        },
+    ]);
+    for _ in 0..3 {
+        ops.extend([commit(), Op::UntilPublished]);
+    }
+    ops.extend([Op::LandLate(0), Op::Restore]);
+    let opts = Opts {
+        remote_s3: true,
+        no_create_only,
+        allow_stop: true,
+        ..Opts::default()
+    };
+    let report = run(seed, &ops, &opts);
+    assert_eq!(report.reach.get("http_fault.landed_late"), 1);
+    report
+}
+
+/// The files past the old one have another page size, so every restore past it is refused, and each
+/// refusal is right: with the newer file put back the restore gives a commit
+/// (docs/decisions/D787.md).
+#[test]
+fn a_first_file_at_another_page_size_refuses_the_restores_past_it() {
+    for seed in [1, 2] {
+        let report = over_a_first_file_at_another_page_size(seed, true);
+        let (refused, unseen) = counted(&report);
+        assert!(refused.iter().all(|n| *n > 0), "seed {seed}: {refused:?}");
+        assert_eq!(unseen, [0, 0], "seed {seed}");
+        assert!(report.reach.get("check.late_put.under_newer") > 0);
+    }
+}
+
+/// With create-only writes the store refuses that put while the new file stands.
+#[test]
+fn a_first_file_at_another_page_size_is_never_replaced_with_create_only_writes() {
+    for seed in [1, 2] {
+        let report = over_a_first_file_at_another_page_size(seed, false);
+        assert_eq!(counted(&report), ([0, 0], [0, 0]));
+        assert_eq!(report.reach.get("check.late_put.under_newer"), 0);
     }
 }

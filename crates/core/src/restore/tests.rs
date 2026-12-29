@@ -528,7 +528,8 @@ fn a_page_size_change_mid_chain_is_rejected_before_any_of_its_pages() {
     assert_eq!(at, key(0, 2, 2));
     assert!(matches!(
         fault,
-        FileFault::PageSizeChanged { expected, found } if expected == size(512) && found == size(1024)
+        FileFault::PageSizeChanged { previous, expected, found }
+            if previous == key(9, 1, 1) && expected == size(512) && found == size(1024)
     ));
     // The snapshot's one page was written; none of the second file's.
     assert_eq!(sink.calls(SinkOp::WritePage), 1);
