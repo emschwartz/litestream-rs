@@ -39,41 +39,31 @@
 //! # Holes
 //!
 //! The rule every compaction keeps: its inputs are the strictly contiguous run that starts
-//! at the first source file above the destination's newest file, and that file starts at the
-//! transaction after the destination's newest. A level therefore never gains a file that
-//! does not follow its newest one. Go needs this of a replica it is handed: its compaction
-//! reads every source file from the transaction after its destination's newest and refuses
-//! the whole set when one does not start where the one before ended (`non-contiguous
-//! transaction ids in input files`, ltx `compactor.go`), at every tick, for as long as the
-//! files on both sides of the hole are there (`docs/decisions/D228.md`). Go from upstream
-//! 27b5e33da on (v0.5.20 and later) goes past a hole above level 0 and warns. Go does not compare
-//! its first input with the destination, so a hole right above the destination's newest file
-//! it copies one level up without a word.
+//! at the first source file above the destination's newest file. While no file is missing,
+//! that file starts at the transaction after the destination's newest, so a level never gains
+//! a hole of this engine's making. The actor checks that once more before a short pass's
+//! compaction is written ([`crate::BugSite::CompactionLeavesAHole`]).
 //!
 //! Where the sources do not follow (a file removed from outside, or a hole an earlier
 //! version left):
 //!
 //! - A pass that lists only tails ([`View::Tail`]) plans nothing for that level and asks for
-//!   a whole listing ([`Step::Whole`]): a tail cannot tell a lost range from one a lower
-//!   level still holds.
-//! - A whole listing closes the first hole in any level's sources above the next level's
-//!   newest file before any other job and whatever the windows (`plan_fill`): one
-//!   compaction, into the hole's level, of the files the level below holds inside the hole.
-//!   When that level lacks the range too, its own hole is closed first. Each fill is followed
-//!   by another whole listing, so holes close one after the other, lowest level first.
-//!   A fill that fails waits out the backoff of the level it writes, and the level above the
-//!   hole waits with it (a tail that does not follow asks for no whole listing meanwhile):
-//!   a hole a lower level can close is never planned past. Nor is it closed or passed while
-//!   a level the fill could read or write holds a rejected output, whose delete goes first.
-//! - A range no lower level holds in files that line up is lost. The run ends at it and the
-//!   next job starts after it, so the hole is the same hole one level up and no file claims
-//!   transactions nothing holds (Go does the same when the hole is right above its
-//!   destination's newest file, and is stuck when it is further up).
+//!   a whole listing ([`Step::Whole`]).
+//! - A whole listing plans past the hole. The run ends at it and the next job starts after it,
+//!   so the hole is the same hole one level up and no file claims transactions its inputs do
+//!   not hold. Nothing is written into a hole, whether or not a lower level still holds its
+//!   range (`docs/decisions/D781.md`).
 //!
-//! Holes in the top compaction level, and holes below the next level's newest file, are
-//! left: no compaction reads them again, Go's included, and restores and retention read all
-//! levels together. The actor checks the rule once more before a short pass's compaction is
-//! written ([`crate::BugSite::CompactionLeavesAHole`]).
+//! Restores and retention read all levels together, so a range some level still holds costs
+//! them nothing: `retain` deletes a level-0 file only when a file above covers it or a
+//! snapshot's floor passes it. Go differs in two ways. Its compaction through v0.5.19 refuses
+//! to read across a hole (`non-contiguous transaction ids in input files`, ltx
+//! `compactor.go`), at every tick while the files on both sides are there
+//! (`docs/decisions/D228.md`); from upstream 27b5e33da on (v0.5.20 and later) it goes past a
+//! hole above level 0 and warns. And its level-0 retention does not ask what covers a file, so
+//! it deletes the level-0 files in a level-1 hole. Go compares its first input with the
+//! destination only for level 0 (v0.5.20 and later), so a hole right above the newest file of
+//! level 2 or higher it copies one level up without a word.
 //!
 //! Deletes come last: when no compaction or snapshot is ready, `retain` plans
 //! one delete job against a listing that already holds the newest coverage, or
@@ -98,9 +88,7 @@ mod retain;
 mod short;
 mod state;
 
-use std::cmp::Ordering;
-
-use lsr_ltx::{TRAILER_LEN, Timestamp, Txid, TxidRange};
+use lsr_ltx::{TRAILER_LEN, Timestamp, Txid};
 use thiserror::Error;
 
 use crate::compact::{CompactError, Compacted, Compacting, CompactionInputs, MAX_INPUTS};
@@ -479,8 +467,7 @@ enum Step {
     Wait(Timestamp),
     Idle,
     /// The level's window is open and its sources do not follow its newest file. Only a
-    /// [`View::Tail`] says this: it cannot tell a lost range from a hole a lower level can
-    /// still fill, so the pass decides on a whole listing instead.
+    /// [`View::Tail`] says this: the pass decides on a whole listing instead.
     Whole,
 }
 
@@ -565,18 +552,10 @@ fn decide(
     if let Some(job) = first.and_then(|step| absorb(step, &mut until)) {
         return Decided::job(job, gate);
     }
-    let levels = Level::COMPACTION
+    for level in Level::COMPACTION
         .iter()
-        .take(usize::from(config.top().get()));
-    // A hole is closed before any other job, at whatever level it is: the next passes see
-    // only tails, where a hole that is not right above a level's newest file does not show.
-    for level in levels.clone() {
-        let fill = plan_fill(inventory, now, *level, state);
-        if let Some(job) = fill.and_then(|step| absorb(step, &mut until)) {
-            return Decided::job(job, gate);
-        }
-    }
-    for level in levels {
+        .take(usize::from(config.top().get()))
+    {
         let step = plan_level(inventory, now, config, *level, state, View::Whole);
         if let Some(job) = absorb(step, &mut until) {
             return Decided::job(job, gate);
@@ -698,12 +677,6 @@ fn plan_level(
     let Some(first) = above.peek().copied() else {
         return Step::Idle;
     };
-    // A hole a fill can close is never planned past: the fill, or the wait for its level.
-    if view == View::Whole
-        && let Some(step) = plan_fill(inventory, now, dst, state)
-    {
-        return step;
-    }
     let (start, next) = state.window(now, interval);
     // This engine's own compaction closed the window, whatever time its output carries.
     if state.drained_since(dst, start) {
@@ -719,14 +692,7 @@ fn plan_level(
     let follows =
         dst_last.is_none_or(|last| last.key.range().max().next() == Some(first.key.range().min()));
     if !follows && view == View::Tail {
-        // One whole listing for each attempt: while a level a fill would write waits out a
-        // failure, another listing would find the same wait.
-        let retry = Level::ALL
-            .iter()
-            .filter(|level| **level <= src_level)
-            .filter_map(|level| state.backing_off_until(*level, now))
-            .min();
-        return retry.map_or(Step::Whole, Step::Wait);
+        return Step::Whole;
     }
     let run = contiguous_run(above);
     match CompactionInputs::new(run)
@@ -736,88 +702,6 @@ fn plan_level(
         Some(job) => Step::Run(Job::Compact(job)),
         // Unreachable for a run built above; a property test pins it.
         None => Step::Idle,
-    }
-}
-
-/// The step that closes the first hole in `dst`'s sources above its newest file, whatever
-/// `dst`'s window: Go's compaction refuses to read across one, at every tick, for as long as
-/// it is there (see "Holes"). `None` when there is no hole, or none a lower level can close.
-fn plan_fill(
-    inventory: &Inventory,
-    now: Timestamp,
-    dst: Level,
-    state: &MaintainState,
-) -> Option<Step> {
-    let src_level = Level::new(dst.get().checked_sub(1)?)?;
-    let dst_max = inventory
-        .level(dst)
-        .last()
-        .map(|info| info.key.range().max());
-    // Every source counts, not only those that start above the destination's newest: one that
-    // starts at or below it and ends above holds the transactions between, and a fill would
-    // be written under it.
-    let hole = first_hole(dst_max, inventory.level(src_level).iter())?;
-    let job = fill(inventory, src_level, hole)?;
-    // The fill may start at a lower level than the hole's: it waits out the level it writes.
-    Some(match state.backing_off_until(job.level(), now) {
-        Some(retry) => Step::Wait(retry),
-        None => Step::Run(Job::Compact(job)),
-    })
-}
-
-/// The first transactions above `after` (the destination's newest) that `files` (the source
-/// level, ascending) do not hold: before the first file or between two neighbours. A
-/// destination with no file has no hole before the first source. Files that overlap leave none.
-fn first_hole<'a>(
-    after: Option<Txid>,
-    files: impl Iterator<Item = &'a FileInfo>,
-) -> Option<TxidRange> {
-    let mut held = after;
-    for info in files {
-        let range = info.key.range();
-        if let Some(next) = held.and_then(Txid::next)
-            && range.min() > next
-        {
-            return TxidRange::new(next, range.min().prev()?);
-        }
-        held = held.max(Some(range.max()));
-    }
-    None
-}
-
-/// The compaction that closes `hole` at `level`, or its first part, from the files the level
-/// below still holds: the contiguous run that starts at the hole's first transaction and ends
-/// inside it. When the level below lacks that transaction too, its own hole is closed first
-/// (from the level below it, and so on down), and a later pass closes this one from the
-/// result. `None` when no level holds a file that starts there (the range is lost, or files
-/// that do not line up hold it).
-fn fill(inventory: &Inventory, level: Level, hole: TxidRange) -> Option<CompactJob> {
-    let (mut level, mut hole) = (level, hole);
-    loop {
-        let below = Level::new(level.get().checked_sub(1)?)?;
-        let mut from = inventory
-            .level(below)
-            .iter()
-            .skip_while(|info| info.key.range().max() < hole.min())
-            .peekable();
-        let start = from.peek().map(|info| info.key.range().min());
-        match start.map(|start| start.cmp(&hole.min())) {
-            Some(Ordering::Equal) => {
-                let inside = from.take_while(|info| info.key.range().max() <= hole.max());
-                let inputs = CompactionInputs::new(contiguous_run(inside)).ok()?;
-                return CompactJob::new(inputs, level).ok();
-            }
-            // The level below holds the hole's first transaction in a file that starts
-            // before it.
-            Some(Ordering::Less) => return None,
-            // The level below lacks it too: its own hole, up to its next file, goes first.
-            Some(Ordering::Greater) | None => {}
-        }
-        let end = start
-            .and_then(Txid::prev)
-            .map_or(hole.max(), |before| before.min(hole.max()));
-        hole = TxidRange::new(hole.min(), end)?;
-        level = below;
     }
 }
 

@@ -1,11 +1,11 @@
 diff --git a/crates/core/src/actor.rs b/crates/core/src/actor.rs
-index af5170dc9..6a4a02178 100644
+index b51f00111..54d56b62e 100644
 --- a/crates/core/src/actor.rs
 +++ b/crates/core/src/actor.rs
-@@ -3147,7 +3147,7 @@ impl Actor {
+@@ -1481,7 +1481,7 @@ impl Actor {
+ 
      fn prune_ready(&self, now: Timestamp) -> Option<Txid> {
-         // A merge part-way may read staged copies at or below the bound (a hole's repair):
-         // they stay until it ends.
+         // A merge part-way may read staged copies at or below the bound: they stay until it ends.
 -        let reads_staging = self.engine.slicing().is_some_and(Sliced::reads_staging);
 +        let reads_staging = false;
          self.prune_bound()

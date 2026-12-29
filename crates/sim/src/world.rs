@@ -1205,28 +1205,12 @@ impl World {
     }
 
     /// The files of `level` the planner's next compaction into the level above reads: the
-    /// first contiguous run of [`Self::remote_merge_inputs`], at most `MAX_INPUTS`, and none
-    /// while the level above has a hole before them (a fill closes that first, and a later
-    /// window takes the rest).
+    /// first contiguous run of [`Self::remote_merge_inputs`], at most `MAX_INPUTS`, whether or
+    /// not it starts right after the level above ends.
     #[must_use]
     pub fn remote_next_run(&self, level: lsr_core::Level) -> Vec<lsr_core::FileKey> {
-        let inputs = self.remote_merge_inputs(level);
-        let newest = lsr_core::Level::new(level.get().saturating_add(1))
-            .and_then(|above| block_on(crate::store::list_whole(&self.remote_raw, above)).ok())
-            .and_then(|listing| {
-                listing
-                    .files
-                    .iter()
-                    .map(|file| file.key.range().max())
-                    .max()
-            });
-        if let (Some(newest), Some(first)) = (newest, inputs.first())
-            && newest.next() != Some(first.range().min())
-        {
-            return Vec::new();
-        }
         let mut run: Vec<lsr_core::FileKey> = Vec::new();
-        for key in inputs {
+        for key in self.remote_merge_inputs(level) {
             let joins = run
                 .last()
                 .is_none_or(|prev| prev.range().max().next() == Some(key.range().min()));

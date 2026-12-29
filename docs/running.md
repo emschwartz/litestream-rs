@@ -143,7 +143,7 @@ Logs go to standard output, as Go's do, in Go's `slog` text format, `time=... le
 | `replica position recovered; snapshot required` with `cause=` | A snapshot follows. `FirstSync` is a new replica; other causes say what broke continuity |
 | `retrying` with `error=` and `retry_at=` | A fault that is being retried, for example `StoreTransient` while the store is unreachable |
 | `replication degraded` with `task=` and `cause=` | A failure that persists. That task waits and retries. When the bucket itself is refused, `error=` says why and what to do |
-| `maintenance could not merge a replica file; it does not follow the file before it` with `key=` and `why=` | A late upload put an old file back. Uploads go on, but merges and some restores are refused. The next level-9 snapshot makes the latest restore work again. If merges are still refused after that snapshot, restart `lsr`. If they are refused after another snapshot too, delete the two files the line names from the bucket and restart `lsr`. See [limitations.md](limitations.md) |
+| `maintenance could not merge a replica file; it does not follow the file before it` with `key=` and `why=` | A late upload put an old file back. Uploads go on, but merges and some restores are refused. The next level-9 snapshot makes the latest restore work again. If merges are still refused after that snapshot, delete the two files the line names from the bucket, and merges go on. A restart does not help. See [limitations.md](limitations.md) |
 | `writes blocked` with `held_by=refused_at_start` | The store refused a request the start needs (credentials, or a permission such as listing the bucket). Writes stay held until it accepts |
 | `replicate refused: the replica holds transactions up to ...`, then `replication stopped` with `cause=OtherWriter` | The bucket holds files this database cannot account for. See "When it stops" |
 | `database drained` with `txid=` | At shutdown, everything committed reached the replica |
@@ -203,6 +203,8 @@ Go back only with the application stopped across the swap: stop the application,
 The reason is that, with the application running, Go can lose commits and report nothing. When the application restarts the WAL while no replicator runs (a checkpoint that completes, then a write, which SQLite's automatic checkpoint does on its own), Go continues from the start of the new WAL without a snapshot. The changes it had not copied from the old WAL never reach the replica. A restore, by Go or by `lsr`, then returns a database with later rows present and earlier ones missing, exits 0, and passes `integrity_check`.
 
 This is a defect in Go, reported as [upstream#1540](https://github.com/benbjohnson/litestream/issues/1540) and still open on 2026-12-03, with two proposed fixes not merged. We reproduced it on v0.5.18, v0.5.19 and upstream main at 0f67d7c ([#542](https://github.com/emschwartz/litestream-rs/issues/542)). It is not limited to the swap: Go started after `lsr` was killed, or after a stop of its own during which the application wrote, resumes the same way. `lsr` takes a snapshot in that case.
+
+If anything other than `lsr` or Go ever deleted objects under the replica prefix, then after stopping `lsr` and before starting Go, run `lsr replicate -once -force-snapshot`; go on only if it exits 0. Go can delete the last copy of a range that is missing from level 1, and the snapshot keeps the latest state restorable ([limitations.md](limitations.md)).
 
 ### When the application runs under Go's -exec
 
