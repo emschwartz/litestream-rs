@@ -2748,7 +2748,8 @@ impl Runner {
 
     /// The page sizes of every file staged or published: a replica prefix
     /// holds one, so a change the replica did not follow stops the engine
-    /// before it stages anything. The exception is [`Self::late_first_file`].
+    /// before it stages anything. The exceptions are [`Self::late_first_file`] and
+    /// [`Self::late_under_newer`].
     fn page_sizes(&self) -> Result<PageSizes, Violation> {
         let sizes = self.w.page_sizes(self.put_back).map_err(bug_fault)?;
         let Some((_, first)) = sizes.first() else {
@@ -2758,6 +2759,9 @@ impl Runner {
             if self.late_first_file(&sizes) {
                 return Ok(PageSizes::LateFirstFile);
             }
+            if self.late_under_newer(&sizes)? {
+                return Ok(PageSizes::LateUnderNewer);
+            }
             return Err(bug_fault(format!(
                 "{key} has page size {other:?} where the replica has {first:?}"
             )));
@@ -2765,12 +2769,13 @@ impl Runner {
         Ok(PageSizes::One(*first))
     }
 
-    /// Fails the run over files of two page sizes, and counts the one case allowed. Every caller
+    /// Fails the run over files of two page sizes, and counts the two cases allowed. Every caller
     /// has judged the restores first.
     fn judge_page_sizes(&mut self) -> Result<(), Violation> {
         match self.page_sizes()? {
             PageSizes::NoFile | PageSizes::One(_) => {}
             PageSizes::LateFirstFile => self.report.reach.bump("check.late_put.first_file"),
+            PageSizes::LateUnderNewer => self.report.reach.bump("check.late_put.under_newer"),
         }
         Ok(())
     }
@@ -4593,6 +4598,9 @@ enum PageSizes {
     /// The replica's only file has another than the staged ones, and is one the engine could not
     /// know of when it staged them ([`Runner::late_first_file`]).
     LateFirstFile,
+    /// The replica's first file holds its older content, at another size than every file built on
+    /// the newer one ([`Runner::late_under_newer`]).
+    LateUnderNewer,
 }
 
 /// A level whose merge the store's record showed failing over a damaged input in this process
