@@ -235,6 +235,10 @@ fn a_late_put_over_a_published_file_is_not_excused() {
     assert!(r.w.staged_digest(&level_zero(1)).is_some());
     assert_eq!(r.late_unseen.len(), 1);
     assert!(r.judge_page_sizes().is_err());
+    // Nor once a file past it is there: an engine that met the old file alone had to stop, and one
+    // that published at another size over it is wrong (docs/decisions/D787.md).
+    put(&r.w.remote_raw, level_zero(2), &published);
+    assert!(r.judge_page_sizes().is_err());
 }
 
 /// Without a boot that reported staging lost after the put was sent, its landing excuses nothing.
@@ -272,4 +276,66 @@ fn a_landing_between_two_processes_excuses_only_the_copy_left() {
         r.judge_page_sizes().unwrap();
         assert_eq!(counted(&r), u64::from(staged));
     }
+}
+
+fn under_newer(r: &Runner) -> u64 {
+    r.report.reach.get("check.late_put.under_newer")
+}
+
+/// As [`in_doubt`], and process 2 then publishes its own 1 and files past it, and snapshots, until
+/// retention deletes that 1.
+fn first_name_freed() -> Runner {
+    let opts = Opts {
+        remote_s3: true,
+        ladder: crate::ladder::Ladder::new(vec![2_000], 10_000, 15_000, None, 1_000),
+        ..Opts::default()
+    };
+    let mut r = Runner::configured(Seed::new(1), &opts);
+    apply(
+        &mut r,
+        &[
+            Op::Tick,
+            Op::HttpFault(HttpFault::LandsLate(HttpShape::Put)),
+            COMMIT,
+        ],
+    );
+    apply(&mut r, &lose_and_resize());
+    apply(&mut r, &[COMMIT, Op::UntilPublished]);
+    let held = |r: &Runner| {
+        let stored = r.w.remote_raw.stored();
+        stored.iter().any(|file| file.key == remote_first())
+    };
+    assert!(held(&r));
+    for _ in 0..10 {
+        apply(&mut r, &[COMMIT]);
+        apply(&mut r, &[const { Op::Tick }; 8]);
+        if !held(&r) {
+            return r;
+        }
+    }
+    panic!("retention kept the first file");
+}
+
+/// The old put takes the name retention freed, under files of the new size: the check counts it, and
+/// the restores past it are refused, rightly (docs/decisions/D787.md).
+#[test]
+fn a_late_first_file_under_newer_files_is_counted_and_refused() {
+    let mut r = first_name_freed();
+    r.judge_page_sizes().unwrap();
+    assert_eq!(under_newer(&r), 0);
+    apply(&mut r, &[Op::LandLate(0), Op::Restore]);
+    assert!(under_newer(&r) > 0);
+    assert!(r.report.reach.get("check.late_put.refused") > 0);
+    assert_eq!(counted(&r), 0);
+}
+
+/// A third page size, or a second beside the old file's, is no part of that.
+#[test]
+fn a_late_first_file_excuses_no_other_file_of_its_size() {
+    let mut r = first_name_freed();
+    apply(&mut r, &[Op::LandLate(0)]);
+    r.judge_page_sizes().unwrap();
+    let old = bytes(&r.w.remote_raw, remote_first());
+    put(&r.w.remote_raw, level_zero(0x100), &old);
+    assert!(r.judge_page_sizes().is_err());
 }

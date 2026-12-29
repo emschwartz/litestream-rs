@@ -215,6 +215,10 @@ pub const UNREQUIRED: &[(&str, &str)] = &[
         "checks that met an earlier process's late put of the first file, alone on the replica at another page size than the files staged since (docs/decisions/D719.md): needs an empty replica, a lost staged file, a page-size change and the landing; run::tests::late_page_size holds it",
     ),
     (
+        "check.late_put.under_newer",
+        "checks that met that put after the next process published its own first file at the new size and went on (docs/decisions/D787.md): the same, and a store that takes any put or the newer file's deletion before the landing; late_put holds it",
+    ),
+    (
         "recovery_over_damage.judged",
         "a maintenance recovery after the store's record showed a level's merge failing over a damaged input, judged against that level's inputs (docs/decisions/D458.md): needs a corrupt publish, which the random mix no longer draws (docs/decisions/D748.md), and then a recovery; the scenario `remote_corrupt::an_idle_database_recovers_on_the_listing_that_shows_the_damage_covered` floors it",
     ),

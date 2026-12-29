@@ -460,6 +460,28 @@ fn reads_of_the_replica_and_staging_see_past_the_first_page() {
     assert!(w.staged_files().unwrap().is_empty());
 }
 
+/// The keys read from the directory's names are the listing's, in its order, past its first page.
+#[test]
+fn the_staged_keys_are_those_the_directory_store_lists() {
+    let mut w = world();
+    w.use_fs_staging(crate::crash_law::CrashLaw::AllOrNothing);
+    assert!(w.staged_keys().unwrap().is_empty());
+    let past_one_page: u64 = u64::from(PageLimit::MAX_RAW) + 2;
+    for n in (1..=past_one_page).rev() {
+        let bytes = crate::testkit::ltx(n, n, 1, 1, None);
+        crate::testkit::put(&w.staging_raw, 0, n, n, &bytes);
+    }
+    let listed = block_on(crate::store::list_whole(
+        &w.staging_raw,
+        lsr_core::Level::ZERO,
+    ))
+    .unwrap();
+    let listed: Vec<_> = listed.files.iter().map(|info| info.key).collect();
+    assert_eq!(listed.len(), usize::try_from(past_one_page).unwrap());
+    assert_eq!(w.staged_keys().unwrap(), listed);
+    assert_eq!(w.newest_staged_key().unwrap(), listed.last().copied());
+}
+
 /// Every read the simulator makes of a whole level goes through `crate::store::list_whole`: a
 /// lone `list(level, None, PageLimit::MAX)` reads only the first page and drops the rest
 /// without a word. Unit tests over a handful of files are exempt.

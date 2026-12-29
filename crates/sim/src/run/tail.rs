@@ -68,9 +68,10 @@ pub(super) enum Rule {
 }
 
 impl Rule {
-    /// Ticks a commit may take to reach the replica. Under a rate of failing requests the number
-    /// of attempts it needs is a matter of luck, so [`Self::counts_attempts`] judges it and the
-    /// ticks are only a backstop for an engine that never attempts.
+    /// Ticks a commit may take to reach the replica, beyond those of its backlog. Under a rate of
+    /// failing requests the number of attempts it needs is a matter of luck, so
+    /// [`Self::counts_attempts`] judges it and the ticks are only a backstop for an engine that
+    /// never attempts.
     const fn ticks(self) -> u32 {
         match self {
             Self::Permanent(imposed) if imposed.requests_fail => RATE_TAIL_TICKS,
@@ -177,7 +178,8 @@ impl UnderSnapshot {
 }
 
 /// Ticks (one simulated second each) one of the tail's commits may take to reach the replica
-/// before the run gives up on it: a backstop for an engine that ticks without making progress.
+/// before the run gives up on it, beyond those of the backlog ahead of it
+/// ([`Runner::work_ticks`]): a backstop for an engine that ticks without making progress.
 const TAIL_TICKS: u32 = 2_000;
 
 /// Attempts a commit may need under a rate of failing requests before the run gives up on it.
@@ -714,7 +716,6 @@ impl Runner {
             let backlog = self.pending(frontier) > 0;
             let mut pace = Pace::new(frontier, window_start(held, None, self.now()));
             let mut excused = false;
-            let mut reached = false;
             let mut snapshot = self.w.remote_recorder.snapshot_part_way();
             // The engine's own attempts at the commit.
             let mut attempts = 0_u32;
@@ -735,13 +736,17 @@ impl Runner {
                     within_lag(waited, bound)
                 }
             };
-            for _ in 0..rule.ticks() {
+            // An outage can leave a thousand files ahead of the commit, a tick or more each.
+            let mut cap = super::idle::TickCap::new(self.work_ticks()?, rule.ticks());
+            loop {
+                cap.ask()?;
                 let owed = self.pending(frontier);
                 let tick = pace.tick(self);
                 let bound = tick.bound;
                 let faults0 = self.faults_fired_under(rule);
                 let opened = self.w.remote_recorder.next_open();
                 let (step, stats) = self.step(None)?;
+                cap.count(stats.event.as_ref());
                 snapshot |= self.w.remote_recorder.snapshot_part_way();
                 if matches!(rule, Rule::Permanent(_)) {
                     self.note_permanent();
@@ -793,7 +798,6 @@ impl Runner {
                 let waited = pace.waited(&tick, &stats);
                 let replica = self.replica_frontier();
                 if replica > before.newest(|key| self.held_at(key), replica) {
-                    reached = true;
                     if tainted {
                         self.report.reach.bump("liveness.excused_by_taint");
                     } else {
@@ -840,13 +844,6 @@ impl Runner {
                 }
                 lag(waited, bound)?;
                 pace.ticked(&tick, self.w.sim_clock.stepped());
-            }
-            if !reached {
-                within(
-                    Bound::DrainTicks,
-                    u64::from(rule.ticks()).saturating_add(1),
-                    u64::from(rule.ticks()),
-                )?;
             }
             recovering = false;
             held = pace.began;

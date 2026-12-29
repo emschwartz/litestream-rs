@@ -21,7 +21,7 @@ use lsr_core::{
     FileFault, FileInfo, FileKey, Inventory, KeyTarget, Level, MemSink, MemStore, ObjectStore,
     ReadLen, RestoreError, RestoreOptions, RestoreTarget, Upload, WriteMode, plan, restore_with,
 };
-use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid, WalOrigin};
+use lsr_ltx::{HEADER_LEN, Header, Timestamp, Txid};
 
 use super::as_of::Judge;
 use super::{Checked, PathAnswer, Violation, bug_fault, first_diff};
@@ -64,8 +64,9 @@ pub(super) fn stale_files(
 /// files that do not belong together, unless it could start from a snapshot past the key. Two
 /// answers are right:
 ///
-/// - The restore refuses, because the level-0 file after the key does not continue the WAL where
-///   the key's file ended (`docs/decisions/D718.md`, [`with_newer`]).
+/// - The restore refuses, because the file after the key has another page size
+///   (`docs/decisions/D787.md`), or is a level-0 file that does not continue the WAL where the key's
+///   file ended (`docs/decisions/D718.md`, [`with_newer`]).
 /// - It builds a database no commit had, where nothing shows that ([`OlderHeld::unseen`]), the
 ///   limit the same decision records. It is judged as the same restore over a copy of the replica
 ///   with the newer content put back (`docs/decisions/D463.md`), so every other file on its path
@@ -142,8 +143,9 @@ impl OlderHeld {
     }
 
     /// Whether nothing on `path` shows that the key was replaced: the path ends at the key, or
-    /// the file after it is no level-0 file, starts a WAL generation, or starts where the older
-    /// content ended too. Read from the two headers, not from what the engine said of them.
+    /// the file after it has the key's page size and is no level-0 file, starts a WAL generation,
+    /// or starts where the older content ended too. Read from the two headers, not from what the
+    /// engine said of them.
     fn unseen(
         &self,
         remote: &crate::remote::Bucket,
@@ -151,36 +153,52 @@ impl OlderHeld {
         path: &[FileKey],
     ) -> Result<bool, Violation> {
         let mut rest = path.iter().skip_while(|key| **key != self.key).skip(1);
-        let Some(next) = rest.next().filter(|next| next.level() == Level::ZERO) else {
+        let Some(next) = rest.next() else {
             return Ok(true);
         };
         Ok(!out_of_line(remote, files, [self.key, *next])?)
     }
 }
 
-/// Whether the headers of two neighbouring level-0 files show that one was replaced: the second
-/// starts past the WAL's first frame, and not where the first ends under the same salts. Read
-/// from the replica's bytes, not from what the engine said of them.
+/// Whether the headers of two neighbouring files show that one was replaced: they have two page
+/// sizes, or both are level-0 files and the second starts past the WAL's first frame, and not where
+/// the first ends under the same salts. Read from the replica's bytes, not from what the engine
+/// said of them. A merged file or a snapshot whose header does not decode shows nothing.
 ///
 /// # Errors
-/// A bug fault when a file is not listed, or its header does not decode.
+/// A bug fault when a file is not listed, or the header of one of two level-0 files does not decode.
 pub(crate) fn out_of_line(
     remote: &crate::remote::Bucket,
     files: &[FileInfo],
     [first, second]: [FileKey; 2],
 ) -> Result<bool, Violation> {
-    let wal = |key: &FileKey| -> Result<Option<WalOrigin>, Violation> {
+    let read = |key: &FileKey| -> Result<Option<Header>, Violation> {
         let bytes = read_whole(remote, files, key)?;
-        let header = bytes
-            .first_chunk::<HEADER_LEN>()
-            .and_then(|raw| Header::decode(raw).ok())
-            .ok_or_else(|| bug_fault(format!("the header of {key:?} does not decode")))?;
-        Ok(header.fields().wal)
+        let raw = bytes.first_chunk::<HEADER_LEN>();
+        Ok(raw.and_then(|raw| Header::decode(raw).ok()))
     };
-    if first.level() != Level::ZERO || second.level() != Level::ZERO {
+    let level_zero = first.level() == Level::ZERO && second.level() == Level::ZERO;
+    let (before, after) = match (read(&first)?, read(&second)?) {
+        (Some(before), Some(after)) => (before, after),
+        _ if !level_zero => return Ok(false),
+        (None, _) => {
+            return Err(bug_fault(format!(
+                "the header of {first:?} does not decode"
+            )));
+        }
+        (_, None) => {
+            return Err(bug_fault(format!(
+                "the header of {second:?} does not decode"
+            )));
+        }
+    };
+    if before.page_size() != after.page_size() {
+        return Ok(true);
+    }
+    if !level_zero {
         return Ok(false);
     }
-    let (Some(held), Some(starts)) = (wal(&first)?, wal(&second)?) else {
+    let (Some(held), Some(starts)) = (before.fields().wal, after.fields().wal) else {
         return Ok(false);
     };
     let first_frame = u64::try_from(lsr_wal::HEADER_LEN).unwrap_or(u64::MAX);
@@ -448,11 +466,11 @@ impl Judge<'_> {
                 Ok(done) => done,
                 Err(RestoreError::File {
                     key,
-                    fault: FileFault::WalSeam(seam),
-                }) if older
-                    .iter()
-                    .any(|held| [seam.previous, key].contains(&held.key))
-                    && out_of_line(self.remote, self.files, [seam.previous, key])? =>
+                    fault:
+                        FileFault::WalSeam(lsr_core::WalSeam { previous, .. })
+                        | FileFault::PageSizeChanged { previous, .. },
+                }) if older.iter().any(|held| [previous, key].contains(&held.key))
+                    && out_of_line(self.remote, self.files, [previous, key])? =>
                 {
                     excused = excused.saturating_add(1);
                     continue;

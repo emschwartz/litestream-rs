@@ -271,10 +271,16 @@ pub enum FileFault {
     /// The first file, or a level-9 file, is not a whole-database snapshot.
     #[error("not a snapshot")]
     NotASnapshot,
-    /// A later file has a different page size from the first.
-    #[error("page size {found:?} where the chain began with {expected:?}")]
+    /// A file has a different page size from the one before it.
+    #[error(
+        "page size {} where {previous}, the file before it, has {}",
+        found.get(),
+        expected.get()
+    )]
     PageSizeChanged {
-        /// The first file's page size.
+        /// The file before.
+        previous: FileKey,
+        /// That file's page size.
         expected: PageSize,
         /// This file's.
         found: PageSize,
@@ -1299,6 +1305,7 @@ fn check_header(key: FileKey, header: &Header, previous: Previous<'_>) -> Result
     let expected = previous.header().page_size();
     if expected != header.page_size() {
         return Err(FileFault::PageSizeChanged {
+            previous: before,
             expected,
             found: header.page_size(),
         });

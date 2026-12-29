@@ -384,13 +384,10 @@ impl Runner {
                     }
                     RestoreError::File {
                         key,
-                        fault: FileFault::WalSeam(seam),
-                    } if self.seam_explained(
-                        active.target,
-                        active.began,
-                        [seam.previous, *key],
-                    )? =>
-                    {
+                        fault:
+                            FileFault::WalSeam(lsr_core::WalSeam { previous, .. })
+                            | FileFault::PageSizeChanged { previous, .. },
+                    } if self.seam_explained(active.target, active.began, [*previous, *key])? => {
                         self.report.reach.bump("restore.during.seam_refused");
                         Ok(())
                     }

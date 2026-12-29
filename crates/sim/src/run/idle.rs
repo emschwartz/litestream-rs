@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use lsr_core::{Event, MaintainedEvent, Task};
+use lsr_core::{Did, Event, MaintainedEvent, Task};
 
 use super::{DRAIN_TICKS, Runner, Step, actor_config};
 use crate::oracle::{Bound, Violation, within};
@@ -30,6 +30,72 @@ use crate::resources::{IdleWindow, Rest, Schedule, moved};
 pub(super) const STILL_TICKS: u64 = 200;
 /// Ticks at rest the idle bounds are judged over.
 pub(super) const IDLE_TICKS: u32 = 100;
+
+/// The caps on the ticks of one wait for a backlog (docs/decisions/D786.md): a flat one on the
+/// ticks in a row that do not move it on, which ends a run whose engine is stuck, and one that
+/// grows with the backlog and ends a run whose engine moves for ever. A tick that sends a slice past
+/// the furthest byte of the file in flight counts apart, against the growing cap alone.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TickCap {
+    all: u64,
+    flat: u64,
+    ticks: u64,
+    still: u64,
+    slices: u64,
+    reached: u64,
+}
+
+impl TickCap {
+    /// The caps where the backlog may take `work` ticks beyond `flat`.
+    pub(super) fn new(work: u64, flat: u32) -> Self {
+        let flat = u64::from(flat);
+        Self {
+            all: work.saturating_add(flat),
+            flat,
+            ticks: 0,
+            still: 0,
+            slices: 0,
+            reached: 0,
+        }
+    }
+
+    /// Asks for one more tick.
+    ///
+    /// # Errors
+    /// [`Bound::DrainTicks`] or [`Bound::DrainSlices`] once a cap is spent.
+    pub(super) fn ask(&self) -> Result<(), Violation> {
+        within(Bound::DrainTicks, self.still.saturating_add(1), self.flat)?;
+        within(Bound::DrainTicks, self.ticks.saturating_add(1), self.all)?;
+        within(Bound::DrainSlices, self.slices, self.all)
+    }
+
+    /// Counts a tick that ended in `event`, and says whether it sent a new slice. A new slice, a
+    /// file staged and a file published move the backlog on. Only a finished file starts the next:
+    /// a listing is no progress through one, and a slice sent again is none either.
+    pub(super) fn count(&mut self, event: Option<&Event>) -> bool {
+        if let Some(Event::Sending { bytes }) = event
+            && *bytes > self.reached
+        {
+            (self.slices, self.reached) = (self.slices.saturating_add(1), *bytes);
+            self.still = 0;
+            return true;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        self.still = self.still.saturating_add(1);
+        match event {
+            Some(Event::Uploaded(Did::Put(_))) => (self.still, self.reached) = (0, 0),
+            Some(Event::Uploaded(Did::AlreadyPut(_))) => self.reached = 0,
+            Some(Event::Synced { files: 1.. }) => self.still = 0,
+            _ => {}
+        }
+        false
+    }
+
+    /// Notes that a new engine sends the file in flight from its start.
+    pub(super) const fn send_again(&mut self) {
+        self.reached = 0;
+    }
+}
 
 impl Runner {
     /// Runs the engine until it is at rest (module doc); false when a step ended the check first
@@ -101,15 +167,26 @@ impl Runner {
         }
     }
 
-    /// The most ticks the work staged now may take: the tick cap, plus the slices of what is
-    /// staged once for level 0, once for each compaction level and once for the level-9
-    /// snapshot, since maintenance sends every byte up again at each.
+    /// The cap on a drain asked for now: a drain runs no maintenance, so its backlog is staged
+    /// and sent once, a tick or more each.
+    pub(super) fn drain_cap(&self) -> Result<TickCap, Violation> {
+        let work = self.drain_slices()?.saturating_mul(2);
+        Ok(TickCap::new(work, DRAIN_TICKS))
+    }
+
+    /// The most ticks the work staged now may take: the tick cap, plus [`Self::work_ticks`].
     pub(super) fn work_cap(&self) -> Result<u64, Violation> {
+        Ok(self.work_ticks()?.saturating_add(u64::from(DRAIN_TICKS)))
+    }
+
+    /// The most ticks an engine that moves its backlog on at each may spend on the WAL and the
+    /// staged files it has now: their slices once for level 0, once for each compaction level and
+    /// once for the level-9 snapshot, since maintenance sends every byte up again at each. A tick
+    /// cap without this fails a sound engine once an outage leaves a backlog long enough
+    /// (docs/decisions/D786.md).
+    pub(super) fn work_ticks(&self) -> Result<u64, Violation> {
         let copies = u64::from(self.maintenance.top().get()).saturating_add(2);
-        Ok(self
-            .drain_slices()?
-            .saturating_mul(copies)
-            .saturating_add(u64::from(DRAIN_TICKS)))
+        Ok(self.drain_slices()?.saturating_mul(copies))
     }
 
     /// Ticks an engine at rest, judging what it spends against its schedule; false when a fault the
@@ -148,5 +225,46 @@ impl Runner {
         self.report.reach.add("idle.wakes", window.wakes());
         self.report.reach.add("idle.jobs", window.jobs());
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ticks a cap allows when each ends in `event`.
+    fn allowed(mut cap: TickCap, event: &Event) -> u64 {
+        let spent = |_: &u64| {
+            let spent = cap.ask().is_err();
+            cap.count(Some(event));
+            spent
+        };
+        (0..).find(spent).unwrap()
+    }
+
+    /// An engine that moves nothing runs out at the flat cap however long its backlog is; one that
+    /// stages a file at every tick has the backlog's ticks too, and no more.
+    #[test]
+    fn a_backlog_gives_more_ticks_only_to_an_engine_that_moves_it() {
+        let cap = TickCap::new(5_000, 100);
+        assert_eq!(allowed(cap, &Event::Idle), 100);
+        assert_eq!(allowed(cap, &Event::Synced { files: 0 }), 100);
+        assert_eq!(allowed(cap, &Event::Synced { files: 1 }), 5_100);
+    }
+
+    /// A slice past the furthest byte sent moves the backlog on, as many as the growing cap; the
+    /// same slice sent again does not.
+    #[test]
+    fn only_a_new_slice_starts_the_count_of_still_ticks_again() {
+        let same = Event::Sending { bytes: 1 };
+        assert_eq!(allowed(TickCap::new(5_000, 100), &same), 101);
+        let mut cap = TickCap::new(5_000, 100);
+        for sent in 1..=5_100 {
+            cap.ask().unwrap();
+            assert!(cap.count(Some(&Event::Sending { bytes: sent })));
+        }
+        cap.ask().unwrap();
+        assert!(cap.count(Some(&Event::Sending { bytes: 5_101 })));
+        assert!(cap.ask().is_err());
     }
 }

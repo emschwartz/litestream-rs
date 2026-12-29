@@ -63,7 +63,8 @@ pub enum Refused {
         key: FileKey,
         /// What the restore said of it.
         why: String,
-        /// The file before it, when it was refused for not following that one.
+        /// The file before it, when it was refused for not following that one: another page size,
+        /// or a WAL range that does not start where that one's ends.
         seam: Option<FileKey>,
     },
     /// Any other failure, which is run again.
@@ -211,8 +212,10 @@ impl Restores {
             Err(RestoreError::NoPlan(no)) => return Ok(Err(Refused::NoPlan(no))),
             Err(RestoreError::File { key, fault }) => Answer::Unusable {
                 key,
-                seam: if let FileFault::WalSeam(seam) = &fault {
-                    Some(seam.previous)
+                seam: if let FileFault::WalSeam(lsr_core::WalSeam { previous, .. })
+                | FileFault::PageSizeChanged { previous, .. } = &fault
+                {
+                    Some(*previous)
                 } else {
                     None
                 },

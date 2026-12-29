@@ -531,6 +531,56 @@ impl Runner {
             })
     }
 
+    /// Whether files of two page sizes (`sizes`) are what is left when that old put lands after
+    /// the next process published its own first file and went on (docs/decisions/D787.md): over the
+    /// new file where the store takes any put, or under its freed name once retention deleted it.
+    /// The replica's first file must hold the older of its two contents
+    /// ([`crate::oracle::older_held`]), another file must stand past it, so that a restore past the
+    /// first is refused and not taken back, and every other file must have one page size. A file past
+    /// the first must have been published before the old put landed: an engine that meets the old
+    /// file alone, at another page size, has to stop, and one that goes on over it fails the run.
+    pub(super) fn late_under_newer(
+        &self,
+        sizes: &[(FileKey, lsr_ltx::PageSize)],
+    ) -> Result<bool, Violation> {
+        let first = lsr_ltx::TxidRange::single(lsr_ltx::Txid::MIN);
+        let key = FileKey::new(Level::SNAPSHOT, first);
+        let remote = &self.w.remote_raw;
+        let files = crate::oracle::replica_files(remote);
+        let past = files.iter().any(|file| file.key.range() != first);
+        let recorder = &self.w.remote_recorder;
+        let events = recorder.events();
+        let put = |event: &RecorderEvent| match event {
+            RecorderEvent::Put { key, .. } => Some(*key),
+            RecorderEvent::Delete { .. } => None,
+        };
+        let went_on = events
+            .iter()
+            .rposition(|event| put(event) == Some(key))
+            .filter(|landed| recorder.put_landed_late(*landed))
+            .is_some_and(|landed| {
+                // A bucket rollback takes back what was published before it.
+                let mut before = events.iter().enumerate().take(landed);
+                before.any(|(place, event)| {
+                    put(event).is_some_and(|key| {
+                        key.range() != first && place >= recorder.held_since(&key)
+                    })
+                })
+            });
+        let mut others = sizes
+            .iter()
+            .filter(|(at, _)| *at != key)
+            .map(|(_, size)| size);
+        let one_size = others
+            .next()
+            .is_some_and(|size| others.all(|other| other == size));
+        if !past || !went_on || !one_size {
+            return Ok(false);
+        }
+        let older = crate::oracle::older_held(remote, &files, &self.w.sent_twice())?;
+        Ok(older.iter().any(|one| one.key == key))
+    }
+
     /// A running engine that stopped for another writer over a file this database's own earlier
     /// process put: a request that process sent landed late, after staging lost the file it sent
     /// (damage, a wipe) and the app committed on, so the replica holds a whole LTX file under a
