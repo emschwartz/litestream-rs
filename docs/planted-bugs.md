@@ -32,7 +32,7 @@ that caught it must fail.
   the entry's `unaided` budget? An entry in lsr-sim or lsr-core carries `unaided = <seeds>` or
   `unaided_miss = "<why>"`; `just planted-bugs-names` (in `just check`) refuses one with neither.
   Found later than its budget, or never, fails; a marked miss that the swarm now finds in `seeds`
-  seeds fails as stale. Nightly in eight shards. `just planted-bugs-judge-test` (in `just check`)
+  seeds fails as stale. Nightly in twelve shards. `just planted-bugs-judge-test` (in `just check`)
   checks the judge over fake rows.
 - A new fix adds an entry and a patch in the same commit as the fix. A `STALE` patch is re-expressed
   against the current tree, or the entry is retired with a reason under "Absent and retired entries" below.
