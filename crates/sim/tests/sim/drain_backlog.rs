@@ -236,6 +236,47 @@ fn a_settle_whose_backlog_takes_more_slices_than_the_tick_cap_finishes() {
     }
 }
 
+/// The store refuses every upload for so long that the engine waits minutes between tries. The
+/// closing drain meets one more refusal and gives up with the backlog still staged, and a refused
+/// listing ends the idle check, so the backlog goes up ahead of the healthy tail's first commit.
+/// Every tick sends a slice of it, more of them than a commit with nothing ahead of it may take: the
+/// run called that a stuck engine (nightly seed 0x126d6f6316ef, 1,033 files staged). The ticks a
+/// commit may take now grow with its backlog (`docs/decisions/D786.md`).
+#[test]
+fn a_tail_commit_behind_a_long_backlog_reaches_the_replica() {
+    let refused = |op, shape: fn(lsr_core::StoreError) -> FaultShape| Op::StoreFault {
+        target: Target::Remote,
+        op,
+        ahead: 0,
+        shape: shape(lsr_core::StoreError::Refused { op, status: 501 }),
+    };
+    let mut ops = vec![
+        Op::Tick,
+        Op::Settle,
+        refused(StoreOp::Upload, |err| FaultShape::Rate {
+            per_mille: 1000,
+            err,
+        }),
+    ];
+    for _ in 0..60 {
+        ops.push(Op::Commit {
+            pages: 40,
+            grow: true,
+        });
+        ops.push(Op::Tick);
+    }
+    ops.extend(std::iter::repeat_n(Op::Tick, 300));
+    ops.push(refused(StoreOp::Upload, FaultShape::Error));
+    ops.push(refused(StoreOp::List, FaultShape::Error));
+    let opts = Opts {
+        slice_bytes: NonZeroU64::new(16),
+        ..Opts::default()
+    };
+    if let Err(failure) = run_ops(Seed::new(1), &ops, &opts) {
+        panic!("{failure}");
+    }
+}
+
 /// Readers held, then a full disk, with the replica down for good in the tail: the run restarts
 /// the engine over thirty times while a level-1 compaction never lands, and each new process
 /// begins it again and reads every level-0 input's trailer from the replica, holding no token for
