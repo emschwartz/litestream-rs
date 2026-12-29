@@ -1005,6 +1005,14 @@ impl World {
         Ok(listing.files.last().copied())
     }
 
+    /// The key of [`Self::newest_staged`], read without a stat of any file.
+    ///
+    /// # Errors
+    /// The store's error when it cannot list.
+    pub fn newest_staged_key(&self) -> Result<Option<FileKey>, StoreError> {
+        Ok(self.staged_keys()?.last().copied())
+    }
+
     /// Whether the local database holds a commit past the one the newest level-0 file in
     /// staging holds. A boot then continues from a position short of the WAL's committed end,
     /// which no read transaction pinned: the generation can restart under it before the engine
@@ -1019,10 +1027,10 @@ impl World {
     /// `None` when nothing is staged, staging cannot be read or the model knows no such commit.
     #[must_use]
     pub fn newest_staged_commit(&self) -> Option<(CommitId, Option<crate::model::WalEnd>)> {
-        let newest = self.newest_staged().ok().flatten()?;
-        let bytes = self.read_staged(&newest.key).ok()?;
+        let newest = self.newest_staged_key().ok().flatten()?;
+        let bytes = self.read_staged(&newest).ok()?;
         let origin = crate::store::wal_end(&bytes);
-        let commit = self.model.staged_commit(newest.key.range().max(), origin)?;
+        let commit = self.model.staged_commit(newest.range().max(), origin)?;
         Some((commit, origin))
     }
 
@@ -1041,11 +1049,7 @@ impl World {
     /// # Errors
     /// The store's error when it cannot list.
     pub fn staged_keys(&self) -> Result<Vec<FileKey>, StoreError> {
-        let page = block_on(crate::store::list_whole(
-            &self.staging_raw,
-            lsr_core::Level::ZERO,
-        ))?;
-        Ok(page.files.into_iter().map(|info| info.key).collect())
+        self.staging_raw.keys(lsr_core::Level::ZERO)
     }
 
     /// The commit the newest file holds that is staged, at level 0 of
@@ -1084,20 +1088,17 @@ impl World {
     /// gives it while the replica lacks it. `None` when staging is empty or cannot be read.
     #[must_use]
     pub fn newest_staged_stamp(&self) -> Option<(u64, Timestamp)> {
-        let newest = self.newest_staged().ok()??;
-        let bytes = self.read_staged(&newest.key).ok()?;
+        let newest = self.newest_staged_key().ok()??;
+        let bytes = self.read_staged(&newest).ok()?;
         let header =
             lsr_ltx::Header::decode(bytes.first_chunk::<{ lsr_ltx::HEADER_LEN }>()?).ok()?;
-        Some((newest.key.range().max().get(), header.fields().timestamp))
+        Some((newest.range().max().get(), header.fields().timestamp))
     }
 
     /// The level-0 files in staging; none when it cannot be listed.
     #[must_use]
     pub fn staged_level_zero(&self) -> Vec<FileKey> {
-        use lsr_core::Level;
-        block_on(crate::store::list_whole(&self.staging_raw, Level::ZERO))
-            .map(|listing| listing.files.iter().map(|file| file.key).collect())
-            .unwrap_or_default()
+        self.staged_keys().unwrap_or_default()
     }
 
     /// The header stamp of the first level-0 file in staging past the replica's newest

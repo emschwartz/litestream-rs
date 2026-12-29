@@ -644,10 +644,10 @@ impl TickWorld for crate::World {
     }
 
     fn newest_staged(&self) -> Option<u64> {
-        crate::World::newest_staged(self)
+        self.newest_staged_key()
             .ok()
             .flatten()
-            .map(|info| info.key.range().max().get())
+            .map(|key| key.range().max().get())
     }
 
     fn replica_newest(&self) -> Option<u64> {

@@ -1517,9 +1517,9 @@ impl Runner {
     fn staging_moved(&mut self) -> Result<(), Violation> {
         let staged = self
             .w
-            .newest_staged()
+            .newest_staged_key()
             .map_err(|err| bug_fault(format!("listing staging failed: {err}")))?
-            .map(|info| info.key.range().max());
+            .map(|key| key.range().max());
         if staged < self.staged_high {
             self.staging_disturbed = true;
             self.w.remote_recorder.staging_lost();
@@ -1533,9 +1533,9 @@ impl Runner {
     fn watch_staging(&mut self) -> Result<(), Violation> {
         let staged = self
             .w
-            .newest_staged()
+            .newest_staged_key()
             .map_err(|err| bug_fault(format!("listing staging failed: {err}")))?
-            .map(|info| info.key.range().max());
+            .map(|key| key.range().max());
         self.staged_high = staged;
         // While a listing is pending the engine confirms nothing, and any
         // staged file is "at least" that: the mark stays until a listing says
@@ -4007,7 +4007,7 @@ impl Runner {
     /// past it, or as its newest file ([`Runner::damaged_staged`]); forgets the rest.
     fn staged_damage_stands(&mut self) -> bool {
         let frontier = self.replica_frontier();
-        let newest = self.w.newest_staged().ok().flatten().map(|info| info.key);
+        let newest = self.w.newest_staged_key().ok().flatten();
         let w = &self.w;
         self.damaged_staged.retain(|(key, digest)| {
             w.staged_digest(key) == Some(*digest)
