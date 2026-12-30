@@ -475,7 +475,8 @@ fn logging(fields: Option<&Fields>, env: &dyn Env, walk: &mut Walk) -> Logging {
     let from_env = env.var("LOG_LEVEL").filter(|v| !v.is_empty());
     let written = fields.and_then(|f| f.string("level", walk));
     // Go's `InitLog` switches on the upper-cased level and keeps INFO for anything else,
-    // and builds a text handler for any type but json and pretty (internal/log.go).
+    // and builds a text handler for any type but json and pretty (internal/log.go). Since
+    // benbjohnson/litestream#1750 it trims the type and takes it in any case.
     let level = match from_env.as_ref().or(written.as_ref()) {
         None => LogLevel::Info,
         Some(value) => parse_level(value).unwrap_or_else(|| {
@@ -491,18 +492,19 @@ fn logging(fields: Option<&Fields>, env: &dyn Env, walk: &mut Walk) -> Logging {
         }),
     };
     let line = fields.and_then(|f| f.line("type"));
-    let format = match fields.and_then(|f| f.string("type", walk)).as_deref() {
-        None | Some("text") => LogFormat::Text,
-        Some("json") => LogFormat::Json,
-        Some("pretty") => {
+    let written = fields.and_then(|f| f.string("type", walk));
+    let written = written.unwrap_or_default();
+    let format = match written.trim().to_ascii_lowercase().as_str() {
+        "" | "text" => LogFormat::Text,
+        "json" => LogFormat::Json,
+        "pretty" => {
             let why = "the pretty log format; logs are plain text";
             walk.warn(path.key("type"), line, WarningKind::NoEffect { why });
             LogFormat::Text
         }
-        Some(other) => {
-            let value = other.to_owned();
+        _ => {
             let kind = WarningKind::UnknownLogSetting {
-                value,
+                value: written,
                 what: "format",
                 used: "text",
             };
