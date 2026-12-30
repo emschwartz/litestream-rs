@@ -1,5 +1,5 @@
 diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
-index 000000000..111111111 100644
+index 4f460c98c..405e0c26d 100644
 --- a/crates/sqlite/src/checkpoint.rs
 +++ b/crates/sqlite/src/checkpoint.rs
 @@ -99,9 +99,11 @@ fn passive_waiting(inner: &mut Inner) -> Result<(c_int, c_int, c_int), SourceErr
@@ -17,10 +17,10 @@ index 000000000..111111111 100644
      if rc & 0xff == ffi::SQLITE_OK
          && checkpointed >= log
          && let Ok(held) = inner.wal_index_header()
-@@ -188,12 +190,12 @@ impl Checkpointer for Sqlite {
- 
+@@ -191,12 +193,12 @@ impl Checkpointer for Sqlite {
      fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
          let mut inner = self.lock();
+         inner.same_database()?;
 -        let (rc, log, checkpointed, check_shm) = if mode == CheckpointMode::Backlog {
 +        let (rc, log, checkpointed, check_shm, lost) = if mode == CheckpointMode::Backlog {
              let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
@@ -32,7 +32,7 @@ index 000000000..111111111 100644
          } else if mode == CheckpointMode::Truncate {
              let wait = inner.truncate_wait.take();
              let writer = inner.free_writer()?;
-@@ -220,24 +222,23 @@ impl Checkpointer for Sqlite {
+@@ -224,24 +226,23 @@ impl Checkpointer for Sqlite {
              // busy and failed runs never use it, and scanning after releasing the backend lock
              // avoids holding the lock across the descriptor walk.
              let shm = (rc & 0xff == ffi::SQLITE_OK).then(|| inner.shm_path());

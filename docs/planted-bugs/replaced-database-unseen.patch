@@ -1,0 +1,15 @@
+diff --git a/crates/sqlite/src/conn.rs b/crates/sqlite/src/conn.rs
+index 473585210..258513779 100644
+--- a/crates/sqlite/src/conn.rs
++++ b/crates/sqlite/src/conn.rs
+@@ -323,9 +323,7 @@ impl Inner {
+     pub(crate) fn same_database(&self) -> Result<(), SourceError> {
+         match DatabaseFile::of(&self.db_path) {
+             Ok(now) if now == self.db_id => Ok(()),
+-            Ok(_) => Err(SourceError::Unlinked),
+-            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(SourceError::Unlinked),
+-            Err(err) => Err(io_error(&err)),
++            Ok(_) | Err(_) => Ok(()),
+         }
+     }
+ 

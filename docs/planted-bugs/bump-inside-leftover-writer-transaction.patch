@@ -1,11 +1,11 @@
 diff --git a/crates/sqlite/src/checkpoint.rs b/crates/sqlite/src/checkpoint.rs
-index 689dcdc56..49855c63f 100644
+index 4f460c98c..f787304ed 100644
 --- a/crates/sqlite/src/checkpoint.rs
 +++ b/crates/sqlite/src/checkpoint.rs
-@@ -75,7 +75,8 @@ impl Checkpointer for Sqlite {
- 
-     fn bump_seq(&mut self) -> Result<(), SourceError> {
-         self.lock()
+@@ -268,7 +268,8 @@ impl Checkpointer for Sqlite {
+         let mut inner = self.lock();
+         inner.same_database()?;
+         inner
 -            .free_writer()?
 +            .writer
 +            .handle()
