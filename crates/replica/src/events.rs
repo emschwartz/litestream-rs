@@ -96,6 +96,13 @@ pub enum Event {
         /// What the file system said.
         kind: std::io::ErrorKind,
     },
+    /// The snapshot of a replaced database file is staged, and the meta directory could not be
+    /// told that its staged files now follow that file (`lsr-database`). Writing it is retried
+    /// every turn; a restart before it succeeds takes another snapshot.
+    DatabaseFileNotRecorded {
+        /// What the file system said.
+        kind: std::io::ErrorKind,
+    },
     /// A scheduled verify ended: the restore of `txid` compared with the live database at
     /// `txid`. A failure is a degraded state (`Health::verification`) that names what differed.
     Verified {

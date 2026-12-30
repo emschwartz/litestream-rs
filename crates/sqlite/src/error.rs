@@ -52,6 +52,15 @@ pub enum OpenError {
         /// The size SQLite reported.
         bytes: u32,
     },
+    /// The database file could not be looked at once SQLite had opened it: it was moved or
+    /// deleted during the open, or its directory cannot be searched.
+    #[error("cannot stat {path}: {kind}")]
+    Stat {
+        /// The database path as given.
+        path: PathBuf,
+        /// What the file system said.
+        kind: io::ErrorKind,
+    },
     /// The reader's file handle or wal-index could not be used without this library opening a
     /// descriptor of its own.
     #[error("SQLite's own file handle cannot be used: {0}")]

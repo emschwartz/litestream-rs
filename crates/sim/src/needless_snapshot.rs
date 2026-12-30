@@ -129,6 +129,8 @@ pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'stat
         // holds files.
         SnapshotCauseKind::AheadOfReplica => &[StagingEdited, StagedLost, StagedGivenUp],
         SnapshotCauseKind::OperatorRequested => &[SnapshotRequested],
+        // The driver's word at a start, which no history gives yet.
+        SnapshotCauseKind::DatabaseReplaced => return None,
     })
 }
 

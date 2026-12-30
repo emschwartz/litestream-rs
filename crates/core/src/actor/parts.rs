@@ -219,6 +219,9 @@ pub(super) struct Kept {
     /// Whether this process may still try the local course (`super::local`). Kept across
     /// rebuilds: the try reads every staged file, so it is made once.
     pub(super) local: LocalTry,
+    /// The staged files were made from another database file than the one open now, and no
+    /// snapshot of this one is staged yet ([`super::Actor::database_replaced`]).
+    pub(super) replaced: bool,
 }
 
 impl Kept {
@@ -250,6 +253,7 @@ impl Kept {
             read_lock_violations: 0,
             scratch_sweep_denied: false,
             local: LocalTry::Open,
+            replaced: false,
         }
     }
 
@@ -285,6 +289,7 @@ impl Kept {
             read_lock_violations,
             scratch_sweep_denied,
             local,
+            replaced,
         } = self;
         Self {
             cfg: cfg.clone(),
@@ -315,6 +320,7 @@ impl Kept {
             read_lock_violations: *read_lock_violations,
             scratch_sweep_denied: *scratch_sweep_denied,
             local: *local,
+            replaced: *replaced,
         }
     }
 

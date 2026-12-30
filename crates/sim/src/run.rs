@@ -5037,7 +5037,9 @@ const fn snapshot_reports_loss(cause: &lsr_core::SnapshotCause, over_files: bool
         | C::StagedUnverified { .. }
         // Taken for the replica's own database plus more on evidence, not proof: a database a
         // lying disk rewound reads the same way.
-        | C::AheadOfReplica { .. } => true,
+        | C::AheadOfReplica { .. }
+        // The file at the path is another one, often an older copy put back.
+        | C::DatabaseReplaced => true,
         C::OperatorRequested => false,
     }
 }

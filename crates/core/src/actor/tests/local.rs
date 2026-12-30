@@ -9,11 +9,11 @@ use crate::actor::local::LocalTry;
 use crate::actor::parts::Course;
 use crate::source::{CheckpointEffect, CheckpointScript};
 
-fn bound() -> i64 {
+pub(super) fn bound() -> i64 {
     i64::try_from(BOOT_UNDECIDED_BOUND.as_millis()).unwrap()
 }
 
-fn down(rig: &Rig) {
+pub(super) fn down(rig: &Rig) {
     *rig.remote.scratch_error.lock().unwrap() = Some(transient(StoreOp::List));
 }
 
@@ -68,7 +68,7 @@ fn commits_restorable(rig: &Rig) -> Vec<u8> {
     seen
 }
 
-fn is_local(actor: &Actor) -> bool {
+pub(super) fn is_local(actor: &Actor) -> bool {
     matches!(actor.engine.course, Course::Local(_))
 }
 

@@ -57,8 +57,9 @@ pub enum SourceError {
         /// The page.
         pgno: PageNo,
     },
-    /// The WAL file was deleted while it was open.
-    #[error("the WAL file was unlinked")]
+    /// The database file or its WAL is no longer the one that is open: it was deleted, or
+    /// another file is at its path.
+    #[error("the database file or its WAL was deleted or replaced")]
     Unlinked,
     /// The read transaction could not be retaken after a checkpoint.
     #[error("the read transaction was lost")]

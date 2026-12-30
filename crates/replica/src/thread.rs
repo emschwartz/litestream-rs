@@ -64,7 +64,7 @@ use crate::config::Config;
 use crate::events::{Event, EventSink, TrustRecordUnusable};
 use crate::exec::waking;
 use crate::health::{Counters, FailStop, Gone, Phase, StopOutcome, Writes};
-use crate::meta::{MetaLock, remove_takeover, write_takeover};
+use crate::meta::{Following, MetaLock, remove_takeover, write_followed, write_takeover};
 use crate::pace::Paced;
 use crate::readers::Guarded;
 use crate::replicator::{Shared, raised};
@@ -225,6 +225,9 @@ pub(crate) struct Worker {
     scheduled: Option<Scheduled>,
     /// The meta directory, where the takeover record is kept (`crate::meta`).
     meta: PathBuf,
+    /// The database file is not the one the staged files were made from: its inode number, to
+    /// record once a snapshot of it is staged.
+    replaced: Option<u64>,
     /// The meta directory's lock, held for the thread's life.
     _meta_lock: MetaLock,
     /// Whether fail-stop has let the application run yet (`lsr_core::AppGate`).
@@ -278,9 +281,13 @@ impl Worker {
         events: Option<Box<dyn EventSink>>,
         meta_lock: MetaLock,
         takeover: Result<Option<TakeoverRecord>, TrustRecordUnusable>,
+        replaced: Option<u64>,
     ) -> Self {
         let mut actor = Actor::new(config.actor());
         actor.set_app_autocheckpoint(config.app_autocheckpoint);
+        if replaced.is_some() {
+            actor.database_replaced();
+        }
         let now = runtime.clock.now();
         let scheduled = config.verify_interval.map(|every| {
             let store = Metered::new(
@@ -320,6 +327,7 @@ impl Worker {
             seen: Seen::default(),
             scheduled,
             meta: meta.to_owned(),
+            replaced,
             _meta_lock: meta_lock,
             last_reading: None,
             last_sync: None,
@@ -366,6 +374,21 @@ impl Worker {
         match write_takeover(&self.meta, record) {
             Ok(()) => self.actor.remember_takeover(record),
             Err(err) => self.emit(&Event::TrustRecordNotWritten { kind: err.kind() }),
+        }
+    }
+
+    /// Records the replaced database file as the one the staged files follow, once its snapshot
+    /// is staged and not before: until then they are the old file's.
+    fn keep_followed(&mut self) {
+        let Some(inode) = self.replaced else {
+            return;
+        };
+        if self.actor.awaits_replacing_snapshot() {
+            return;
+        }
+        match write_followed(&self.meta, Following::File(inode)) {
+            Ok(()) => self.replaced = None,
+            Err(err) => self.emit(&Event::DatabaseFileNotRecorded { kind: err.kind() }),
         }
     }
 
@@ -605,6 +628,7 @@ impl Worker {
             .and_then(Scheduled::kept_restore_point);
         self.actor.keep_restore_point_for_verify(verify);
         self.keep_takeover();
+        self.keep_followed();
         // The snapshot is written before the event goes out, so a sink that reads health on an
         // event sees the state after it.
         self.observe(now);

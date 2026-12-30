@@ -43,7 +43,8 @@ fn all() -> [SnapshotCause; 11] {
             | SnapshotCause::LocalRewound { .. }
             | SnapshotCause::OperatorRequested
             | SnapshotCause::StagedUnverified { .. }
-            | SnapshotCause::AheadOfReplica { .. } => {}
+            | SnapshotCause::AheadOfReplica { .. }
+            | SnapshotCause::DatabaseReplaced => {}
         }
     }
     causes

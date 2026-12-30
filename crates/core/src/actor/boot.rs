@@ -791,6 +791,11 @@ impl Actor {
             return tick;
         }
         let from = match recovered {
+            // The WAL says nothing about the pages below it: its frames go on from staged files
+            // made of another database file's.
+            Recovered::Continue(_) | Recovered::WalRestarted(_) if self.kept.replaced => {
+                Err(SnapshotCause::DatabaseReplaced)
+            }
             Recovered::Continue(at) | Recovered::WalRestarted(at) => Ok(at),
             Recovered::Snapshot { cause, .. } => Err(cause),
             Recovered::Fail(cause) => {

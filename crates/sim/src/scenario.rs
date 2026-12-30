@@ -228,6 +228,7 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
             meta_lost_with_commits_not_uploaded,
             meta_wiped_wal_restarted,
         ],
+        SnapshotCause::DatabaseReplaced => &[],
     }
 }
 

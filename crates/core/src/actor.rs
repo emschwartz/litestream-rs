@@ -568,7 +568,7 @@ impl Actor {
     /// stop, each task's wait and degraded state and the kept restore point they
     /// hold, a scheduled verify's kept restore point and its request for live pages (pages
     /// read and not yet taken are read again), an operator's snapshot request
-    /// not yet staged, the clock's last reading and the application-checkpoint
+    /// or a replaced database's snapshot not yet staged, the clock's last reading and the application-checkpoint
     /// counts (not the wal-index read they were counted from: the caller
     /// may have reopened the connections since).
     #[must_use]
@@ -586,6 +586,22 @@ impl Actor {
     /// The newer of this and the one held stands.
     pub fn remember_takeover(&mut self, record: TakeoverRecord) {
         self.kept.takeovers.remember(record);
+    }
+
+    /// Says that the database file is not the one the staged files were made from, before the
+    /// first tick. The WAL can still continue those files (another file was put at the path and
+    /// the `-wal` left beside it), so without this the boot would stage its frames on top of
+    /// the other file's pages. The next file staged is a snapshot, whatever the WAL says, and
+    /// nothing is staged before the boot has listed the replica.
+    pub const fn database_replaced(&mut self) {
+        self.kept.replaced = true;
+    }
+
+    /// Whether [`Self::database_replaced`] still waits for its snapshot. Once it does not, the
+    /// staged files are this database file's, and the driver may record that.
+    #[must_use]
+    pub const fn awaits_replacing_snapshot(&self) -> bool {
+        self.kept.replaced
     }
 
     /// The takeover record the engine needs durable before its next tick

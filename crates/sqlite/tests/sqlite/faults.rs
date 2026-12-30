@@ -948,6 +948,51 @@ fn wal_deleted<B: Backend>(placement: Placement) {
     rig.check().unwrap();
 }
 
+/// Another file moved over the database while the read lock holds the first, its WAL left in
+/// place (how an older copy is put back): the application's next commits go to the same WAL, on
+/// the new file's pages. The backend must stop before anything reads or copies the WAL as the
+/// first file's, or writes to it: a checkpoint would carry the new commits into a file with no
+/// name.
+#[test]
+fn a_database_replaced_with_its_wal_kept_degrades_the_engine() {
+    both(database_replaced::<Sqlite>);
+}
+
+fn database_replaced<B: Backend>(placement: Placement) {
+    let dir = TempDir::new().unwrap();
+    let mut rig = rig::<B>(&dir, placement);
+    rig.insert(3000).unwrap();
+    rig.settle().unwrap();
+    let copy = dir.path().join("copy.db");
+    for (tool, to) in [("cp", &copy), ("mv", &rig.db().to_owned())] {
+        let from = if tool == "cp" { rig.db() } else { &copy };
+        let status = Command::new(tool).arg(from).arg(to).status().unwrap();
+        assert!(status.success(), "{tool}");
+    }
+    let wal = std::fs::metadata(rig.wal()).unwrap();
+    let backend = rig.backend().unwrap();
+    assert_eq!(backend.committed().err(), Some(SourceError::Unlinked));
+    for mode in [
+        CheckpointMode::Passive,
+        CheckpointMode::PassiveWaiting,
+        CheckpointMode::Backlog,
+        CheckpointMode::Truncate,
+    ] {
+        let run = backend.checkpoint(mode);
+        assert_eq!(run.err(), Some(SourceError::Unlinked), "{mode:?}");
+    }
+    let barrier = backend.begin_barrier();
+    assert_eq!(barrier.err(), Some(SourceError::Unlinked));
+    assert_eq!(backend.bump_seq().err(), Some(SourceError::Unlinked));
+    assert_eq!(rig.until_degraded().unwrap(), DegradedCause::WalUnlinked);
+    let after = std::fs::metadata(rig.wal()).unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (wal.len(), wal.modified().unwrap()),
+        "nothing was written"
+    );
+}
+
 /// Upstream `TestDatabaseDeletion`: the database, its WAL and `-shm` deleted while replicating.
 /// The engine degrades with a typed cause instead of replicating from what its descriptors still
 /// see, and the replica keeps every transaction it had.
