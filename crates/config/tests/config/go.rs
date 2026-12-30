@@ -709,8 +709,21 @@ fn log_level_from_the_environment_wins() {
         GoConfig::parse("", Expand::Off, &TestEnv::with(&[("LOG_LEVEL", "loud")])).unwrap();
     assert_eq!(loaded.config.logging().level(), lsr_config::LogLevel::Info);
     assert!(!warnings_at(&loaded.report.warnings, "logging.level").is_empty());
+    // Go trims the type and takes it in any case (benbjohnson/litestream#1750).
+    let format = |kind: &str| {
+        let text = format!("logging:\n  type: {kind}\n");
+        let loaded = GoConfig::parse(&text, Expand::Off, &TestEnv::default()).unwrap();
+        let warned = !warnings_at(&loaded.report.warnings, "logging.type").is_empty();
+        (loaded.config.logging().format(), warned)
+    };
+    for kind in ["json", "JSON", "Json", "\" json \""] {
+        assert_eq!(format(kind), (lsr_config::LogFormat::Json, false), "{kind}");
+    }
+    for kind in ["text", "TEXT", "\"\""] {
+        assert_eq!(format(kind), (lsr_config::LogFormat::Text, false), "{kind}");
+    }
     // `pretty` only colours Go's output, and any other type is Go's text handler.
-    for kind in ["pretty", "fancy"] {
+    for kind in ["pretty", "Pretty", "fancy"] {
         let text = format!("logging:\n  type: {kind}\n");
         let loaded = GoConfig::parse(&text, Expand::Off, &TestEnv::default()).unwrap();
         assert_eq!(

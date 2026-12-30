@@ -2097,13 +2097,13 @@ notes = "The compat test is a differential against the pinned `litestream replic
 [[row]]
 table = "Config and startup"
 id = "CFG-31"
-circumstance = "A log level Go does not know, from `-log-level`, `LOG_LEVEL` or `logging.level`; a `logging.type` other than `text` or `json`, `pretty` included"
+circumstance = "A log level Go does not know, from `-log-level`, `LOG_LEVEL` or `logging.level`; a `logging.type` other than `text` or `json`, in any case, `pretty` included"
 response = "continue at INFO, or in text, as Go's logger does, with a warning"
 signal = "warning at start"
 at_risk = "None"
 recovery = "n/a"
 detected_by = "config::`log_level_from_the_environment_wins`, sidecar::`log_level_flag`, compat::`go_and_lsr_read_the_same_replicate_command_lines`; plant::`log-level-unknown-refused`"
-notes = "Before, litestream-rs refused the start. `pretty` colours Go's output; here it is plain text"
+notes = "Before, litestream-rs refused the start. `pretty` colours Go's output; here it is plain text. Go takes the type in any case, and logs an unknown one as text, only after v0.5.21 (upstream #1750); up to v0.5.21 it panics at start on both"
 
 [[row]]
 table = "Config and startup"
