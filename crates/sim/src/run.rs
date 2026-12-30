@@ -989,6 +989,7 @@ impl Runner {
         if let Some(s3) = &self.w.remote_s3 {
             s3.process_ending();
         }
+        let replaced = self.actor.awaits_replacing_snapshot();
         self.actor = Actor::new(ActorConfig {
             maintenance: self.maintenance.clone().with_retention(self.retention),
             checkpoint: CheckpointConfig {
@@ -1007,6 +1008,10 @@ impl Runner {
         self.actor.set_app_autocheckpoint(self.app_autocheckpoint);
         if let Some(record) = self.takeover {
             self.actor.remember_takeover(record);
+        }
+        // The driver's record of the file stays pending until the snapshot is staged.
+        if replaced {
+            self.actor.database_replaced();
         }
         self.taken_through = self.takeover.map(|record| record.txid());
         self.unwatched = true;
@@ -4248,6 +4253,10 @@ impl Runner {
             Op::Verify => self.verify()?,
             Op::Heal => self.heal_faults(),
             Op::Structured { seq, data } => self.structured(*seq, *data),
+            Op::ReplaceDatabaseFile => {
+                Self::scenario_step("ReplaceDatabaseFile", Ok(!self.booted))?;
+                self.actor.database_replaced();
+            }
             Op::SaveDatabase => self.saved_database = Some(self.w.sqlite.image()),
             Op::PutBackDatabase { adopt } => {
                 let done = self

@@ -52,6 +52,8 @@ pub enum Forcing {
     PowerLoss,
     /// A power loss took or tore staged files.
     StagedLost,
+    /// Another file was put at the database path: the staged files are the old one's.
+    DatabaseReplaced,
     /// The staging directory was changed outside the engine.
     StagingEdited,
     /// A scheduled staging fault hit a call.
@@ -129,6 +131,7 @@ impl Forcing {
             Self::RunStart
             | Self::PowerLoss
             | Self::StagedGivenUp
+            | Self::DatabaseReplaced
             | Self::WalDamaged
             | Self::WalRestarted
             | Self::WalChangedTwice
@@ -169,6 +172,7 @@ pub const fn noted_by_op(op: &Op) -> &'static [Forcing] {
         Op::OurReader { begin: false } => &[Forcing::ReadLockLapsed],
         // The database goes back to an older image: nothing the engine staged vouches for it.
         Op::PutBackDatabase { .. } => &[Forcing::StagingEdited],
+        Op::ReplaceDatabaseFile => &[Forcing::DatabaseReplaced],
         Op::RequestSnapshot => &[Forcing::SnapshotRequested],
         Op::LyingWalSync => &[Forcing::LyingDisk],
         Op::Commit { .. }

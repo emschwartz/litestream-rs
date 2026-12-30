@@ -143,6 +143,7 @@ pub fn op(op: &Op) -> Result<String, Unprintable> {
             format!("Op::Structured {{ seq: {seq}, data: {data} }}")
         }
         Op::SaveDatabase => "Op::SaveDatabase".to_owned(),
+        Op::ReplaceDatabaseFile => "Op::ReplaceDatabaseFile".to_owned(),
         Op::PutBackDatabase { adopt } => format!("Op::PutBackDatabase {{ adopt: {adopt} }}"),
         Op::OurReader { begin } => format!("Op::OurReader {{ begin: {begin} }}"),
         Op::Remote(remote) => format!("Op::Remote({})", self::remote(*remote)),

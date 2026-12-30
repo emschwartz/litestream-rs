@@ -411,6 +411,7 @@ pub fn simpler(op: &Op) -> Vec<Op> {
         | Op::Meta(_)
         | Op::SaveDatabase
         | Op::PutBackDatabase { .. }
+        | Op::ReplaceDatabaseFile
         | Op::OurReader { .. }
         | Op::Remote(_)
         | Op::AppAutocheckpoint(None)

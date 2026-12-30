@@ -47,9 +47,9 @@ const FORCES_STAGED_UNVERIFIED: &[Forcing] = &[
 #[must_use]
 pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'static [Forcing]> {
     use Forcing::{
-        LyingDisk, PositionUnproven, PowerLoss, ReadLockLapsed, RemoteEdited, RemoteFault,
-        RunStart, SnapshotRequested, StagedGivenUp, StagedLost, StagingEdited, StagingFault,
-        WalChangedTwice, WalDamaged, WalEmptied, WalRestarted,
+        DatabaseReplaced, LyingDisk, PositionUnproven, PowerLoss, ReadLockLapsed, RemoteEdited,
+        RemoteFault, RunStart, SnapshotRequested, StagedGivenUp, StagedLost, StagingEdited,
+        StagingFault, WalChangedTwice, WalDamaged, WalEmptied, WalRestarted,
     };
     Some(match cause {
         // Nothing staged and nothing on the replica to continue from. Staging may hold nothing
@@ -129,8 +129,7 @@ pub const fn forced_by(cause: SnapshotCauseKind, at_boot: bool) -> Option<&'stat
         // holds files.
         SnapshotCauseKind::AheadOfReplica => &[StagingEdited, StagedLost, StagedGivenUp],
         SnapshotCauseKind::OperatorRequested => &[SnapshotRequested],
-        // The driver's word at a start, which no history gives yet.
-        SnapshotCauseKind::DatabaseReplaced => return None,
+        SnapshotCauseKind::DatabaseReplaced => &[DatabaseReplaced],
     })
 }
 
