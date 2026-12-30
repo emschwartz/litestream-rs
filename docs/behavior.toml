@@ -367,6 +367,18 @@ recovered_by = "core::`a_start_goes_on_past_damage_it_does_not_read_and_maintena
 notes = "Damage in a part the boot does read is BOOT-14. The read for the replica's page size is the exception: a header that does not decode says nothing, and the next newest file's is read. No test puts a sound copy back"
 
 [[row]]
+table = "Boot"
+id = "BOOT-33"
+circumstance = "The database file is not the one the staged files were made from: its inode number is not the one recorded in the working folder (`<meta>/lsr-database`), or the record is pending or does not read (`meta.rs`). The WAL may still continue the staged files, when the `-wal` was left in place"
+response = "snapshot, `DatabaseReplaced`, or the boot's own cause when it has one. Nothing is staged before it, not from local state during a store outage either. The record is marked pending before the first tick and names the new file once a snapshot is staged, so a crash in between, or the old file put back, snapshots too. When the file is shorter than the WAL's commits say, the first attempt fails `LocalIo`, a checkpoint gives the file its length, and the retry goes through. No record (a first start, a folder from Go or an earlier build): the file is recorded and nothing is concluded"
+signal = "`database_replaced` and a WARN line; `Event::DatabaseFileNotRecorded` when the new file's number cannot be written, retried every turn"
+at_risk = "None in the replica. The states replicated before stay restorable by transaction id until retention"
+recovery = "Automatic"
+detected_by = "core::`a_replaced_database_is_snapshotted_though_its_wal_continues`, core::`a_replaced_database_with_nothing_staged_is_snapshotted`, core::`a_rebuilt_engine_still_snapshots_the_replaced_database`, core::`a_replaced_database_stages_nothing_while_the_store_is_down`, core::`a_replaced_database_shorter_than_its_wal_says_is_snapshotted`, replica::`a_replacement_still_waiting_for_its_snapshot_is_not_forgotten`, sim::`database_file_replaced`, sim::`database_file_replaced_then_crashed`, cli::`a_file_replaced_just_before_a_kill_is_not_continued_by_the_next_start`; plant::`replaced-database-continued-at-boot`"
+recovered_by = "cli::`a_file_replaced_just_before_a_kill_is_not_continued_by_the_next_start`"
+notes = "docs/decisions/D788.md. A record that cannot be written at the start refuses it (`StartError::MetaDir`; replica `a_record_that_cannot_be_written_fails_the_start`). Not seen: a new file given the old one's inode number, and a replacement while the folder had no record. The `DatabaseFileNotRecorded` event is **code only**"
+
+[[row]]
 table = "Running"
 id = "RUN-1"
 circumstance = "New commits. Every poll (1 s) the engine reads the wal-index's committed end, fsyncs the WAL, scans the new frames checking the checksum chain, and stages one level-0 file of at most 64 MiB of WAL (`actor.rs`, `sync.rs`)"
@@ -427,14 +439,14 @@ notes = "S as RUN-4"
 [[row]]
 table = "Running"
 id = "RUN-6"
-circumstance = "The WAL path names no file, or a file with another device and inode (`conn.rs`). Also: after a panic the database path names another file"
-response = "degraded, `WalUnlinked`. The engine never opens the new file"
+circumstance = "The database path or the WAL path names no file, or a file with another device and inode than the one the engine opened (`conn.rs`): another file moved over the database with its `-wal` left in place, for one. Looked at each time the WAL's committed end is read and before each checkpoint or write of the engine's own, by a stat. Also: after a panic the database path names another file"
+response = "degraded, `WalUnlinked`. Nothing more is staged, copied into the database file or written to the WAL, and the engine never opens the new file. The next start snapshots it (BOOT-33)"
 signal = "`wal_unlinked`"
 at_risk = "Everything committed after the last staged file. The database the engine followed is gone from under it"
 recovery = "Operator: restart the application and the replicator"
-detected_by = "sim::`wal_unlinked_mid_run`, replica::`a_database_replaced_after_a_panic_is_degraded_and_not_reopened`"
-survived_by = "sim::`wal_unlinked_mid_run`"
-notes = "S as RUN-4"
+detected_by = "sim::`wal_unlinked_mid_run`, replica::`a_database_replaced_after_a_panic_is_degraded_and_not_reopened`, sqlite::`a_database_replaced_with_its_wal_kept_degrades_the_engine`, cli::`a_file_replaced_with_its_wal_kept_degrades_and_the_next_start_snapshots`; plant::`replaced-database-unseen`"
+survived_by = "sim::`wal_unlinked_mid_run`, cli::`a_file_replaced_with_its_wal_kept_degrades_and_the_next_start_snapshots`"
+notes = "S as RUN-4. A file written over in place (`cp` onto the database) keeps its inode and is not seen, as in Go (docs/limitations.md). A replacement between the look and the checkpoint call it allows is **code only**: that one checkpoint still copies into the old file"
 
 [[row]]
 table = "Running"
