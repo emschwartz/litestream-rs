@@ -46,9 +46,9 @@ use lsr_config::{DbPlan, Plan, ReplicaPlan};
 use lsr_core::Clock;
 use lsr_replica::StartOptions;
 use lsr_replica::{
-    Cancel, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate, IfMissing,
-    IfReplicationStops, Replicator, Restore, RestoreError, Runtime, StartError, StopOutcome, Trip,
-    Unfinished, lock, restore_if_missing_with,
+    Cancel, CreateError, DynStore, FinalRetention, FinalSnapshot, FinalSnapshotFailure, Gate,
+    IfMissing, IfReplicationStops, Replicator, Restore, RestoreError, Runtime, StartError,
+    StopOutcome, Trip, Unfinished, lock, restore_if_missing_with,
 };
 
 use crate::exec::{ChildEnd, Wake};
@@ -244,6 +244,19 @@ fn restore(
         ),
         Ok(IfMissing::EmptyReplica) => {
             log.info("no backup found, starting fresh", &[("path", path.into())]);
+        }
+        // The library's own message names its function; an operator has a command.
+        Err(RestoreError::Destination(CreateError::JournalFile { path })) => {
+            return Err(Failure {
+                msg: "restore failed",
+                error: format!(
+                    "{} was left beside a database that is gone, and SQLite would replay it over \
+                     the restored one; remove the leftover -wal, -shm and -journal files, or \
+                     restore with lsr restore --clear-journal-files",
+                    path.display()
+                ),
+                transient: false,
+            });
         }
         Err(error @ RestoreError::TrustRecord { .. }) => {
             return Err(Failure {

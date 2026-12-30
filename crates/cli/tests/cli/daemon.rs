@@ -3,6 +3,7 @@
 //! `-once` and `-restore-if-db-not-exists`, the log formats, and `lsr config check`.
 //! Every wait is on a line the daemon prints or on the process ending.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -49,6 +50,22 @@ fn wait_retrying_under(daemon: &mut Daemon, parts: &[&str], cap: usize) -> Strin
 /// Go's `file://` URL for a replica directory, the two-argument form's replica.
 fn file_url(dir: &Path) -> String {
     format!("file://{}", dir.display())
+}
+
+/// Every file under `dir` with its bytes, by path.
+fn files_under(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            found.insert(path, bytes);
+        }
+    }
+    assert!(!found.is_empty(), "no file under {}", dir.display());
+    found
 }
 
 fn config(dir: &Path, text: &str) -> PathBuf {
@@ -500,6 +517,62 @@ fn restore_if_db_not_exists_restores_or_starts_fresh() {
     let (status, out) = finish(daemon);
     assert_eq!(status.code(), Some(0), "{out}");
     restores_to(dir.path(), &replica, &app);
+}
+
+/// Only the database file was removed, and the `-wal` a clean stop keeps is still there. SQLite
+/// would replay it over a restored database, and the old rows would then be backed up as the
+/// newest state (Go does this: benbjohnson/litestream#1766). The daemon restores nothing, uploads
+/// nothing, and tells the operator what to do; with the leftovers gone it restores.
+#[test]
+fn restore_if_db_not_exists_refuses_beside_a_leftover_wal() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("app.db");
+    let replica = dir.path().join("replica");
+    let db_arg = db.to_str().unwrap();
+    let replica_url = file_url(&replica);
+    let want = {
+        let app = database(&db);
+        write(&app, 12);
+        let want = rows(&app);
+        let mut daemon = start(&[db_arg, &replica_url]);
+        daemon.wait_for(&["msg=\"initialized db\""]);
+        // The application closes first, so the daemon's close is the last and keeps the WAL.
+        drop(app);
+        daemon.signal("TERM");
+        let (status, out) = finish(daemon);
+        assert_eq!(status.code(), Some(0), "{out}");
+        want
+    };
+    let wal = dir.path().join("app.db-wal");
+    let stale = std::fs::read(&wal).unwrap();
+    assert!(!stale.is_empty(), "the clean stop kept no WAL");
+    std::fs::remove_file(&db).unwrap();
+    let before = files_under(&replica);
+
+    let args = ["-once", "-restore-if-db-not-exists", db_arg, &replica_url];
+    let (status, out) = finish(start(&args));
+    assert_eq!(status.code(), Some(1), "{out}");
+    let refusal = out
+        .lines()
+        .find(|line| line.contains("msg=\"restore failed\""))
+        .unwrap_or_else(|| panic!("no refusal: {out}"));
+    for part in ["app.db-wal", "remove", "lsr restore --clear-journal-files"] {
+        assert!(refusal.contains(part), "{part} is not in: {refusal}");
+    }
+    assert!(!refusal.contains("clear_journal_files"), "{refusal}");
+    assert!(!db.exists(), "a database was restored beside the WAL");
+    assert_eq!(std::fs::read(&wal).unwrap(), stale);
+    assert_eq!(files_under(&replica), before, "the replica changed");
+
+    for suffix in ["-wal", "-shm"] {
+        let path = PathBuf::from(format!("{db_arg}{suffix}"));
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let (status, out) = finish(start(&args));
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert_eq!(rows(&database(&db)), want);
 }
 
 /// The database's directory is not there yet and the replica holds a backup: the daemon makes
