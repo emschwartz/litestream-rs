@@ -18,6 +18,8 @@ mod older_copy;
 #[cfg(test)]
 mod provider;
 #[cfg(test)]
+mod replaced_database;
+#[cfg(test)]
 mod s3;
 #[cfg(test)]
 mod sidecar;
