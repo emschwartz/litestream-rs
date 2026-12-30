@@ -179,7 +179,9 @@ pub(crate) fn sort_run(
 
 impl Checkpointer for Sqlite {
     fn begin_barrier(&mut self) -> Result<Barrier, SourceError> {
-        self.lock().begin_writer().map(Barrier::new)
+        let mut inner = self.lock();
+        inner.same_database()?;
+        inner.begin_writer().map(Barrier::new)
     }
 
     fn end_barrier(&mut self, barrier: Barrier) -> Result<(), SourceError> {
@@ -188,6 +190,7 @@ impl Checkpointer for Sqlite {
 
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointRun, SourceError> {
         let mut inner = self.lock();
+        inner.same_database()?;
         let (rc, log, checkpointed, check_shm) = if mode == CheckpointMode::Backlog {
             let (rc, log, checkpointed) = wal_checkpoint(inner.free_writer()?, mode);
             if rc & 0xff == ffi::SQLITE_LOCKED {
@@ -262,7 +265,9 @@ impl Checkpointer for Sqlite {
     }
 
     fn bump_seq(&mut self) -> Result<(), SourceError> {
-        self.lock()
+        let mut inner = self.lock();
+        inner.same_database()?;
+        inner
             .free_writer()?
             .exec(
                 "INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1",

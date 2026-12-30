@@ -314,6 +314,10 @@ pub enum Op {
         /// lacks, and the oracle judges the replica against them.
         adopt: bool,
     },
+    /// The engine is down and another file with the same pages is at the database path, its WAL
+    /// left in place: the driver tells the next engine so, as its record of the file does, and
+    /// tells every engine after it until a snapshot is staged. Scenarios only.
+    ReplaceDatabaseFile,
     /// Our own read transaction ends or begins, as at a checkpoint's lapse.
     /// Scenarios only.
     OurReader {
@@ -821,9 +825,10 @@ impl Cause {
             // Power fails and the disk lies only in scenarios; both are a crash's.
             Op::PowerLoss | Op::LyingWalSync => Some(Self::Crash),
             Op::Wal(_) => Some(Self::WalDamage),
-            Op::Remote(_) | Op::SaveDatabase | Op::PutBackDatabase { .. } => {
-                Some(Self::StagingDamage)
-            }
+            Op::Remote(_)
+            | Op::SaveDatabase
+            | Op::PutBackDatabase { .. }
+            | Op::ReplaceDatabaseFile => Some(Self::StagingDamage),
             Op::Commit { .. }
             | Op::CommitInTick { .. }
             | Op::Spill

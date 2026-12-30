@@ -26,8 +26,9 @@ pub enum StartError {
     /// A replicator for this file (device and inode, not path) is running in this process.
     #[error("this database is already replicated in this process")]
     AlreadyReplicated,
-    /// The meta directory cannot be created.
-    #[error("the meta directory cannot be created: {kind:?}")]
+    /// The meta directory cannot be created, or the record of which database file its staged
+    /// files follow (`lsr-database`) cannot be written in it.
+    #[error("the meta directory cannot be created or written to: {kind:?}")]
     MetaDir {
         /// What the file system said.
         kind: io::ErrorKind,
@@ -109,6 +110,7 @@ impl From<lsr_sqlite::OpenError> for StartError {
     fn from(err: lsr_sqlite::OpenError) -> Self {
         match err {
             lsr_sqlite::OpenError::Sqlite { source, .. } => source.into(),
+            lsr_sqlite::OpenError::Stat { kind, .. } => Self::Open { kind },
             lsr_sqlite::OpenError::NotWal { mode } => Self::NotWal { journal_mode: mode },
             lsr_sqlite::OpenError::PageSize { bytes } => Self::PageSize { bytes },
             lsr_sqlite::OpenError::Refused(lsr_sqlite::Refusal::NotWal { mode }) => {

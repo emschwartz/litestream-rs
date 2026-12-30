@@ -16,6 +16,14 @@
 //!   for one before deleting staged files the replica holds, through what
 //!   they vouched for; `lsr-takeover.new` is its scratch name.
 //!
+//! - `lsr-database`: which database file the staged files were made from, by its inode number
+//!   ([`Followed`]). The WAL alone cannot say: another file moved over the database path with
+//!   the `-wal` left in place is a database the WAL still continues, on other pages. Written
+//!   before a start with none stages anything. A start that finds another file writes
+//!   [`Following::Pending`] first, which matches no file, and the new file's number only once its
+//!   snapshot is staged, so a kill in between, or the old file put back after it, is a
+//!   mismatch again. `lsr-database.new` is its scratch name.
+//!
 //! The lock is an open file description lock (`flock(2)`, which is what
 //! `std::fs::File::try_lock` takes on Linux and macOS), on a file of its own.
 //! Unlike a POSIX record lock (`fcntl`), closing some other descriptor of the
@@ -54,6 +62,9 @@ use crate::events::TrustRecordUnusable;
 
 pub(crate) const LOCK_FILE: &str = "lsr-lock";
 pub(crate) const TAKEOVER_FILE: &str = "lsr-takeover";
+pub(crate) const DATABASE_FILE: &str = "lsr-database";
+/// The followed file's scratch name, renamed over it.
+const DATABASE_SCRATCH: &str = "lsr-database.new";
 /// The takeover record's scratch name, renamed over it.
 const TAKEOVER_SCRATCH: &str = "lsr-takeover.new";
 
@@ -138,6 +149,53 @@ pub(crate) fn remove_takeover(meta: &Path) -> io::Result<()> {
     }
 }
 
+/// What `lsr-database` says the staged files follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Following {
+    /// The database file with this inode number.
+    File(u64),
+    /// No file: a replaced database whose snapshot is not staged yet.
+    Pending,
+}
+
+impl Following {
+    fn encode(self) -> String {
+        match self {
+            Self::File(inode) => format!("lsr-database 1 {inode:016x}\n"),
+            Self::Pending => "lsr-database 1 pending\n".to_owned(),
+        }
+    }
+}
+
+/// What the meta directory says about the database file a start opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Followed {
+    /// The staged files were made from this file.
+    This,
+    /// They were made from another file, or the record says nothing that can be read: a
+    /// snapshot nobody needed costs less than a history continued on another file's pages.
+    Other,
+    /// There is no record: a new meta directory, or one an earlier build or Go left.
+    Unknown,
+}
+
+/// Whether the staged files in `meta` follow the database file with this inode number.
+pub(crate) fn read_followed(meta: &Path, inode: u64) -> Followed {
+    match fs::read(meta.join(DATABASE_FILE)) {
+        Ok(bytes) if bytes == Following::File(inode).encode().as_bytes() => Followed::This,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Followed::Unknown,
+        Ok(_) | Err(_) => Followed::Other,
+    }
+}
+
+/// Records what the staged files in `meta` follow, as durably as the takeover record.
+///
+/// # Errors
+/// The first failed file operation.
+pub(crate) fn write_followed(meta: &Path, following: Following) -> io::Result<()> {
+    replace(meta, DATABASE_FILE, DATABASE_SCRATCH, &following.encode())
+}
+
 /// Writes `text` to `meta/name` through `scratch`: synced, renamed, and the
 /// directory synced.
 fn replace(meta: &Path, name: &str, scratch: &str, text: &str) -> io::Result<()> {
@@ -202,6 +260,26 @@ mod tests {
                 kind: io::ErrorKind::NotFound
             })
         ));
+    }
+
+    /// Only the recorded file is the one followed: another inode, a replacement still pending
+    /// and a record that does not read are not, and no record is no evidence.
+    #[test]
+    fn only_the_recorded_database_file_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_followed(dir.path(), 7), Followed::Unknown);
+        write_followed(dir.path(), Following::File(7)).unwrap();
+        assert_eq!(read_followed(dir.path(), 7), Followed::This);
+        assert_eq!(read_followed(dir.path(), 8), Followed::Other);
+        write_followed(dir.path(), Following::Pending).unwrap();
+        assert_eq!(read_followed(dir.path(), 7), Followed::Other);
+        let path = dir.path().join(DATABASE_FILE);
+        fs::write(&path, b"lsr-database 1 00000000").unwrap();
+        assert_eq!(read_followed(dir.path(), 0), Followed::Other);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(read_followed(dir.path(), 7), Followed::Other);
+        assert!(write_followed(dir.path(), Following::File(7)).is_err());
     }
 
     #[test]

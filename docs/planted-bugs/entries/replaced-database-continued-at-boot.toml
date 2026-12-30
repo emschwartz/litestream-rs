@@ -1,0 +1,9 @@
+# A start over another database file continues the old file's chain because the WAL does.
+name = "replaced-database-continued-at-boot"
+fix = "claude/replaced-database-file"
+package = "lsr-core"
+tests = [
+    "actor::tests::replaced_database::a_replaced_database_is_snapshotted_though_its_wal_continues",
+    "actor::tests::replaced_database::a_rebuilt_engine_still_snapshots_the_replaced_database",
+]
+unaided_miss = "No history replaces the database file: Op::ReplaceDatabaseFile is for scenarios only."

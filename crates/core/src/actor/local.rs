@@ -215,6 +215,8 @@ impl Actor {
     {
         let due = matches!(self.engine.course, Course::Unbooted)
             && self.kept.local == LocalTry::Open
+            // Only a snapshot may follow another file's staged files, and this course takes none.
+            && !self.kept.replaced
             && self.kept.stop == Stop::No
             && self.boot_overdue_at().is_some_and(|at| now >= at);
         let (event, next) = match tick {

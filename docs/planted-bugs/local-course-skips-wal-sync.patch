@@ -1,8 +1,8 @@
 diff --git a/crates/core/src/actor/sync.rs b/crates/core/src/actor/sync.rs
-index 0195b4e98..93bb3ed36 100644
+index 217bad484..68fa9eaa1 100644
 --- a/crates/core/src/actor/sync.rs
 +++ b/crates/core/src/actor/sync.rs
-@@ -214,7 +214,9 @@ impl Actor {
+@@ -187,7 +187,9 @@ impl Actor {
                  return Ok(verdict);
              }
          };
@@ -10,6 +10,6 @@ index 0195b4e98..93bb3ed36 100644
 +        if !matches!(self.engine.course, Course::Local(_)) {
 +            wal_barrier(&mut *env.wal)?;
 +        }
-         let synced = sync_step(
+         let staged = sync_step(
              step,
              &mut reader,

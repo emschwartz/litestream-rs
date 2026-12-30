@@ -188,7 +188,7 @@ impl Actor {
             }
         };
         wal_barrier(&mut *env.wal)?;
-        let synced = sync_step(
+        let staged = sync_step(
             step,
             &mut reader,
             committed,
@@ -197,8 +197,25 @@ impl Actor {
             &self.kept.cfg.sync,
             stamp,
         )
-        .await
-        .map_err(|failed| failed.fault)?;
+        .await;
+        let synced = match staged {
+            Ok(synced) => synced,
+            Err(failed) => {
+                // A replaced database keeps the old file's WAL, whose commits count the old
+                // file's pages. A new file with fewer reads short of that count, which SQLite
+                // takes for zeros and mends only by a checkpoint that ends: that one sets the
+                // file's length to the count. So one runs before the retry, over a frame of our
+                // own in case every other is copied already. It can take no commit from the
+                // replica: a whole snapshot follows whatever it lets go.
+                if self.kept.replaced && failed.fault == Fault::LocalIo {
+                    env.ck.bump_seq().map_err(Fault::from_source)?;
+                    env.ck
+                        .checkpoint(CheckpointMode::Passive)
+                        .map_err(Fault::from_source)?;
+                }
+                return Err(failed.fault);
+            }
+        };
         if snapshotting {
             self.engine.snapshot_read = read;
         }
@@ -336,6 +353,7 @@ impl Actor {
                 // With a cause pending, the step that wrote was the snapshot.
                 if let Some(cause) = self.pending() {
                     self.kept.snapshot_asked = false;
+                    self.kept.replaced = false;
                     self.kept.snapshots.count(&cause);
                 }
                 if self.engine.gate == Next::OnWalChange {

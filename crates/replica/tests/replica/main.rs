@@ -17,6 +17,8 @@ mod open_connections;
 #[cfg(test)]
 mod rebuild;
 #[cfg(test)]
+mod replaced_database;
+#[cfg(test)]
 mod replicator;
 #[cfg(test)]
 mod restored;

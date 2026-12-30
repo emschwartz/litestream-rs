@@ -14,7 +14,7 @@ fn local() -> Txid {
 }
 
 /// Every cause, pinned by an exhaustive match: a new cause fails to compile here.
-fn all() -> [SnapshotCause; 11] {
+fn all() -> [SnapshotCause; 12] {
     let causes = [
         SnapshotCause::FirstSync,
         SnapshotCause::BehindRemote { local: local() },
@@ -30,6 +30,7 @@ fn all() -> [SnapshotCause; 11] {
         SnapshotCause::OperatorRequested,
         SnapshotCause::StagedUnverified { from: local() },
         SnapshotCause::AheadOfReplica { tip: local() },
+        SnapshotCause::DatabaseReplaced,
     ];
     for cause in causes {
         match cause {
@@ -43,7 +44,8 @@ fn all() -> [SnapshotCause; 11] {
             | SnapshotCause::LocalRewound { .. }
             | SnapshotCause::OperatorRequested
             | SnapshotCause::StagedUnverified { .. }
-            | SnapshotCause::AheadOfReplica { .. } => {}
+            | SnapshotCause::AheadOfReplica { .. }
+            | SnapshotCause::DatabaseReplaced => {}
         }
     }
     causes

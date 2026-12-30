@@ -91,6 +91,9 @@ pub(crate) struct Inner {
     wal_path: PathBuf,
     /// The database file's path, for its modified time (`WalSource::modified`).
     db_path: PathBuf,
+    /// The file the database path named once the connections were open. They hold it for their
+    /// whole life, so any other file at the path, or none, means it was replaced or deleted.
+    db_id: DatabaseFile,
     /// The file the WAL path named once the first read transaction was held. SQLite keeps that
     /// file open for the reader's whole life, so any other file at the path, or none, means it
     /// was deleted under the read lock; `None` when it could not be told.
@@ -234,6 +237,10 @@ impl Sqlite {
         shm::guard(reader.handle(), path)?;
         let file = FileHandle::new(file_pointer(reader.handle(), MAIN)?)?;
         let region = shm::map(&file)?;
+        let db_id = DatabaseFile::of(path).map_err(|source| OpenError::Stat {
+            path: path.to_owned(),
+            kind: source.kind(),
+        })?;
         let wal_path = suffixed(path, "-wal");
         // The read transaction holds the WAL open, so this is the file SQLite writes.
         let wal_id = std::fs::metadata(&wal_path)
@@ -245,6 +252,7 @@ impl Sqlite {
             writer,
             wal_path,
             db_path: path.to_owned(),
+            db_id,
             wal_id,
             page_size,
             epoch: ReadLockHold::first(),
@@ -305,6 +313,20 @@ impl Inner {
     /// The wal-index header as SQLite's readers read it (`shm.rs`).
     pub(crate) fn wal_index_header(&self) -> Result<crate::shm::Header, crate::shm::NotReady> {
         crate::shm::read_header(self.raw.region.words())
+    }
+
+    /// `Unlinked` unless the database path still names the file the connections hold. With
+    /// another file there the application writes to the same WAL on top of that one: its frames
+    /// do not belong on this file's pages, a checkpoint here would copy them into a file with no
+    /// name and out of the application's reach, and a write here would put this file's pages
+    /// in its WAL. A stat, never an open: closing a descriptor would drop SQLite's POSIX locks.
+    pub(crate) fn same_database(&self) -> Result<(), SourceError> {
+        match DatabaseFile::of(&self.db_path) {
+            Ok(now) if now == self.db_id => Ok(()),
+            Ok(_) => Err(SourceError::Unlinked),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(SourceError::Unlinked),
+            Err(err) => Err(io_error(&err)),
+        }
     }
 
     /// `Unlinked` unless `found` (the file at the WAL path now, if any) is the WAL SQLite holds.
@@ -471,6 +493,9 @@ impl WalSource for Sqlite {
         inner.wal_meta()?;
         let header =
             shm::read_header(inner.raw.region.words()).map_err(|_retry| SourceError::Busy)?;
+        // After the header: every frame it counts was then committed while the path still named
+        // this file, so what is staged up to that end belongs on this file's pages.
+        inner.same_database()?;
         let salts = Salts {
             salt1: header.salt1,
             salt2: header.salt2,
@@ -576,6 +601,21 @@ impl DatabaseFile {
             Ok(Self {
                 path: std::fs::canonicalize(path)?,
             })
+        }
+    }
+
+    /// The file's inode number, for a record that outlives this process: device numbers are
+    /// given out again at each boot or mount, so they are no part of it. `None` where files have
+    /// none.
+    #[must_use]
+    pub const fn inode(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            Some(self.ino)
+        }
+        #[cfg(not(unix))]
+        {
+            None
         }
     }
 

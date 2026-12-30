@@ -1,9 +1,10 @@
 diff --git a/crates/sim/src/run.rs b/crates/sim/src/run.rs
+index 0d7284539..44f514164 100644
 --- a/crates/sim/src/run.rs
 +++ b/crates/sim/src/run.rs
-@@ -933,7 +933,7 @@ impl Runner {
-             s3.process_ending();
+@@ -991,7 +991,7 @@ impl Runner {
          }
+         let replaced = self.actor.awaits_replacing_snapshot();
          self.actor = Actor::new(ActorConfig {
 -            maintenance: self.maintenance.clone().with_retention(self.retention),
 +            maintenance: base.maintenance.clone().with_retention(self.retention),

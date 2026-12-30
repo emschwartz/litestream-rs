@@ -95,9 +95,10 @@ The hold at start ends once the replica is listed and the start is decided. A fi
 
 ## The working folder
 
-Beside each database is a folder named `.<name>-litestream`, as with Go, holding the staged level-0 files under `ltx/0/`. The config keys, the command-line flags and the error messages call it the meta directory (`meta-path`, `--meta-dir`). Go and litestream-rs resume from each other's files there. Two files in it are litestream-rs's own, and Go neither reads nor removes them:
+Beside each database is a folder named `.<name>-litestream`, as with Go, holding the staged level-0 files under `ltx/0/`. The config keys, the command-line flags and the error messages call it the meta directory (`meta-path`, `--meta-dir`). Go and litestream-rs resume from each other's files there. Three files in it are litestream-rs's own, and Go neither reads nor removes them:
 
 - `lsr-lock`: an exclusive lock held while a replicator runs, so two never stage into one folder. `lsr replicate` waits for it; the library refuses the second start. It excludes only on a local filesystem, and it does not exclude a Go process.
+- `lsr-database`: the inode number of the database file the staged files were made from. A start over another file takes a snapshot of it, even when the `-wal` left beside it still continues the old one ([decisions/D788.md](decisions/D788.md)).
 - `lsr-takeover`: one line saying this database may replicate above the bucket's files, through one transaction. `lsr trust-local` writes it, and so does a restore of a database a config names (`lsr restore`, and `restore-if-db-not-exists` at start), so a container that restores at start does not then stop. A restore to a path no config names, a backup or a copy, leaves only the database, as Go's does ([decisions/D215.md](decisions/D215.md)).
 
 After each staged level-0 file, litestream-rs also rewrites `ltx/wal-checksum`, Go's record of the WAL position that file reaches and the WAL's checksum there. Go from v0.5.21 on (upstream commit 8d4bccd, in the pinned build) reads it at start and takes a snapshot when it is missing or names another position. litestream-rs writes it and does not read it ([decisions/D632.md](decisions/D632.md)).

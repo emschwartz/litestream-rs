@@ -122,7 +122,7 @@ LOSS_CAUSES = {
     "RemoteRegressed", "OtherWriter", "WalCorrupt", "WalTruncated", "WalUnlinked",
     "WalSyncFailed", "BehindRemote", "NewestStagedFileUnreadable", "WalMissing",
     "GenerationChanged", "PrevFrameMismatch", "LastPageMismatch", "LocalRewound",
-    "StagedUnverified",
+    "StagedUnverified", "DatabaseReplaced",
 }
 # Causes that rewind or doubt history: logged under a nemesis that cannot explain one (this
 # cycle's or the one before, since a restart's snapshot is logged a few seconds in) they are an
@@ -131,7 +131,7 @@ LOSS_CAUSES = {
 UNEXPLAINED_CAUSES = {
     "RemoteRegressed", "OtherWriter", "WalCorrupt", "WalTruncated", "WalUnlinked",
     "WalSyncFailed", "LocalRewound", "BehindRemote", "StagedUnverified",
-    "NewestStagedFileUnreadable",
+    "NewestStagedFileUnreadable", "DatabaseReplaced",
 }
 # Situations a long enough run must have reached (counts must be at least this, from this many
 # cycles on). A situation nothing reached prints as a missing line nobody reads; here it fails.

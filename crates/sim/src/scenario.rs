@@ -228,6 +228,9 @@ pub fn scenario_of(cause: SnapshotCause) -> &'static [fn() -> Scenario] {
             meta_lost_with_commits_not_uploaded,
             meta_wiped_wal_restarted,
         ],
+        SnapshotCause::DatabaseReplaced => {
+            &[database_file_replaced, database_file_replaced_then_crashed]
+        }
     }
 }
 
@@ -297,6 +300,37 @@ fn after_restart_then(
         ],
         snapshot_after_boot(cause),
     )
+}
+
+/// Another file at the database path with the WAL left in place, and a commit on it before the
+/// start: the WAL continues the staged files, and the boot snapshots all the same.
+#[must_use]
+pub fn database_file_replaced() -> Scenario {
+    after_restart(
+        "database_file_replaced",
+        vec![Op::ReplaceDatabaseFile, commit(2, false)],
+        CauseKind::DatabaseReplaced,
+    )
+}
+
+/// The same, and the process that was told dies between its boot and its snapshot: the next one
+/// is told again and takes it. Both boots must say so; the first alone would hide a second that
+/// went on from the old file's staged files.
+#[must_use]
+pub fn database_file_replaced_then_crashed() -> Scenario {
+    let mut s = after_restart(
+        "database_file_replaced_then_crashed",
+        vec![
+            Op::ReplaceDatabaseFile,
+            commit(2, false),
+            Op::Tick,
+            Op::Crash(CrashKind::Process),
+        ],
+        CauseKind::DatabaseReplaced,
+    );
+    let told = Expect::Event(EventMatch::Booted(Some(CauseKind::DatabaseReplaced)));
+    s.expect.insert(0, told);
+    s
 }
 
 /// No staging directory at all: the first sync is a snapshot.

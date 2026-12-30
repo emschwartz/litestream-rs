@@ -370,6 +370,13 @@ impl EventSink for DbEvents {
                 self.log.log(LogLevel::Warn, &msg, &[db, tip]);
                 return;
             }
+            Event::Engine(EngineEvent::Booted {
+                cause: Some(cause @ SnapshotCause::DatabaseReplaced),
+            }) => (
+                LogLevel::Warn,
+                DATABASE_REPLACED,
+                vec![("cause", debug(cause))],
+            ),
             Event::Engine(engine) => match engine_line(engine) {
                 Some(line) => line,
                 None => return,
@@ -420,6 +427,11 @@ impl EventSink for DbEvents {
                 "a spent takeover record could not be deleted from the meta directory; retrying",
                 vec![("kind", debug(kind))],
             ),
+            Event::DatabaseFileNotRecorded { kind } => (
+                LogLevel::Error,
+                "the meta directory could not record which database file is replicated; retrying, and a restart before it succeeds takes another snapshot",
+                vec![("kind", debug(kind))],
+            ),
             Event::Verified { txid, outcome } => verified_line(*txid, *outcome),
             Event::UntestedSqliteBuild { version, source_id } => (
                 LogLevel::Warn,
@@ -441,6 +453,10 @@ impl EventSink for DbEvents {
         self.log.log(level, msg, &all);
     }
 }
+
+/// The text for a boot over another database file than the one the staged files were made from
+/// (`lsr_core::SnapshotCause::DatabaseReplaced`).
+const DATABASE_REPLACED: &str = "the database file is not the one replicated before: it was replaced, restored or copied. This start replicates it whole, with a snapshot. The states replicated before stay restorable by transaction id until retention removes them.";
 
 /// The text for a boot with a brand-new meta directory that found the database ahead of the
 /// replica: its replicator counter is not below the replica's, or could not be compared

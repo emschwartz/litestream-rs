@@ -152,6 +152,7 @@ pub const fn repeatable(op: &Op) -> bool {
         | Op::Structured { .. }
         | Op::SaveDatabase
         | Op::PutBackDatabase { .. }
+        | Op::ReplaceDatabaseFile
         | Op::OurReader { .. }
         | Op::Remote(_)
         | Op::AppAutocheckpoint(_)

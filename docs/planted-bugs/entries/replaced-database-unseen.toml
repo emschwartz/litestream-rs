@@ -1,0 +1,8 @@
+# Another file moved over the database with its WAL left in place goes unnoticed: the engine stages
+# the new file's commits on the old one's pages and checkpoints them into the old file.
+name = "replaced-database-unseen"
+fix = "claude/replaced-database-file"
+package = "lsr-cli"
+test_bin = "cli"
+tests = ["replaced_database::a_file_replaced_with_its_wal_kept_degrades_and_the_next_start_snapshots"]
+unaided_miss = "The simulator has its own SQLite, and no history replaces the database file: Op::ReplaceDatabaseFile is for scenarios only."

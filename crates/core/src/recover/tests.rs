@@ -1039,7 +1039,8 @@ fn shape(recovered: &Recovered) -> String {
             | SnapshotCause::GenerationChanged
             | SnapshotCause::PrevFrameMismatch
             | SnapshotCause::LastPageMismatch
-            | SnapshotCause::OperatorRequested => format!("{cause:?}"),
+            | SnapshotCause::OperatorRequested
+            | SnapshotCause::DatabaseReplaced => format!("{cause:?}"),
         },
     }
 }

@@ -38,7 +38,7 @@ use crate::config::Config;
 use crate::error::StartError;
 use crate::events::EventSink;
 use crate::health::{FailStop, Gone, Health, Phase, Readiness, StopOutcome, StopReport, Writes};
-use crate::meta::{MetaLock, read_takeover};
+use crate::meta::{Followed, Following, MetaLock, read_followed, read_takeover, write_followed};
 use crate::readers::ReaderGuard;
 use crate::runtime::{CALLER_SLICE, Park, Runtime, later, lock};
 use crate::store::{DynStore, Meters};
@@ -457,6 +457,22 @@ impl Replicator {
             }
             Err(err) => return Err(StartError::Open { kind: err.kind() }),
         }
+        // Before anything is staged. A file system without inode numbers has no such record.
+        let replaced = match shared.database.inode() {
+            Some(inode) => {
+                let (replaced, record) = match read_followed(meta, inode) {
+                    Followed::This => (None, None),
+                    Followed::Unknown => (None, Some(Following::File(inode))),
+                    Followed::Other => (Some(inode), Some(Following::Pending)),
+                };
+                if let Some(record) = record {
+                    write_followed(meta, record)
+                        .map_err(|err| StartError::MetaDir { kind: err.kind() })?;
+                }
+                replaced
+            }
+            None => None,
+        };
         if let Some(why) = blocks_writes(config.if_replication_stops, Gate::Pending) {
             // Taken before `start` returns, so nothing the application writes lands before the
             // boot is judged. An application write transaction already open keeps it out; the
@@ -481,6 +497,7 @@ impl Replicator {
             events,
             meta_lock,
             takeover,
+            replaced,
         );
         let handle = crate::stack::spawn("lsr-replica", move || worker.run())
             .map_err(|err| StartError::Thread { kind: err.kind() })?;

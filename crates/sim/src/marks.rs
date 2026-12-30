@@ -161,6 +161,7 @@ classes! {
     Structured = "Structured", Undrawn;
     SaveDatabase = "SaveDatabase", Undrawn;
     PutBackDatabase = "PutBackDatabase", Undrawn;
+    ReplaceDatabaseFile = "ReplaceDatabaseFile", Undrawn;
     AppAutocheckpoint = "AppAutocheckpoint", Undrawn;
     // Undrawn: a drawn run's parts land by its seed (`crate::remote`); a scenario lands its
     // own.
@@ -296,6 +297,7 @@ impl Class {
             Op::Structured { .. } => Self::Structured,
             Op::SaveDatabase => Self::SaveDatabase,
             Op::PutBackDatabase { .. } => Self::PutBackDatabase,
+            Op::ReplaceDatabaseFile => Self::ReplaceDatabaseFile,
             Op::AppAutocheckpoint(_) => Self::AppAutocheckpoint,
             Op::HttpFault(_) => Self::HttpFault,
             Op::LandLate(_) => Self::LandLate,

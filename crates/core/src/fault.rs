@@ -157,7 +157,7 @@ pub enum Fault {
     WalCorruptBelowCommitted,
     /// The WAL file ends inside the committed region.
     WalTruncatedBelowCommitted,
-    /// The WAL file was deleted under us.
+    /// The database file or its WAL was deleted or replaced under us.
     WalUnlinked,
     /// The replica's store cannot make a create-only write (an S3 provider without conditional
     /// writes): the level-0 upload published nothing, and from now on uploads replace as Go's
@@ -316,6 +316,9 @@ pub enum SnapshotCause {
         /// The replica's newest transaction.
         tip: Txid,
     },
+    /// At boot, the database file is not the one the staged files were made from
+    /// ([`crate::Actor::database_replaced`]), though its WAL still continues them.
+    DatabaseReplaced,
 }
 
 /// A [`SnapshotCause`] without its payload: what a counter or a label names.
@@ -343,11 +346,13 @@ pub enum SnapshotCauseKind {
     StagedUnverified,
     /// [`SnapshotCause::AheadOfReplica`].
     AheadOfReplica,
+    /// [`SnapshotCause::DatabaseReplaced`].
+    DatabaseReplaced,
 }
 
 impl SnapshotCauseKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::FirstSync,
         Self::BehindRemote,
         Self::NewestStagedFileUnreadable,
@@ -359,6 +364,7 @@ impl SnapshotCauseKind {
         Self::OperatorRequested,
         Self::StagedUnverified,
         Self::AheadOfReplica,
+        Self::DatabaseReplaced,
     ];
 }
 
@@ -376,6 +382,7 @@ impl From<&SnapshotCause> for SnapshotCauseKind {
             SnapshotCause::OperatorRequested => Self::OperatorRequested,
             SnapshotCause::StagedUnverified { .. } => Self::StagedUnverified,
             SnapshotCause::AheadOfReplica { .. } => Self::AheadOfReplica,
+            SnapshotCause::DatabaseReplaced => Self::DatabaseReplaced,
         }
     }
 }
@@ -458,7 +465,8 @@ pub enum DegradedCause {
     WalCorrupt,
     /// The WAL is truncated below its committed end.
     WalTruncated,
-    /// The WAL file is gone.
+    /// The database the engine follows is gone from its path: the WAL file, or the database
+    /// file itself, was deleted or another file is in its place.
     WalUnlinked,
     /// The engine's fsync of the WAL failed.
     WalSyncFailed,
