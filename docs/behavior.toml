@@ -1625,6 +1625,16 @@ detected_by = "replica::`a_target_created_after_the_last_check_is_overwritten_an
 notes = "Accepted limit. The tests show which files are left; what SQLite does with them is read from its rules, not reproduced. Before, the library and the sidecar published by hard link, which refused such a file; `lsr restore` always renamed. With `-force`, a process still using the old database can make a new `-wal` after the removal, and neither check looks for one"
 
 [[row]]
+table = "Restore"
+id = "REST-24"
+circumstance = "`-restore-if-db-not-exists` in the sidecar, the database file is gone and a `-wal`, `-shm` or `-journal` of it is still there. A clean stop keeps the `-wal`, so removing the database file alone is enough"
+response = "refuse, before anything is read from the replica or written. Go restores beside the file, SQLite replays the old WAL over the restored database, and the old rows are then backed up as the newest state (upstream #1766)"
+signal = "log `restore failed` naming the file and what to do; the database does not start; exit 1 under `-once`"
+at_risk = "None"
+recovery = "Remove the leftover files if they are stale, or run `lsr restore --clear-journal-files`, then start again"
+detected_by = "cli::`restore_if_db_not_exists_refuses_beside_a_leftover_wal`"
+
+[[row]]
 table = "Verify"
 id = "VERIFY-1"
 circumstance = "`lsr verify`: every file is decoded, its checksums and name checked, every hole reported, then a real restore of the latest state runs into a sink that writes nothing (`verify.rs`)"
