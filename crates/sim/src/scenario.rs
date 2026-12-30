@@ -314,10 +314,11 @@ pub fn database_file_replaced() -> Scenario {
 }
 
 /// The same, and the process that was told dies between its boot and its snapshot: the next one
-/// is told again and takes it.
+/// is told again and takes it. Both boots must say so; the first alone would hide a second that
+/// went on from the old file's staged files.
 #[must_use]
 pub fn database_file_replaced_then_crashed() -> Scenario {
-    after_restart(
+    let mut s = after_restart(
         "database_file_replaced_then_crashed",
         vec![
             Op::ReplaceDatabaseFile,
@@ -326,7 +327,10 @@ pub fn database_file_replaced_then_crashed() -> Scenario {
             Op::Crash(CrashKind::Process),
         ],
         CauseKind::DatabaseReplaced,
-    )
+    );
+    let told = Expect::Event(EventMatch::Booted(Some(CauseKind::DatabaseReplaced)));
+    s.expect.insert(0, told);
+    s
 }
 
 /// No staging directory at all: the first sync is a snapshot.
